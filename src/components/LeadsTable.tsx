@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   Search,
   Filter,
@@ -15,7 +15,6 @@ import {
   MoreHorizontal,
   Trash2,
   Edit,
-  SlidersHorizontal,
   Globe,
   Star,
   MapPin,
@@ -35,11 +34,22 @@ import {
   UserCheck,
   Send,
   Mail,
+  RotateCcw,
 } from 'lucide-react';
 import { Lead, PipelineStage, ViewFilterType, ActivityEvent } from '../types';
 import * as XLSX from 'xlsx';
 import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
+import {
+  ColumnFilters,
+  loadTableState,
+  saveTableState,
+  evaluateLeadAgainstFilters,
+  countActiveColumnFilters,
+} from '../types/tableFilters';
+import { TableColumnHeader } from './TableColumnHeader';
+import { TableHeaderFilterPopover } from './TableHeaderFilterPopover';
+import { ActiveFilterChips } from './ActiveFilterChips';
 
 interface TeamMember {
   id: number;
@@ -101,34 +111,55 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     (leads || []).forEach(logGmbStatus);
   }, [leads]);
 
-  // State
-  const [currentView, setCurrentView] = useState<ViewFilterType>('All Leads');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  // Load saved state from sessionStorage
+  const savedState = useMemo(() => loadTableState(), []);
 
-  // Debounce the search query
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearchQuery(searchQuery);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
+  // State initialization with persistence fallbacks
+  const [currentView, setCurrentView] = useState<ViewFilterType>(
+    (savedState?.currentView as ViewFilterType) || 'All Leads'
+  );
 
-  const [stageFilter, setStageFilter] = useState<string>('All');
-  const [nicheFilter, setNicheFilter] = useState<string>('All');
-  const [countryFilter, setCountryFilter] = useState<string>('All');
-  const [ownerFilter, setOwnerFilter] = useState<string>('All');
-  const [scoreRange, setScoreRange] = useState<[number, number]>([0, 100]);
-  const [sortField, setSortField] = useState<keyof Lead>('lead_score');
-  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
-  const [localPage, setLocalPage] = useState(1);
+  // Column header filters state (with automatic URL ?q= seed into Business / Global Search filter if present)
+  const [columnFilters, setColumnFilters] = useState<ColumnFilters>(() => {
+    const loaded = savedState?.columnFilters || {};
+    const urlParams = new URLSearchParams(window.location.search);
+    const q = urlParams.get('q');
+    if (q && !loaded.business?.value) {
+      return {
+        ...loaded,
+        business: {
+          operator: 'contains',
+          value: q,
+          searchAllFields: true,
+        },
+      };
+    }
+    return loaded;
+  });
+
+  // Active popover state
+  const [activePopover, setActivePopover] = useState<{
+    key: keyof ColumnFilters;
+    title: string;
+    ref: React.RefObject<HTMLButtonElement | null>;
+  } | null>(null);
+
+  // Sorting
+  const [sortField, setSortField] = useState<keyof Lead>(
+    savedState?.sortField || 'lead_score'
+  );
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>(
+    savedState?.sortOrder || 'desc'
+  );
+
+  // Pagination
+  const [localPage, setLocalPage] = useState(savedState?.currentPage || 1);
   const currentPage = propCurrentPage ?? localPage;
   const setCurrentPage = (page: number) => {
     setLocalPage(page);
     onPageChange?.(page);
   };
-  const pageSize = 100;
-  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [pageSize, setPageSize] = useState<number>(100);
   const [showBulkStageModal, setShowBulkStageModal] = useState(false);
   const [showBulkReassignModal, setShowBulkReassignModal] = useState(false);
   const [bulkStageTarget, setBulkStageTarget] = useState<PipelineStage>('Contacted');
@@ -139,28 +170,13 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   const [isBulkUpdating, setIsBulkUpdating] = useState(false);
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
 
-  // Scroll restoration handled by parent
-  const scrollRef = propScrollRef;
+  // Scroll ref
+  const internalScrollRef = useRef<HTMLDivElement>(null);
+  const scrollRef = propScrollRef || internalScrollRef;
   const [showColumnConverter, setShowColumnConverter] = useState(false);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
-  
-  // Recent Searches
-  const [recentSearches, setRecentSearches] = useState<string[]>([]);
-  const [showRecentSearches, setShowRecentSearches] = useState(false);
 
-  useEffect(() => {
-    const saved = localStorage.getItem('recent_leads_searches');
-    if (saved) setRecentSearches(JSON.parse(saved));
-  }, []);
 
-  useEffect(() => {
-    if (!debouncedSearchQuery.trim()) return;
-    setRecentSearches(prev => {
-      const next = [debouncedSearchQuery, ...prev.filter(s => s !== debouncedSearchQuery)].slice(0, 5);
-      localStorage.setItem('recent_leads_searches', JSON.stringify(next));
-      return next;
-    });
-  }, [debouncedSearchQuery]);
 
   // Load team members when bulk reassign modal opens
   useEffect(() => {
@@ -174,7 +190,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
         if (res.ok) {
           const data = await res.json();
           const members = (data.users || []).filter((u: any) =>
-            ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST', 'Sales', 'Account Manager'].includes(u.role)
+            [
+              'SDR',
+              'ACCOUNT_EXECUTIVE',
+              'APPOINTMENT_SETTER',
+              'OUTREACH_SPECIALIST',
+              'Sales',
+              'Account Manager',
+            ].includes(u.role)
           );
           setTeamMembers(members);
         }
@@ -184,92 +207,90 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     })();
   }, [showBulkReassignModal]);
 
-  // Sync state with URL query parameters
+  // Sync state to URL and sessionStorage
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const page = params.get('page');
-    const stage = params.get('stage');
-    const niche = params.get('niche');
-    const country = params.get('country');
-    const owner = params.get('owner');
-    const sort = params.get('sort');
-    const order = params.get('order');
-    const search = params.get('q');
+    params.set('page', currentPage.toString());
+    params.set('view', currentView);
+    params.set('sort', String(sortField));
+    params.set('order', sortOrder);
 
-    if (page) setLocalPage(Number(page));
-    if (stage) setStageFilter(stage);
-    if (niche) setNicheFilter(niche);
-    if (country) setCountryFilter(country);
-    if (owner) setOwnerFilter(owner);
-    if (sort) setSortField(sort as keyof Lead);
-    if (order) setSortOrder(order as 'asc' | 'desc');
-    if (search) setSearchQuery(search);
+    const businessSearch = columnFilters.business?.value?.trim();
+    if (businessSearch) params.set('q', businessSearch);
+    else params.delete('q');
+
+    const activeCount = countActiveColumnFilters(columnFilters);
+    if (activeCount > 0) {
+      params.set('f_count', activeCount.toString());
+    } else {
+      params.delete('f_count');
+    }
+
+    window.history.replaceState(null, '', `?${params.toString()}`);
+
+    // Persist to sessionStorage for seamless back-navigation restoration
+    saveTableState({
+      columnFilters,
+      searchQuery: businessSearch || '',
+      currentView,
+      sortField,
+      sortOrder,
+      currentPage,
+    });
+  }, [columnFilters, currentView, sortField, sortOrder, currentPage]);
+
+  // Restore scroll positions on mount
+  useLayoutEffect(() => {
+    if (scrollRef.current) {
+      const top = sessionStorage.getItem('leads-scroll-top');
+      const left = sessionStorage.getItem('leads-scroll-left');
+      if (top) scrollRef.current.scrollTop = parseInt(top, 10);
+      if (left) scrollRef.current.scrollLeft = parseInt(left, 10);
+    }
   }, []);
 
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    params.set('page', localPage.toString());
-    params.set('stage', stageFilter);
-    params.set('niche', nicheFilter);
-    params.set('country', countryFilter);
-    params.set('owner', ownerFilter);
-    params.set('sort', sortField);
-    params.set('order', sortOrder);
-    params.set('q', searchQuery);
-    window.history.replaceState(null, '', `?${params.toString()}`);
-  }, [localPage, stageFilter, nicheFilter, countryFilter, ownerFilter, sortField, sortOrder, searchQuery]);
-
-  // Extract unique values for filters
-  const { uniqueNiches, uniqueCountries, uniqueOwners } = useMemo(() => {
-    const niches = new Set<string>();
-    const countries = new Set<string>();
-    const owners = new Set<string>();
-    leads.forEach((l) => {
-      if (l.niche) niches.add(l.niche);
-      if (l.country) countries.add(l.country);
-      if (l.owner) owners.add(l.owner);
-    });
-    return {
-      uniqueNiches: Array.from(niches),
-      uniqueCountries: Array.from(countries),
-      uniqueOwners: Array.from(owners),
-    };
-  }, [leads]);
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const target = e.currentTarget;
+    sessionStorage.setItem('leads-scroll-top', target.scrollTop.toString());
+    sessionStorage.setItem('leads-scroll-left', target.scrollLeft.toString());
+  };
 
   // Filtered Leads
   const filteredLeads = useMemo(() => {
     return leads.filter((l) => {
+      // 1. View Filter Type
       if (currentView === 'Hot Leads' && !l.is_hot_target) return false;
       if (currentView === 'No Website' && l.website_status !== 'No Website') return false;
-      if (currentView === 'No GMB' && l.gmb_status !== 'No GMB' && l.gmb_status !== 'Thin GMB') return false;
+      if (
+        currentView === 'No GMB' &&
+        l.gmb_status !== 'No GMB' &&
+        l.gmb_status !== 'Thin GMB'
+      )
+        return false;
       if (currentView === 'No Google Ads' && l.google_ads_status !== 'No Ads') return false;
       if (currentView === 'No Meta Pixel' && l.meta_pixel_status !== 'No Pixel') return false;
       if (currentView === 'High Value' && (l.estimated_retainer || 0) < 2400) return false;
-      if (currentView === 'Needs Follow-Up' && l.pipeline_stage !== 'Contacted' && l.pipeline_stage !== 'Audit Sent') return false;
+      if (
+        currentView === 'Needs Follow-Up' &&
+        l.pipeline_stage !== 'Contacted' &&
+        l.pipeline_stage !== 'Audit Sent'
+      )
+        return false;
       if (currentView === 'New Leads' && l.pipeline_stage !== 'New Lead') return false;
-      if (stageFilter !== 'All' && l.pipeline_stage !== stageFilter) return false;
-      if (nicheFilter !== 'All' && l.niche !== nicheFilter) return false;
-      if (countryFilter !== 'All' && l.country !== countryFilter) return false;
-      if (ownerFilter !== 'All' && l.owner !== ownerFilter) return false;
-      if (l.lead_score < scoreRange[0] || l.lead_score > scoreRange[1]) return false;
-      if (debouncedSearchQuery.trim()) {
-        const q = debouncedSearchQuery.toLowerCase();
-        const matchesName = l.business_name?.toLowerCase().includes(q);
-        const matchesContact = l.contact_name?.toLowerCase().includes(q);
-        const matchesPhone = l.phone?.toLowerCase().includes(q);
-        const matchesEmail = l.email?.toLowerCase().includes(q);
-        const matchesCity = l.city?.toLowerCase().includes(q);
-        const matchesNiche = l.niche?.toLowerCase().includes(q);
-        const matchesGaps = l.gaps?.some((g) => g.toLowerCase().includes(q));
-        const matchesId = l.lead_id?.toLowerCase().includes(q);
-        const matchesOwner = l.owner?.toLowerCase().includes(q);
-        if (!matchesName && !matchesContact && !matchesPhone && !matchesEmail && !matchesCity && !matchesNiche && !matchesGaps && !matchesId && !matchesOwner) {
-          return false;
-        }
+
+      // 2. Advanced Column Header Filters (incorporating Unified Global Search)
+      if (!evaluateLeadAgainstFilters(l, columnFilters, activities)) {
+        return false;
       }
+
       return true;
     });
-  }, [leads, currentView, stageFilter, nicheFilter, countryFilter, ownerFilter, debouncedSearchQuery, scoreRange]);
+  }, [
+    leads,
+    currentView,
+    columnFilters,
+    activities,
+  ]);
 
   // Sorted Leads
   const sortedLeads = useMemo(() => {
@@ -288,24 +309,85 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
 
   // Paginated Leads
   const totalPages = Math.max(1, Math.ceil(sortedLeads.length / pageSize));
+
+  // Clamp page if out of bounds
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [totalPages, currentPage]);
+
   const paginatedLeads = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
     return sortedLeads.slice(start, start + pageSize);
   }, [sortedLeads, currentPage, pageSize]);
 
-  const sortLeads = (field: keyof Lead, direction?: 'asc' | 'desc') => {
+  // Sort handler
+  const handleSort = (field: keyof Lead) => {
     if (sortField === field) {
-      setSortOrder(direction || (sortOrder === 'asc' ? 'desc' : 'asc'));
+      setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc');
     } else {
       setSortField(field);
-      setSortOrder(direction || 'desc');
+      setSortOrder('desc');
     }
   };
 
-  const handleSort = (field: keyof Lead) => {
-    sortLeads(field);
+  // Filter Popover handlers
+  const handleOpenPopover = (
+    key: keyof ColumnFilters,
+    ref: React.RefObject<HTMLButtonElement | null>
+  ) => {
+    const titleMap: Record<keyof ColumnFilters, string> = {
+      serialNo: 'Serial No.',
+      business: 'Business Name',
+      location: 'Location',
+      contact: 'Contact Info',
+      gmb: 'GMB Presence',
+      website: 'Website Status',
+      gaps: 'Marketing Gaps',
+      opportunity: 'Service Opportunity',
+      score: 'Lead Score',
+      retainer: 'Retainer ($/mo)',
+      stage: 'Pipeline Stage',
+      assignedTo: 'Assigned To',
+      firstConnection: '1st Connection Attempt',
+      leadAdded: 'Lead Added Date',
+    };
+
+    if (activePopover?.key === key) {
+      setActivePopover(null);
+    } else {
+      setActivePopover({
+        key,
+        title: titleMap[key] || String(key),
+        ref,
+      });
+    }
   };
 
+  const handleApplyColumnFilter = (key: keyof ColumnFilters, value: any) => {
+    setColumnFilters((prev) => {
+      const next = { ...prev, [key]: value };
+      saveTableState({ columnFilters: next });
+      return next;
+    });
+  };
+
+  const handleClearColumnFilter = (key: keyof ColumnFilters) => {
+    setColumnFilters((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      saveTableState({ columnFilters: next });
+      return next;
+    });
+  };
+
+  const handleClearAllColumnFilters = () => {
+    setColumnFilters({});
+    saveTableState({ columnFilters: {} });
+  };
+
+  // Selection handlers
   const handleSelectAll = (checked: boolean) => {
     const next = new Set(selectedLeadIds);
     paginatedLeads.forEach((l) => {
@@ -338,7 +420,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     onSelectionChange(next);
   };
 
-  // ── Bulk Reassign via API ────────────────────────────────────────────────
+  // Bulk Reassign via API
   const handleBulkReassign = async () => {
     if (!selectedMemberId || selectedLeadIds.size === 0) return;
     setIsAssigning(true);
@@ -351,7 +433,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ leadIds: Array.from(selectedLeadIds), targetMemberId: selectedMemberId }),
+        body: JSON.stringify({
+          leadIds: Array.from(selectedLeadIds),
+          targetMemberId: selectedMemberId,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -394,7 +479,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     }));
 
     if (format === 'json') {
-      const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], {
+        type: 'application/json',
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -409,21 +496,57 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   };
 
   const ownerBadgeColor = (owner: string) => {
-    if (owner?.toLowerCase().includes('sophia')) return 'bg-violet-900/40 text-violet-300 border border-violet-500/30';
+    if (owner?.toLowerCase().includes('sophia'))
+      return 'bg-violet-900/40 text-violet-300 border border-violet-500/30';
     return 'bg-slate-800 text-slate-300 border border-slate-700/50';
   };
 
   const PaginationControls = (
-    <div className="p-3.5 border-b border-slate-800 bg-slate-900/40 flex items-center justify-between text-xs text-[var(--outline)]">
-      <div>
-        Showing {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, sortedLeads.length)} of {sortedLeads.length} leads
+    <div className="p-3.5 border-b border-slate-800 bg-slate-900/40 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--outline)]">
+      <div className="flex items-center gap-4">
+        <div>
+          Showing{' '}
+          <span className="font-semibold text-white font-mono">
+            {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
+            {Math.min(currentPage * pageSize, sortedLeads.length)}
+          </span>{' '}
+          of <span className="font-semibold text-white font-mono">{sortedLeads.length}</span> leads
+        </div>
+        <div className="flex items-center gap-1.5 text-slate-400">
+          <span>Rows:</span>
+          <select
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              setCurrentPage(1);
+            }}
+            className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
+          >
+            <option value={25}>25</option>
+            <option value={50}>50</option>
+            <option value={100}>100 (Default)</option>
+            <option value={200}>200</option>
+          </select>
+        </div>
       </div>
       <div className="flex items-center gap-2">
-        <button disabled={currentPage <= 1} onClick={() => setCurrentPage(Math.max(1, currentPage - 1))} className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed">
+        <button
+          disabled={currentPage <= 1}
+          onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
+          className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+          title="Previous Page"
+        >
           <ChevronLeft className="w-4 h-4" />
         </button>
-        <span className="font-mono text-[var(--on-surface-variant)]">Page {currentPage} of {totalPages}</span>
-        <button disabled={currentPage >= totalPages} onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))} className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed">
+        <span className="font-mono text-[var(--on-surface-variant)]">
+          Page {currentPage} of {totalPages}
+        </span>
+        <button
+          disabled={currentPage >= totalPages}
+          onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))}
+          className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+          title="Next Page"
+        >
           <ChevronRight className="w-4 h-4" />
         </button>
       </div>
@@ -431,14 +554,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   );
 
   return (
-    <div id="mca-leads-page" className="flex flex-col gap-4 w-full h-full min-h-0">
+    <div id="mca-leads-page" className="flex flex-col gap-3 w-full h-full min-h-0">
       {/* Top Header & Summary */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[var(--hud-border-base)]">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-extrabold text-white tracking-tight">Leads</h1>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] font-semibold">
-              {sortedLeads.length} total
+              {sortedLeads.length} of {leads.length} shown
             </span>
           </div>
         </div>
@@ -465,29 +588,54 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           </a>
 
           <div className="flex items-center gap-1 bg-slate-900 border border-slate-700/50 rounded-lg p-0.5">
-            <button onClick={() => setShowColumnConverter(true)} className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800">
-                <Table className="w-3.5 h-3.5" />
+            <button
+              onClick={() => setShowColumnConverter(true)}
+              title="Column Converter"
+              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+            >
+              <Table className="w-3.5 h-3.5" />
             </button>
-            <button onClick={() => onOpenImport?.('upload')} className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800">
-                <Upload className="w-3.5 h-3.5" />
+            <button
+              onClick={() => onOpenImport?.('upload')}
+              title="Import Leads"
+              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+            >
+              <Upload className="w-3.5 h-3.5" />
             </button>
-            <button onClick={() => handleExport('xlsx')} className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800">
-                <Download className="w-3.5 h-3.5" />
+            <button
+              onClick={() => handleExport('xlsx')}
+              title="Export XLSX"
+              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+            >
+              <Download className="w-3.5 h-3.5" />
             </button>
           </div>
-          
-          {/* Global delete button removed as per security requirements */}
         </div>
       </div>
 
-      {/* Filter Row & Search */}
+      {/* View Filter Row & Global Search */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-hide">
-          {(['All Leads','Hot Leads','No Website','No GMB','No Google Ads','No Meta Pixel','High Value','Needs Follow-Up','New Leads'] as ViewFilterType[]).map((view) => (
+          {(
+            [
+              'All Leads',
+              'Hot Leads',
+              'No Website',
+              'No GMB',
+              'No Google Ads',
+              'No Meta Pixel',
+              'High Value',
+              'Needs Follow-Up',
+              'New Leads',
+            ] as ViewFilterType[]
+          ).map((view) => (
             <button
               key={view}
-              onClick={() => { setCurrentView(view); setCurrentPage(1); }}
-              className={`px-3 py-1.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-all ${
+              onClick={() => {
+                setCurrentView(view);
+                setCurrentPage(1);
+              }}
+              className={`px-3 py-1.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-all cursor-pointer ${
                 currentView === view
                   ? 'bg-slate-700 text-white shadow-sm'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
@@ -497,246 +645,514 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             </button>
           ))}
         </div>
-        
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1 max-w-sm">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
-              onFocus={() => setShowRecentSearches(true)}
-              onBlur={() => setTimeout(() => setShowRecentSearches(false), 200)}
-              placeholder="Search leads..."
-              className="w-full bg-slate-950 border border-slate-800 rounded-md pl-8 pr-3 py-1.5 text-[11px] text-white focus:outline-none focus:border-indigo-500 transition-all placeholder:text-slate-600"
-            />
-            {showRecentSearches && recentSearches.length > 0 && (
-              <div className="absolute top-full left-0 right-0 z-20 mt-1 bg-slate-900 border border-slate-700 rounded-md shadow-lg py-1">
-                <div className="px-3 py-1 text-[10px] text-slate-500 font-semibold uppercase">Recent Searches</div>
-                {recentSearches.map((query) => (
-                  <button
-                    key={query}
-                    onClick={() => { setSearchQuery(query); setShowRecentSearches(false); }}
-                    className="w-full text-left px-3 py-1.5 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
-                  >
-                    {query}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-           <button
-            onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
-            className={`p-1.5 rounded-md border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
-              showAdvancedFilters || stageFilter !== 'All' || nicheFilter !== 'All' || ownerFilter !== 'All'
-                ? 'bg-indigo-600/20 border-indigo-500/40 text-indigo-300'
-                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-          </button>
-        </div>
       </div>
 
-      {/* Advanced Filters */}
-      {showAdvancedFilters && (
-        <div className="p-3 rounded-lg bg-slate-950/50 border border-slate-800 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-[11px]">
-          {/* ... Advanced filters ... */}
-        </div>
-      )}
+      {/* Active Filter Chips Bar */}
+      <ActiveFilterChips
+        filters={columnFilters}
+        onRemoveFilter={handleClearColumnFilter}
+        onClearAll={handleClearAllColumnFilters}
+        filteredCount={sortedLeads.length}
+        totalCount={leads.length}
+      />
+
       {/* CRM Table */}
-      <div className="rounded-lg border border-[var(--hud-border-base)] bg-[var(--hud-graphite)] shadow-xl h-[calc(100vh-280px)] flex flex-col">
+      <div className="rounded-lg border border-[var(--hud-border-base)] bg-[var(--hud-graphite)] shadow-xl flex-1 min-h-[580px] flex flex-col relative overflow-hidden">
         {PaginationControls}
-        <div className="flex-1 overflow-auto min-h-0" ref={scrollRef}>
+        <div
+          className="flex-1 overflow-auto min-h-0"
+          ref={scrollRef}
+          onScroll={handleScroll}
+        >
           <table className="min-w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 z-10">
+            <thead className="sticky top-0 z-10 shadow-sm">
               <tr className="border-b border-[var(--hud-border-base)] bg-[var(--surface-container)] text-[var(--outline)] font-bold text-[9px] uppercase tracking-[0.12em]">
                 <th className="p-2.5 w-8 text-center bg-[var(--surface-container)]"></th>
                 <th className="p-2.5 w-8 text-center bg-[var(--surface-container)]">
                   <input
                     type="checkbox"
-                    checked={paginatedLeads.length > 0 && paginatedLeads.every((l) => selectedLeadIds.has(l.lead_id) || (l.id && selectedLeadIds.has(String(l.id))))}
+                    checked={
+                      paginatedLeads.length > 0 &&
+                      paginatedLeads.every(
+                        (l) =>
+                          selectedLeadIds.has(l.lead_id) ||
+                          (l.id && selectedLeadIds.has(String(l.id)))
+                      )
+                    }
                     onChange={(e) => handleSelectAll(e.target.checked)}
-                    className="rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500"
+                    className="rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                   />
                 </th>
-                <th onClick={() => handleSort('lead_id')} className="p-2.5 cursor-pointer hover:text-white min-w-[100px] bg-[var(--surface-container)]">
-                  <div className="flex items-center gap-1.5"><span>Serial No.</span><ArrowUpDown className="w-3 h-3" /></div>
+
+                {/* 1. Serial No */}
+                <TableColumnHeader
+                  columnKey="serialNo"
+                  sortKey="lead_id"
+                  title="Serial No."
+                  className="min-w-[110px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('id')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 2. Business */}
+                <TableColumnHeader
+                  columnKey="business"
+                  sortKey="business_name"
+                  title="Business / Search"
+                  className="min-w-[170px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('business_name')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 3. Location */}
+                <TableColumnHeader
+                  columnKey="location"
+                  sortKey="city"
+                  title="Location"
+                  className="min-w-[110px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('city')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 4. Contact */}
+                <TableColumnHeader
+                  columnKey="contact"
+                  sortKey="phone"
+                  title="Contact"
+                  className="min-w-[110px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('phone')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 5. GMB */}
+                <TableColumnHeader
+                  columnKey="gmb"
+                  sortKey="gmb_status"
+                  title="GMB"
+                  className="min-w-[95px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('gmb_status')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 6. Website */}
+                <TableColumnHeader
+                  columnKey="website"
+                  sortKey="website_status"
+                  title="Website"
+                  className="min-w-[95px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('website_status')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 7. Gaps */}
+                <TableColumnHeader
+                  columnKey="gaps"
+                  title="Gaps"
+                  className="min-w-[130px]"
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 8. Opportunity */}
+                <TableColumnHeader
+                  columnKey="opportunity"
+                  sortKey="recommended_service"
+                  title="Opportunity"
+                  className="min-w-[130px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('recommended_service')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 9. Score */}
+                <TableColumnHeader
+                  columnKey="score"
+                  sortKey="lead_score"
+                  title="Score"
+                  align="center"
+                  className="min-w-[80px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('lead_score')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 10. Retainer */}
+                <TableColumnHeader
+                  columnKey="retainer"
+                  sortKey="estimated_retainer"
+                  title="Retainer"
+                  align="right"
+                  className="min-w-[110px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('estimated_retainer')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 11. Stage */}
+                <TableColumnHeader
+                  columnKey="stage"
+                  sortKey="pipeline_stage"
+                  title="Stage"
+                  align="center"
+                  className="min-w-[105px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('pipeline_stage')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 12. Assigned To */}
+                <TableColumnHeader
+                  columnKey="assignedTo"
+                  sortKey="owner"
+                  title="Assigned To"
+                  className="min-w-[130px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('owner')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 13. 1st Connection Attempt */}
+                <TableColumnHeader
+                  columnKey="firstConnection"
+                  sortKey="first_connection_attempt"
+                  title="1st Connection"
+                  className="min-w-[125px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('first_connection_attempt' as any)}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                {/* 14. Lead Added */}
+                <TableColumnHeader
+                  columnKey="leadAdded"
+                  sortKey="created_at"
+                  title="Lead Added"
+                  className="min-w-[110px]"
+                  currentSortField={String(sortField)}
+                  sortOrder={sortOrder}
+                  onSort={() => handleSort('created_at')}
+                  filters={columnFilters}
+                  activePopoverKey={activePopover?.key || null}
+                  onOpenPopover={handleOpenPopover}
+                />
+
+                <th className="p-2.5 text-center min-w-[70px] bg-[var(--surface-container)]">
+                  Actions
                 </th>
-                <th onClick={() => handleSort('business_name')} className="p-2.5 cursor-pointer hover:text-white min-w-[160px] bg-[var(--surface-container)]">
-                  <div className="flex items-center gap-1.5"><span>Business</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th className="p-2.5 min-w-[90px] bg-[var(--surface-container)]">Location</th>
-                <th className="p-2.5 min-w-[100px] bg-[var(--surface-container)]">Contact</th>
-                <th className="p-2.5 min-w-[80px] bg-[var(--surface-container)]">GMB</th>
-                <th className="p-2.5 min-w-[80px] bg-[var(--surface-container)]">Website</th>
-                <th className="p-2.5 min-w-[120px] bg-[var(--surface-container)]">Gaps</th>
-                <th className="p-2.5 min-w-[120px] bg-[var(--surface-container)]">Opportunity</th>
-                <th onClick={() => handleSort('lead_score')} className="p-2.5 cursor-pointer hover:text-white text-center min-w-[60px] bg-[var(--surface-container)]">
-                  <div className="flex items-center justify-center gap-1.5"><span>Score</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th onClick={() => handleSort('estimated_retainer')} className="p-2.5 cursor-pointer hover:text-white text-right min-w-[90px] bg-[var(--surface-container)]">
-                  <div className="flex items-center justify-end gap-1.5"><span>Retainer</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th onClick={() => handleSort('pipeline_stage')} className="p-2.5 cursor-pointer hover:text-white text-center min-w-[90px] bg-[var(--surface-container)]">
-                  <div className="flex items-center justify-center gap-1.5"><span>Stage</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th onClick={() => handleSort('owner')} className="p-2.5 cursor-pointer hover:text-white min-w-[120px] bg-[var(--surface-container)]">
-                  <div className="flex items-center gap-1.5"><span>Assigned To</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th onClick={() => handleSort('first_connection_attempt' as any)} className="p-2.5 cursor-pointer hover:text-white min-w-[100px] bg-[var(--surface-container)]">
-                  <div className="flex items-center gap-1.5"><span>1st Connection Attempt</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th onClick={() => handleSort('created_at')} className="p-2.5 cursor-pointer hover:text-white min-w-[100px] bg-[var(--surface-container)]">
-                  <div className="flex items-center gap-1.5"><span>Lead Added</span><ArrowUpDown className="w-3 h-3" /></div>
-                </th>
-                <th className="p-2.5 text-center min-w-[60px] bg-[var(--surface-container)]">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--hud-border-dim)]">
               {paginatedLeads.length === 0 ? (
                 <tr>
-                  <td colSpan={16} className="p-12 text-center text-[var(--outline)]">
+                  <td colSpan={17} className="p-12 text-center text-[var(--outline)]">
                     <div className="flex flex-col items-center gap-3">
                       <Search className="w-10 h-10 text-slate-600" />
-                      <p className="font-semibold">No leads match your current filters.</p>
-                      <p className="text-xs text-slate-500">Try adjusting your search or filter criteria.</p>
+                      <p className="font-semibold text-white">No leads match your current filter criteria.</p>
+                      <p className="text-xs text-slate-400">
+                        Try adjusting or clearing your column filters or search query.
+                      </p>
+                      {countActiveColumnFilters(columnFilters) > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleClearAllColumnFilters}
+                          className="mt-2 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                        >
+                          Clear All Column Filters
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
               ) : (
-                paginatedLeads.map((lead) => {
-                  const isSelected = selectedLeadIds.has(lead.lead_id) || (lead.id ? selectedLeadIds.has(String(lead.id)) : false);
+                paginatedLeads.map((lead, idx) => {
+                  const isSelected =
+                    selectedLeadIds.has(lead.lead_id) ||
+                    (lead.id ? selectedLeadIds.has(String(lead.id)) : false);
                   const isExpanded = expandedLeadId === lead.lead_id;
+
                   return (
-                    <React.Fragment key={lead.lead_id}>
-                      <tr className={`
+                    <React.Fragment key={lead.lead_id || (lead.id ? String(lead.id) : `lead-${idx}`)}>
+                      <tr
+                        className={`
                         hover:bg-[var(--surface-container)]/40 transition-colors group 
                         ${isSelected ? 'bg-[rgba(0,255,157,0.04)]' : ''}
-                        ${(lead.lead_score ?? 0) >= 75 ? 'ring-1 ring-inset ring-green-500/30 shadow-[0_0_8px_rgba(34,197,94,0.15)]' : ''}
-                      `}>
+                        ${
+                          (lead.lead_score ?? 0) >= 75
+                            ? 'ring-1 ring-inset ring-green-500/30 shadow-[0_0_8px_rgba(34,197,94,0.15)]'
+                            : ''
+                        }
+                      `}
+                      >
                         <td className="p-2.5 text-center">
-                          <button onClick={() => setExpandedLeadId(isExpanded ? null : lead.lead_id)}>
-                            {isExpanded ? <ChevronUp className="w-3.5 h-3.5 text-[var(--outline)]" /> : <ChevronDown className="w-3.5 h-3.5 text-[var(--outline)]" />}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedLeadId(isExpanded ? null : lead.lead_id)
+                            }
+                            className="cursor-pointer"
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5 text-[var(--outline)]" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--outline)]" />
+                            )}
                           </button>
                         </td>
                         <td className="p-2.5 text-center">
                           <input
                             type="checkbox"
                             checked={isSelected}
-                            onChange={(e) => { e.stopPropagation(); handleSelectRow(lead); }}
-                            className="rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500"
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              handleSelectRow(lead);
+                            }}
+                            className="rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                           />
                         </td>
-                        <td className="p-2.5 font-mono text-[10px] text-slate-400">{lead.id}</td>
-                        <td className="p-2.5 min-w-[160px]">
-                          <div 
-                            onClick={(e) => { 
-                              e.stopPropagation(); 
+                        <td className="p-2.5 font-mono text-[10px] text-slate-400">
+                          {lead.id || lead.lead_id}
+                        </td>
+                        <td className="p-2.5 min-w-[170px]">
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
                               onSelectLead(lead);
-                            }} 
+                            }}
                             className="cursor-pointer group-hover:text-[var(--secondary)] font-bold text-slate-100 flex items-center gap-1.5"
                           >
-                            <span className="truncate max-w-[140px]">{lead.business_name}</span>
-                            {lead.is_hot_target && <Flame className="w-3.5 h-3.5 text-amber-400 fill-amber-400 flex-shrink-0" />}
+                            <span className="truncate max-w-[150px]">
+                              {lead.business_name}
+                            </span>
+                            {lead.is_hot_target && (
+                              <Flame className="w-3.5 h-3.5 text-amber-400 fill-amber-400 flex-shrink-0" />
+                            )}
                           </div>
                         </td>
-                        <td className="p-2.5 text-[var(--on-surface-variant)] whitespace-nowrap">{lead.city || '—'}</td>
-                        <td className="p-2.5 whitespace-nowrap text-[var(--on-surface-variant)]">{lead.phone || '—'}</td>
+                        <td className="p-2.5 text-[var(--on-surface-variant)] whitespace-nowrap">
+                          {lead.city || '—'}
+                        </td>
+                        <td className="p-2.5 whitespace-nowrap text-[var(--on-surface-variant)] font-mono text-[11px]">
+                          {lead.phone || '—'}
+                        </td>
                         <td className="p-2.5 whitespace-nowrap">
-                          <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${
-                            (!lead.gmb_status || lead.gmb_status === 'No GMB')
-                              ? 'bg-rose-900/40 text-rose-300'
-                              : lead.gmb_status === 'Thin GMB'
-                              ? 'bg-amber-900/40 text-amber-300'
-                              : 'bg-emerald-900/40 text-emerald-300'
-                          }`}>
+                          <span
+                            className={`text-xs px-1.5 py-0.5 rounded font-medium ${
+                              !lead.gmb_status || lead.gmb_status === 'No GMB'
+                                ? 'bg-rose-900/40 text-rose-300'
+                                : lead.gmb_status === 'Thin GMB'
+                                ? 'bg-amber-900/40 text-amber-300'
+                                : 'bg-emerald-900/40 text-emerald-300'
+                            }`}
+                          >
                             {lead.gmb_status || 'No GMB'}
                           </span>
                         </td>
                         <td className="p-2.5 whitespace-nowrap">
-                          <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${lead.website_status === 'No Website' ? 'bg-rose-900/40 text-rose-300' : 'text-[var(--outline)]'}`}>
+                          <span
+                            className={`text-xs px-1.5 py-0.5 rounded font-medium ${
+                              lead.website_status === 'No Website'
+                                ? 'bg-rose-900/40 text-rose-300'
+                                : 'text-[var(--outline)]'
+                            }`}
+                          >
                             {lead.website_status || 'Active'}
                           </span>
                         </td>
-                        <td className="p-2.5 min-w-[120px]">
-                          <span className="text-[var(--on-surface-variant)] text-[11px] leading-tight">{lead.gaps?.slice(0, 2).join(', ') || '—'}{lead.gaps?.length > 2 ? ` +${lead.gaps.length - 2}` : ''}</span>
+                        <td className="p-2.5 min-w-[130px]">
+                          <span className="text-[var(--on-surface-variant)] text-[11px] leading-tight">
+                            {lead.gaps?.slice(0, 2).join(', ') || '—'}
+                            {lead.gaps && lead.gaps.length > 2
+                              ? ` +${lead.gaps.length - 2}`
+                              : ''}
+                          </span>
                         </td>
-                        <td className="p-2.5 min-w-[120px]">
-                          <span className="text-[var(--on-surface-variant)] text-[11px]">{lead.recommended_service || '—'}</span>
+                        <td className="p-2.5 min-w-[130px]">
+                          <span className="text-[var(--on-surface-variant)] text-[11px]">
+                            {lead.recommended_service || '—'}
+                          </span>
                         </td>
                         <td className="p-2.5 text-center font-mono font-bold text-[var(--on-surface)]">
-                          <span className={`inline-block px-1.5 py-0.5 rounded text-xs font-bold ${lead.lead_score >= 80 ? 'text-emerald-300' : lead.lead_score >= 60 ? 'text-amber-300' : 'text-slate-300'}`}>
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded text-xs font-bold ${
+                              lead.lead_score >= 80
+                                ? 'text-emerald-300 bg-emerald-950/40'
+                                : lead.lead_score >= 60
+                                ? 'text-amber-300 bg-amber-950/40'
+                                : 'text-slate-300'
+                            }`}
+                          >
                             {lead.lead_score}
                           </span>
                         </td>
                         <td className="p-2.5 text-right whitespace-nowrap font-mono text-[var(--primary-container)] text-xs">
                           ${(lead.estimated_retainer || 0).toLocaleString()}/mo
                         </td>
-                        <td className="p-2.5 text-center min-w-[90px]">
+                        <td className="p-2.5 text-center min-w-[105px]">
                           <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-medium whitespace-nowrap">
                             {lead.pipeline_stage}
                           </span>
                         </td>
-                        <td className="p-2.5 min-w-[120px]">
-                          <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium truncate max-w-[110px] block ${ownerBadgeColor(lead.owner || '')}`}>
+                        <td className="p-2.5 min-w-[130px]">
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium truncate max-w-[120px] block ${ownerBadgeColor(
+                              lead.owner || ''
+                            )}`}
+                          >
                             {lead.owner || 'Unassigned'}
                           </span>
                         </td>
-                        <td className="p-2.5 text-[10px] text-slate-500">
+                        <td className="p-2.5 text-[10px] text-slate-500 whitespace-nowrap">
                           {(() => {
                             const leadActivities = activities
-                              .filter((a) => a.lead_id === lead.lead_id || (a.metadata as any)?.publicLeadId === lead.lead_id)
-                              .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-                            const firstContact = leadActivities.find((a) => 
-                              ['call_attempted', 'call_completed', 'call_connected', 'call_started', 'ai_call_made'].includes(a.type)
+                              .filter(
+                                (a) =>
+                                  a.lead_id === lead.lead_id ||
+                                  (a.metadata as any)?.publicLeadId === lead.lead_id
+                              )
+                              .sort(
+                                (a, b) =>
+                                  new Date(a.timestamp).getTime() -
+                                  new Date(b.timestamp).getTime()
+                              );
+                            const firstContact = leadActivities.find((a) =>
+                              [
+                                'call_attempted',
+                                'call_completed',
+                                'call_connected',
+                                'call_started',
+                                'ai_call_made',
+                              ].includes(a.type)
                             );
-                            return firstContact ? `${new Date(firstContact.timestamp).toLocaleDateString()} ${new Date(firstContact.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} — ${firstContact.metadata?.call_outcome || 'Connected'}` : 'N/A';
+                            return firstContact
+                              ? `${new Date(
+                                  firstContact.timestamp
+                                ).toLocaleDateString()} ${new Date(
+                                  firstContact.timestamp
+                                ).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}`
+                              : 'N/A';
                           })()}
                         </td>
-                        <td className="p-2.5 text-[10px] text-slate-400 font-mono">{lead.created_at ? new Date(lead.created_at).toLocaleDateString() : '—'}</td>
-                        <td className="p-2.5 text-center min-w-[60px] flex gap-2 justify-center">
-                          <button 
-                            onClick={(e) => { 
-                              e.stopPropagation(); 
-                              onSelectLead(lead);
-                            }} 
-                            className="text-xs text-[var(--secondary)] hover:text-[var(--secondary)] font-semibold"
-                          >
-                            View
-                          </button>
+                        <td className="p-2.5 text-[10px] text-slate-400 font-mono whitespace-nowrap">
+                          {lead.created_at
+                            ? new Date(lead.created_at).toLocaleDateString()
+                            : '—'}
+                        </td>
+                        <td className="p-2.5 text-center min-w-[70px]">
+                          <div className="flex gap-2 justify-center items-center">
                             <button
-                            onClick={(e) => {
+                              type="button"
+                              onClick={(e) => {
                                 e.stopPropagation();
-                                if(window.confirm('Delete this lead?')) {
-                                    onDeleteLead(lead.lead_id);
+                                onSelectLead(lead);
+                              }}
+                              className="text-xs text-[var(--secondary)] hover:text-white font-semibold cursor-pointer"
+                            >
+                              View
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (window.confirm(`Delete lead "${lead.business_name}"?`)) {
+                                  onDeleteLead(lead.lead_id);
                                 }
-                            }}
-                            className="text-rose-400 hover:text-rose-300"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                              }}
+                              className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                              title="Delete Lead"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                       {isExpanded && (
-                        <tr className="bg-slate-950/50">
-                          <td colSpan={14} className="px-6 py-3">
+                        <tr className="bg-slate-950/60">
+                          <td colSpan={17} className="px-6 py-3">
                             <div className="text-xs text-slate-300 grid grid-cols-2 md:grid-cols-4 gap-3">
                               <div>
                                 <span className="text-slate-500 font-semibold">GMB:</span>{' '}
                                 {lead.gmb_rating && lead.gmb_review_count ? (
                                   `${lead.gmb_status} (${lead.gmb_rating} ★, ${lead.gmb_review_count} reviews)`
                                 ) : (
-                                  <span className="text-rose-400 font-bold">No Google Presence</span>
+                                  <span className="text-rose-400 font-bold">
+                                    No Google Presence
+                                  </span>
                                 )}
                               </div>
-                              <div><span className="text-slate-500 font-semibold">Website:</span> {lead.website || 'No Website'}</div>
-                              <div><span className="text-slate-500 font-semibold">All Gaps:</span> {lead.gaps?.join(', ') || '—'}</div>
-                              <div><span className="text-slate-500 font-semibold">Email:</span> {lead.email || '—'}</div>
-                              <div><span className="text-slate-500 font-semibold">Niche:</span> {lead.niche || '—'}</div>
-                              <div><span className="text-slate-500 font-semibold">State:</span> {lead.state || '—'}</div>
-                              <div><span className="text-slate-500 font-semibold">Retainer:</span> ${(lead.estimated_retainer || 0).toLocaleString()}/mo</div>
-                              <div><span className="text-slate-500 font-semibold">Assigned:</span> {lead.owner || 'Unassigned'}</div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Website:</span>{' '}
+                                {lead.website || 'No Website'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">All Gaps:</span>{' '}
+                                {lead.gaps?.join(', ') || '—'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Email:</span>{' '}
+                                {lead.email || '—'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Niche:</span>{' '}
+                                {lead.niche || '—'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">State:</span>{' '}
+                                {lead.state || '—'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Retainer:</span> $
+                                {(lead.estimated_retainer || 0).toLocaleString()}/mo
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Assigned:</span>{' '}
+                                {lead.owner || 'Unassigned'}
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -749,37 +1165,99 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           </table>
         </div>
 
-        {/* Pagination */}
-        <div className="p-3.5 border-t border-slate-800 bg-slate-900/40 flex items-center justify-between text-xs text-[var(--outline)]">
-          <div>
-            Showing {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, sortedLeads.length)} of {sortedLeads.length} leads
+        {/* Bottom Pagination */}
+        <div className="p-3.5 border-t border-slate-800 bg-slate-900/40 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--outline)]">
+          <div className="flex items-center gap-4">
+            <div>
+              Showing{' '}
+              <span className="font-semibold text-white font-mono">
+                {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
+                {Math.min(currentPage * pageSize, sortedLeads.length)}
+              </span>{' '}
+              of <span className="font-semibold text-white font-mono">{sortedLeads.length}</span> leads
+            </div>
+            <div className="flex items-center gap-1.5 text-slate-400">
+              <span>Rows:</span>
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setCurrentPage(1);
+                }}
+                className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
+              >
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+                <option value={100}>100 (Default)</option>
+                <option value={200}>200</option>
+              </select>
+            </div>
           </div>
           <div className="flex items-center gap-2">
-            <button disabled={currentPage <= 1} onClick={() => setCurrentPage(Math.max(1, currentPage - 1))} className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed">
+            <button
+              disabled={currentPage <= 1}
+              onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
+              className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              title="Previous Page"
+            >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="font-mono text-[var(--on-surface-variant)]">Page {currentPage} of {totalPages}</span>
-            <button disabled={currentPage >= totalPages} onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))} className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed">
+            <span className="font-mono text-[var(--on-surface-variant)]">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              disabled={currentPage >= totalPages}
+              onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))}
+              className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              title="Next Page"
+            >
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
       </div>
 
-      {/* ── Bulk Reassign Modal (fully wired to API) ──────────────────────── */}
+      {/* Popover */}
+      {activePopover && (
+        <TableHeaderFilterPopover
+          columnKey={activePopover.key}
+          title={activePopover.title}
+          isOpen={Boolean(activePopover)}
+          onClose={() => setActivePopover(null)}
+          triggerRef={activePopover.ref}
+          filters={columnFilters}
+          onApply={handleApplyColumnFilter}
+          onClear={handleClearColumnFilter}
+          leads={leads}
+          activities={activities}
+        />
+      )}
+
+      {/* Bulk Reassign Modal */}
       {showBulkReassignModal && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
-                <h3 className="text-sm font-bold text-white">Bulk Assign {selectedLeadIds.size} Leads</h3>
-                <p className="text-xs text-[var(--outline)] mt-0.5">Reassign selected leads to a sales team member</p>
+                <h3 className="text-sm font-bold text-white">
+                  Bulk Assign {selectedLeadIds.size} Leads
+                </h3>
+                <p className="text-xs text-[var(--outline)] mt-0.5">
+                  Reassign selected leads to a sales team member
+                </p>
               </div>
-              <button onClick={() => setShowBulkReassignModal(false)} className="text-[var(--outline)] hover:text-white"><X className="w-4 h-4" /></button>
+              <button
+                onClick={() => setShowBulkReassignModal(false)}
+                className="text-[var(--outline)] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
             <div className="space-y-2">
-              <label className="text-xs text-slate-300 font-semibold block">Select Sales Team Member:</label>
+              <label className="text-xs text-slate-300 font-semibold block">
+                Select Sales Team Member:
+              </label>
               {teamMembers.length === 0 ? (
                 <p className="text-xs text-[var(--outline)] italic">Loading team members…</p>
               ) : (
@@ -790,7 +1268,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 >
                   <option value="">— Select a team member —</option>
                   {teamMembers.map((m) => (
-                    <option key={m.id} value={String(m.id)}>{m.displayName} ({m.role})</option>
+                    <option key={m.id} value={String(m.id)}>
+                      {m.displayName} ({m.role})
+                    </option>
                   ))}
                 </select>
               )}
@@ -804,7 +1284,13 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <button onClick={() => { setShowBulkReassignModal(false); setAssignError(null); }} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold hover:bg-slate-700">
+              <button
+                onClick={() => {
+                  setShowBulkReassignModal(false);
+                  setAssignError(null);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold hover:bg-slate-700"
+              >
                 Cancel
               </button>
               <button
@@ -813,9 +1299,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 className="px-4 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-500 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
               >
                 {isAssigning ? (
-                  <><span className="animate-spin inline-block w-3 h-3 border-2 border-white/30 border-t-white rounded-full" /> Assigning…</>
+                  <>
+                    <span className="animate-spin inline-block w-3 h-3 border-2 border-white/30 border-t-white rounded-full" />{' '}
+                    Assigning…
+                  </>
                 ) : (
-                  <><UserCheck className="w-3.5 h-3.5" /> Assign {selectedLeadIds.size} Leads</>
+                  <>
+                    <UserCheck className="w-3.5 h-3.5" /> Assign {selectedLeadIds.size} Leads
+                  </>
                 )}
               </button>
             </div>
@@ -828,10 +1319,21 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-white">Bulk Update Stage ({selectedLeadIds.size} Leads)</h3>
-              <button onClick={() => setShowBulkStageModal(false)} className="text-[var(--outline)] hover:text-white"><X className="w-4 h-4" /></button>
+              <h3 className="text-sm font-bold text-white">
+                Bulk Update Stage ({selectedLeadIds.size} Leads)
+              </h3>
+              <button
+                onClick={() => setShowBulkStageModal(false)}
+                className="text-[var(--outline)] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <select value={bulkStageTarget} onChange={(e) => setBulkStageTarget(e.target.value as PipelineStage)} className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)]">
+            <select
+              value={bulkStageTarget}
+              onChange={(e) => setBulkStageTarget(e.target.value as PipelineStage)}
+              className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)]"
+            >
               <option value="New Lead">New Lead</option>
               <option value="Contacted">Contacted</option>
               <option value="Audit Sent">Audit Sent</option>
@@ -841,8 +1343,13 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               <option value="Archived">Archived</option>
             </select>
             <div className="flex justify-end gap-2 pt-2">
-              <button onClick={() => setShowBulkStageModal(false)} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
-              <button 
+              <button
+                onClick={() => setShowBulkStageModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
                 disabled={isBulkUpdating}
                 onClick={async () => {
                   setIsBulkUpdating(true);
@@ -866,17 +1373,29 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <div className="flex items-center gap-3 text-rose-400">
               <AlertCircle className="w-6 h-6" />
-              <h3 className="text-sm font-bold text-white">Delete {selectedLeadIds.size} Leads?</h3>
+              <h3 className="text-sm font-bold text-white">
+                Delete {selectedLeadIds.size} Leads?
+              </h3>
             </div>
-            <p className="text-xs text-slate-300 leading-relaxed">This cannot be undone. {selectedLeadIds.size} lead records will be permanently removed.</p>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              This cannot be undone. {selectedLeadIds.size} lead records will be permanently removed.
+            </p>
             <div className="flex justify-end gap-2 pt-2">
-              <button onClick={() => setShowConfirmDelete(false)} className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
-              <button onClick={() => { 
-                if (selectedLeadIds.size === 0) return;
-                onBulkDelete(Array.from(selectedLeadIds)); 
-                onSelectionChange(new Set()); 
-                setShowConfirmDelete(false); 
-              }} className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-500">
+              <button
+                onClick={() => setShowConfirmDelete(false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  if (selectedLeadIds.size === 0) return;
+                  onBulkDelete(Array.from(selectedLeadIds));
+                  onSelectionChange(new Set());
+                  setShowConfirmDelete(false);
+                }}
+                className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-500"
+              >
                 Confirm Delete
               </button>
             </div>
