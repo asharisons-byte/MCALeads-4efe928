@@ -229,6 +229,10 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   });
 
   const paginatedLeads = filteredAssignLeads.slice(leadsPage * leadsRowsPerPage, leadsPage * leadsRowsPerPage + leadsRowsPerPage);
+  const paginatedLeadIds = paginatedLeads.map((l) => getLeadId(l));
+  const selectedOnPageCount = paginatedLeadIds.filter((id) => selectedLeads.includes(id)).length;
+  const allPageLeadsSelected = paginatedLeads.length > 0 && selectedOnPageCount === paginatedLeads.length;
+  const somePageLeadsSelected = selectedOnPageCount > 0 && selectedOnPageCount < paginatedLeads.length;
   const unassignedCount = assignLeads.filter((l) => !getLeadOwner(l) || isSophiaOwned(l)).length;
   const sophiaCount = assignLeads.filter(isSophiaOwned).length;
   const assignedCount = assignLeads.filter((l) => getLeadOwner(l) && !isSophiaOwned(l)).length;
@@ -642,7 +646,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
                 <Chip
                   key={f}
                   label={f === 'all' ? `All (${assignLeads.length})` : f === 'sophia' ? `Sophia (${sophiaCount})` : f === 'assigned' ? `Team (${assignedCount})` : `Unassigned (${unassignedCount})`}
-                  onClick={() => { setLeadsFilter(f); setLeadsPage(0); }}
+                  onClick={() => { setLeadsFilter(f); setLeadsPage(0); setSelectedLeads([]); }}
                   color={leadsFilter === f ? 'primary' : 'default'}
                   variant={leadsFilter === f ? 'filled' : 'outlined'}
                   size="small"
@@ -653,7 +657,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
                 type="text"
                 placeholder="Search leads or owner…"
                 value={leadsSearch}
-                onChange={(e) => { setLeadsSearch(e.target.value); setLeadsPage(0); }}
+                onChange={(e) => { setLeadsSearch(e.target.value); setLeadsPage(0); setSelectedLeads([]); }}
                 style={{ marginLeft: 'auto', padding: '4px 10px', borderRadius: 6, border: '1px solid #444', background: '#1e293b', color: '#e2e8f0', fontSize: 12, width: 220 }}
               />
               {leadsLoading && <CircularProgress size={18} />}
@@ -665,10 +669,15 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
                   <TableRow>
                     <TableCell padding="checkbox">
                       <Checkbox
-                        indeterminate={selectedLeads.length > 0 && selectedLeads.length < filteredAssignLeads.length}
-                        checked={filteredAssignLeads.length > 0 && selectedLeads.length === filteredAssignLeads.length}
+                        indeterminate={somePageLeadsSelected}
+                        checked={allPageLeadsSelected}
                         onChange={(e) => {
-                          setSelectedLeads(e.target.checked ? filteredAssignLeads.map((l) => getLeadId(l)) : []);
+                          if (e.target.checked) {
+                            setSelectedLeads((prev) => Array.from(new Set([...prev, ...paginatedLeadIds])));
+                          } else {
+                            const pageIdSet = new Set(paginatedLeadIds);
+                            setSelectedLeads((prev) => prev.filter((id) => !pageIdSet.has(id)));
+                          }
                         }}
                       />
                     </TableCell>
@@ -747,8 +756,8 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
               count={filteredAssignLeads.length}
               rowsPerPage={leadsRowsPerPage}
               page={leadsPage}
-              onPageChange={(e, p) => setLeadsPage(p)}
-              onRowsPerPageChange={(e) => { setLeadsRowsPerPage(parseInt(e.target.value, 10)); setLeadsPage(0); }}
+              onPageChange={(e, p) => { setLeadsPage(p); setSelectedLeads([]); }}
+              onRowsPerPageChange={(e) => { setLeadsRowsPerPage(parseInt(e.target.value, 10)); setLeadsPage(0); setSelectedLeads([]); }}
             />
           </Card>
         </Box>

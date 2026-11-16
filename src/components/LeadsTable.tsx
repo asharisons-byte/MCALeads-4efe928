@@ -173,6 +173,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   // Scroll ref
   const internalScrollRef = useRef<HTMLDivElement>(null);
   const scrollRef = propScrollRef || internalScrollRef;
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
   const [showColumnConverter, setShowColumnConverter] = useState(false);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
 
@@ -387,17 +388,35 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     saveTableState({ columnFilters: {} });
   };
 
-  // Selection handlers
+  const isLeadSelected = (lead: Lead): boolean =>
+    Boolean(
+      (lead.lead_id && selectedLeadIds.has(lead.lead_id)) ||
+      (lead.id !== undefined && lead.id !== null && selectedLeadIds.has(String(lead.id)))
+    );
+
+  const selectedOnPageCount = useMemo(
+    () => paginatedLeads.filter(isLeadSelected).length,
+    [paginatedLeads, selectedLeadIds]
+  );
+  const allPageSelected = paginatedLeads.length > 0 && selectedOnPageCount === paginatedLeads.length;
+  const somePageSelected = selectedOnPageCount > 0 && selectedOnPageCount < paginatedLeads.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = somePageSelected;
+    }
+  }, [somePageSelected]);
+
+  // Selection handlers (scoped strictly to current paginated page)
   const handleSelectAll = (checked: boolean) => {
     const next = new Set(selectedLeadIds);
     paginatedLeads.forEach((l) => {
       const key = l.lead_id || String(l.id);
-      const altKey = l.id ? String(l.id) : '';
+      const altKey = l.id !== undefined && l.id !== null ? String(l.id) : '';
       if (checked) {
-        next.add(key);
-        if (altKey) next.add(altKey);
+        if (key) next.add(key);
       } else {
-        next.delete(key);
+        if (key) next.delete(key);
         if (altKey) next.delete(altKey);
       }
     });
@@ -407,15 +426,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   const handleSelectRow = (lead: Lead) => {
     const next = new Set(selectedLeadIds);
     const key = lead.lead_id || String(lead.id);
-    const altKey = lead.id ? String(lead.id) : '';
-    const isCurrentlySelected = next.has(key) || (altKey ? next.has(altKey) : false);
+    const altKey = lead.id !== undefined && lead.id !== null ? String(lead.id) : '';
+    const isCurrentlySelected = isLeadSelected(lead);
 
     if (isCurrentlySelected) {
-      next.delete(key);
+      if (key) next.delete(key);
       if (altKey) next.delete(altKey);
     } else {
-      next.add(key);
-      if (altKey) next.add(altKey);
+      if (key) next.add(key);
     }
     onSelectionChange(next);
   };
@@ -519,6 +537,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             onChange={(e) => {
               setPageSize(Number(e.target.value));
               setCurrentPage(1);
+              onSelectionChange(new Set());
             }}
             className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
           >
@@ -532,7 +551,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       <div className="flex items-center gap-2">
         <button
           disabled={currentPage <= 1}
-          onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
+          onClick={() => {
+            setCurrentPage(Math.max(1, currentPage - 1));
+            onSelectionChange(new Set());
+          }}
           className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
           title="Previous Page"
         >
@@ -543,7 +565,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
         </span>
         <button
           disabled={currentPage >= totalPages}
-          onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))}
+          onClick={() => {
+            setCurrentPage(Math.min(totalPages, currentPage + 1));
+            onSelectionChange(new Set());
+          }}
           className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
           title="Next Page"
         >
@@ -670,15 +695,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 <th className="p-2.5 w-8 text-center bg-[var(--surface-container)]"></th>
                 <th className="p-2.5 w-8 text-center bg-[var(--surface-container)]">
                   <input
+                    ref={selectAllCheckboxRef}
                     type="checkbox"
-                    checked={
-                      paginatedLeads.length > 0 &&
-                      paginatedLeads.every(
-                        (l) =>
-                          selectedLeadIds.has(l.lead_id) ||
-                          (l.id && selectedLeadIds.has(String(l.id)))
-                      )
-                    }
+                    checked={allPageSelected}
                     onChange={(e) => handleSelectAll(e.target.checked)}
                     className="rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                   />
@@ -1183,6 +1202,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 onChange={(e) => {
                   setPageSize(Number(e.target.value));
                   setCurrentPage(1);
+                  onSelectionChange(new Set());
                 }}
                 className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
               >
@@ -1196,7 +1216,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           <div className="flex items-center gap-2">
             <button
               disabled={currentPage <= 1}
-              onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
+              onClick={() => {
+                setCurrentPage(Math.max(1, currentPage - 1));
+                onSelectionChange(new Set());
+              }}
               className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
               title="Previous Page"
             >
@@ -1207,7 +1230,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             </span>
             <button
               disabled={currentPage >= totalPages}
-              onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))}
+              onClick={() => {
+                setCurrentPage(Math.min(totalPages, currentPage + 1));
+                onSelectionChange(new Set());
+              }}
               className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
               title="Next Page"
             >
