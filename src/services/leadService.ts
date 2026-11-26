@@ -39,13 +39,14 @@ leadEvents.on('communication_sent', async (leadId: string) => {
  * Asks the server to move the lead New Lead -> Contacted in the main database
  * (it never touches leads that are already further along), then tells the UI to refresh.
  */
-export async function markLeadContacted(leadId: string, channel: string = 'Outreach'): Promise<boolean> {
+export async function markLeadContacted(
+  leadId: string,
+  channel: string = 'Outreach',
+  previousStage?: string
+): Promise<boolean> {
   if (!leadId) return false;
-  
-  // Guard: Only advance if the lead is in the 'New Lead' stage.
-  const currentLeads = await getLeads();
-  const lead = currentLeads.find(l => l.lead_id === leadId);
-  if (!lead || lead.pipeline_stage !== 'New Lead') return false;
+
+  const isSms = String(channel).toUpperCase().includes('SMS');
 
   try {
     const token = await getAuthToken();
@@ -58,7 +59,11 @@ export async function markLeadContacted(leadId: string, channel: string = 'Outre
     });
     if (!res.ok) return false;
     const data = await res.json();
-    if (data?.changed) {
+    const becameContacted =
+      Boolean(data?.changed) ||
+      (previousStage === 'New Lead' && data?.status === 'Contacted');
+
+    if (becameContacted) {
       addActivity({
         id: `act-contacted-${Date.now()}`,
         activity_id: `act-contacted-${Date.now()}`,
@@ -76,9 +81,20 @@ export async function markLeadContacted(leadId: string, channel: string = 'Outre
       } as ActivityEvent);
     }
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('lead-stage-changed', { detail: { leadId, changed: Boolean(data?.changed) } }));
+      window.dispatchEvent(
+        new CustomEvent('lead-stage-changed', {
+          detail: {
+            leadId,
+            changed: Boolean(data?.changed),
+            status: data?.status,
+            channel,
+            firstConnectionAttempt: data?.firstConnectionAttempt,
+            firstConnectionLabel: data?.firstConnectionLabel || (isSms ? 'SMS-1' : undefined),
+          },
+        })
+      );
     }
-    return Boolean(data?.changed);
+    return Boolean(data?.changed) || data?.status === 'Contacted';
   } catch (e) {
     console.warn('markLeadContacted failed', e);
     return false;
@@ -219,6 +235,11 @@ export function mapDbLeadToModel(dbLead: any): Lead {
       changed_by: h.changedBy || h.changed_by || 'Sophia',
       reason: h.reason || 'Pipeline progression',
     })),
+    first_connection_attempt: dbLead.firstConnectionAttempt
+      ? new Date(dbLead.firstConnectionAttempt).toISOString()
+      : (dbLead.first_connection_attempt || raw.first_connection_attempt || undefined),
+    first_connection_label:
+      raw.first_connection_label || dbLead.firstConnectionLabel || dbLead.first_connection_label || undefined,
     created_at: dbLead.createdAt ? new Date(dbLead.createdAt).toISOString() : (raw.created_at || new Date().toISOString()),
     updated_at: dbLead.updatedAt ? new Date(dbLead.updatedAt).toISOString() : (raw.updated_at || new Date().toISOString()),
   };

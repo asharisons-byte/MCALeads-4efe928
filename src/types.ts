@@ -486,6 +486,7 @@ export interface Lead {
   latest_call_intelligence?: CallIntelligence;
   next_best_action?: NextBestAction;
   first_connection_attempt?: string;
+  first_connection_label?: string;
 
   // Phase 3B: Advanced Lead Intelligence & AI Lead Scoring Engine
   intelligence?: LeadIntelligence;

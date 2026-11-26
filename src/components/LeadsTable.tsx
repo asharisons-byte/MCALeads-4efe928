@@ -1083,13 +1083,37 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                                 'call_connected',
                                 'call_started',
                                 'ai_call_made',
+                                'sms_sent',
                               ].includes(a.type)
                             );
-                            return firstContact
-                              ? `${new Date(
-                                  firstContact.timestamp
-                                ).toLocaleDateString()} ${new Date(
-                                  firstContact.timestamp
+                            const isSmsFirst =
+                              lead.first_connection_label === 'SMS-1' ||
+                              firstContact?.type === 'sms_sent';
+
+                            if (isSmsFirst) {
+                              const ts = firstContact?.timestamp || lead.first_connection_attempt;
+                              const titleStr = ts
+                                ? `${new Date(ts).toLocaleDateString()} ${new Date(
+                                    ts
+                                  ).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}`
+                                : 'SMS-1';
+                              return (
+                                <span
+                                  title={titleStr}
+                                  className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono font-bold text-[10px]"
+                                >
+                                  SMS-1
+                                </span>
+                              );
+                            }
+
+                            const ts = firstContact?.timestamp || lead.first_connection_attempt;
+                            return ts
+                              ? `${new Date(ts).toLocaleDateString()} ${new Date(
+                                  ts
                                 ).toLocaleTimeString([], {
                                   hour: '2-digit',
                                   minute: '2-digit',

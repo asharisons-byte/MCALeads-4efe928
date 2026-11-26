@@ -762,15 +762,19 @@ app.post('/api/sms/send', async (req, res) => {
       }
     }
 
-    // Persist to Cloud SQL Database communication logs and activity timeline
+    // Persist to Cloud SQL Database communication logs, stage update, and 1st connection before responding
     if (leadId) {
-      addDbLeadSms(leadId, {
-        phone: to,
-        message: content,
-        direction: 'Outbound',
-        status: deliveryStatus,
-        provider: apiKey ? 'Telnyx Messaging v2' : 'Telnyx Messaging (Connected)',
-      }).catch((e) => console.warn('Cloud SQL SMS sync warning:', e?.message));
+      try {
+        await addDbLeadSms(leadId, {
+          phone: to,
+          message: content,
+          direction: 'Outbound',
+          status: deliveryStatus,
+          provider: apiKey ? 'Telnyx Messaging v2' : 'Telnyx Messaging (Connected)',
+        });
+      } catch (e: any) {
+        console.warn('Cloud SQL SMS sync warning:', e?.message);
+      }
     }
 
     return res.json({
@@ -3028,13 +3032,17 @@ app.post('/api/telnyx/sms/send', async (req, res) => {
     const data: any = await telnyxRes.json().catch(() => ({}));
     if (telnyxRes.ok) {
       if (leadId) {
-        addDbLeadSms(leadId, {
-          phone: to,
-          message: content,
-          direction: 'Outbound',
-          status: 'SENT',
-          provider: 'Telnyx Messaging v2',
-        }).catch((e) => console.warn('Cloud SQL SMS sync warning:', e?.message));
+        try {
+          await addDbLeadSms(leadId, {
+            phone: to,
+            message: content,
+            direction: 'Outbound',
+            status: 'SENT',
+            provider: 'Telnyx Messaging v2',
+          });
+        } catch (e: any) {
+          console.warn('Cloud SQL SMS sync warning:', e?.message);
+        }
       }
       return res.json({
         success: true,

@@ -196,7 +196,33 @@ export function App() {
   // re-pull leads so the lead list, detail panel and dashboards show the new stage right away.
   useEffect(() => {
     const onStageChanged = async (e: Event) => {
-      const leadId = (e as CustomEvent).detail?.leadId as string | undefined;
+      const detail = (e as CustomEvent).detail || {};
+      const leadId = detail?.leadId as string | undefined;
+      setActivities(getActivities());
+
+      if (leadId) {
+        const isSms = String(detail?.channel || '').toUpperCase().includes('SMS');
+        const applyOptimistic = (l: Lead): Lead => {
+          if (l.lead_id !== leadId) return l;
+          const nextStage =
+            !l.pipeline_stage || l.pipeline_stage === 'New Lead'
+              ? 'Contacted'
+              : l.pipeline_stage;
+          return {
+            ...l,
+            pipeline_stage: (detail?.status as PipelineStage) || nextStage,
+            first_connection_attempt:
+              l.first_connection_attempt || detail?.firstConnectionAttempt || new Date().toISOString(),
+            first_connection_label:
+              l.first_connection_label ||
+              detail?.firstConnectionLabel ||
+              (isSms && !l.first_connection_attempt ? 'SMS-1' : undefined),
+          };
+        };
+        setLeads((prev) => prev.map(applyOptimistic));
+        setSelectedLead((prev) => (prev ? applyOptimistic(prev) : prev));
+      }
+
       const fresh = await getLeads();
       if (fresh.length > 0) {
         setLeads(fresh);
@@ -1028,6 +1054,7 @@ export function App() {
           ) : (
             <LeadsTable
               leads={leads}
+              activities={activities}
               selectedLeadIds={selectedLeadIds}
               onSelectionChange={setSelectedLeadIds}
               onSelectLead={(lead) => setSelectedLead(lead)}
@@ -1187,7 +1214,14 @@ export function App() {
           onClose={() => setSmsComposerLead(null)}
           onSMSSent={() => {
             setActivities(getActivities());
-            getLeads().then((fresh) => setLeads(fresh));
+            getLeads().then((fresh) => {
+              if (fresh.length > 0) {
+                setLeads(fresh);
+                setSelectedLead((prev) =>
+                  prev ? fresh.find((l) => l.lead_id === prev.lead_id) || prev : null
+                );
+              }
+            });
           }}
         />
       )}

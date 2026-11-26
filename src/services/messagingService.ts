@@ -652,14 +652,9 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     },
   };
 
-  saveSMSMessage(message);
+  await saveSMSMessage(message);
 
-  // New Lead -> Contacted in the main DB as soon as an SMS actually goes out
-  if (status !== 'FAILED') {
-    markLeadContacted(lead.lead_id, 'SMS');
-  }
-
-  // 1. Record Lead Activity Timeline
+  // 1. Record Lead Activity Timeline before refreshing UI listeners
   const activity: ActivityEvent = {
     id: `act-sms-${Date.now()}`,
     activity_id: `act-sms-${Date.now()}`,
@@ -704,6 +699,25 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     });
   } catch (e) {
     console.error('Failed to log SMS communication', e);
+  }
+
+  // 3. New Lead -> Contacted and 1st connection -> SMS-1 in the main DB as soon as SMS goes out
+  if (status !== 'FAILED') {
+    const contactedOk = await markLeadContacted(lead.lead_id, 'SMS', lead.pipeline_stage);
+    if (!contactedOk && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('lead-stage-changed', {
+          detail: {
+            leadId: lead.lead_id,
+            changed: lead.pipeline_stage === 'New Lead',
+            status: lead.pipeline_stage === 'New Lead' ? 'Contacted' : lead.pipeline_stage,
+            channel: 'SMS',
+            firstConnectionAttempt: lead.first_connection_attempt || timestamp,
+            firstConnectionLabel: lead.first_connection_label || (!lead.first_connection_attempt ? 'SMS-1' : undefined),
+          },
+        })
+      );
+    }
   }
 
   return { success: true, message, activity };

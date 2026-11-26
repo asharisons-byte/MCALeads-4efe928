@@ -625,18 +625,31 @@ export function evaluateLeadAgainstFilters(
   // 13. 1st Connection Attempt
   if (hasActiveColumnFilter(filters, 'firstConnection')) {
     const { status, fromDate, toDate } = filters.firstConnection!;
-    const leadActivities = activities.filter(
-      (a) => a.lead_id === lead.lead_id || (a.metadata as any)?.publicLeadId === lead.lead_id
-    );
+    const leadActivities = activities
+      .filter(
+        (a) => a.lead_id === lead.lead_id || (a.metadata as any)?.publicLeadId === lead.lead_id
+      )
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
     const firstContact = leadActivities.find((a) =>
-      ['call_attempted', 'call_completed', 'call_connected', 'call_started', 'ai_call_made'].includes(a.type)
+      [
+        'call_attempted',
+        'call_completed',
+        'call_connected',
+        'call_started',
+        'ai_call_made',
+        'sms_sent',
+      ].includes(a.type)
     );
+    const hasAttempt = Boolean(
+      firstContact || lead.first_connection_attempt || lead.first_connection_label
+    );
+    const attemptTimestamp = firstContact?.timestamp || lead.first_connection_attempt;
 
-    if (status === 'attempted' && !firstContact) return false;
-    if (status === 'not_attempted' && firstContact) return false;
+    if (status === 'attempted' && !hasAttempt) return false;
+    if (status === 'not_attempted' && hasAttempt) return false;
 
-    if (firstContact && (fromDate || toDate)) {
-      const contactTime = new Date(firstContact.timestamp).getTime();
+    if (attemptTimestamp && (fromDate || toDate)) {
+      const contactTime = new Date(attemptTimestamp).getTime();
       if (fromDate && contactTime < new Date(fromDate).getTime()) return false;
       if (toDate) {
         // end of that day

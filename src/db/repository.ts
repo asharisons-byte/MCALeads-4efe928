@@ -929,13 +929,23 @@ export async function deleteDbLeadNote(noteId: number) {
 export async function markDbLeadContacted(
   leadIdentifier: string | number,
   opts: { channel?: string; reason?: string } = {}
-): Promise<{ changed: boolean; status?: string }> {
-  const isNewLeadStatus = (s?: string | null) =>
-    !s || String(s).trim().toLowerCase().replace(/[_\s]+/g, ' ') === 'new lead';
+): Promise<{
+  changed: boolean;
+  status?: string;
+  firstConnectionAttempt?: string;
+  firstConnectionLabel?: string;
+}> {
+  const isNewLeadStatus = (s?: string | null) => {
+    const norm = String(s || '').trim().toLowerCase().replace(/[_\s]+/g, ' ');
+    return !norm || norm === 'new lead' || norm === 'new';
+  };
+  const isSmsChannel = String(opts.channel || '').trim().toUpperCase().includes('SMS');
   const reason = opts.reason || `Automatic: ${opts.channel || 'outreach'} activity logged`;
   const idNum = Number(leadIdentifier);
   let changed = false;
   let currentStatus: string | undefined;
+  let firstConnectionAttemptIso: string | undefined;
+  let firstConnectionLabel: string | undefined;
 
   if (isDbConfigured) {
     try {
@@ -943,31 +953,72 @@ export async function markDbLeadContacted(
         ? eq(schema.leads.leadId, String(leadIdentifier))
         : or(eq(schema.leads.id, idNum), eq(schema.leads.leadId, String(leadIdentifier)));
       const rows = await db
-        .select({ id: schema.leads.id, leadStatus: schema.leads.leadStatus })
+        .select({
+          id: schema.leads.id,
+          leadStatus: schema.leads.leadStatus,
+          firstConnectionAttempt: schema.leads.firstConnectionAttempt,
+          rawPayload: schema.leads.rawPayload,
+        })
         .from(schema.leads)
         .where(whereClause)
         .limit(1);
       const row = rows[0];
       if (row) {
         currentStatus = row.leadStatus;
+        const existingPayload = (row.rawPayload as Record<string, any>) || {};
+        firstConnectionAttemptIso = row.firstConnectionAttempt
+          ? new Date(row.firstConnectionAttempt).toISOString()
+          : undefined;
+        firstConnectionLabel = existingPayload.first_connection_label || undefined;
+
+        const updatePayload: Record<string, any> = {};
+
         if (isNewLeadStatus(row.leadStatus)) {
-          await db
-            .update(schema.leads)
-            .set({ leadStatus: 'Contacted', updatedAt: new Date() })
-            .where(eq(schema.leads.id, row.id));
+          updatePayload.leadStatus = 'Contacted';
           changed = true;
           currentStatus = 'Contacted';
-          try {
-            await db.insert(schema.leadStatusHistory).values({
-              leadId: row.id,
-              previousStatus: row.leadStatus || 'New Lead',
-              newStatus: 'Contacted',
-              changedBy: 'CRM Automation',
-              changeSource: 'Automation',
-              reason,
-            });
-          } catch (histErr: any) {
-            console.warn('markDbLeadContacted history skipped:', histErr?.message);
+        }
+
+        if (isSmsChannel && !row.firstConnectionAttempt && !existingPayload.first_connection_label) {
+          const now = new Date();
+          updatePayload.firstConnectionAttempt = now;
+          updatePayload.rawPayload = {
+            ...existingPayload,
+            first_connection_label: 'SMS-1',
+            first_connection_attempt: now.toISOString(),
+          };
+          firstConnectionAttemptIso = now.toISOString();
+          firstConnectionLabel = 'SMS-1';
+        } else if (isSmsChannel && !existingPayload.first_connection_label && !row.firstConnectionAttempt) {
+          const now = new Date();
+          updatePayload.rawPayload = {
+            ...existingPayload,
+            first_connection_label: 'SMS-1',
+          };
+          firstConnectionLabel = 'SMS-1';
+          firstConnectionAttemptIso = firstConnectionAttemptIso || now.toISOString();
+        }
+
+        if (Object.keys(updatePayload).length > 0) {
+          updatePayload.updatedAt = new Date();
+          await db
+            .update(schema.leads)
+            .set(updatePayload)
+            .where(eq(schema.leads.id, row.id));
+
+          if (changed) {
+            try {
+              await db.insert(schema.leadStatusHistory).values({
+                leadId: row.id,
+                previousStatus: row.leadStatus || 'New Lead',
+                newStatus: 'Contacted',
+                changedBy: 'CRM Automation',
+                changeSource: 'Automation',
+                reason,
+              });
+            } catch (histErr: any) {
+              console.warn('markDbLeadContacted history skipped:', histErr?.message);
+            }
           }
         }
       }
@@ -979,25 +1030,47 @@ export async function markDbLeadContacted(
   const mem = inMemoryLeads.find(
     (l) => (!isNaN(idNum) && l.id === idNum) || String(l.leadId) === String(leadIdentifier)
   );
-  if (mem && isNewLeadStatus(mem.leadStatus)) {
-    const prev = mem.leadStatus;
-    mem.leadStatus = 'Contacted';
-    mem.updatedAt = new Date();
-    mem.statusHistory = mem.statusHistory || [];
-    mem.statusHistory.unshift({
-      id: Date.now(),
-      leadId: mem.id,
-      previousStatus: prev,
-      newStatus: 'Contacted',
-      changedBy: 'CRM Automation',
-      reason,
-      createdAt: new Date(),
-    });
-    changed = true;
-    currentStatus = 'Contacted';
+  if (mem) {
+    if (isNewLeadStatus(mem.leadStatus)) {
+      const prev = mem.leadStatus;
+      mem.leadStatus = 'Contacted';
+      mem.updatedAt = new Date();
+      mem.statusHistory = mem.statusHistory || [];
+      mem.statusHistory.unshift({
+        id: Date.now(),
+        leadId: mem.id,
+        previousStatus: prev,
+        newStatus: 'Contacted',
+        changedBy: 'CRM Automation',
+        reason,
+        createdAt: new Date(),
+      });
+      changed = true;
+      currentStatus = 'Contacted';
+    } else if (!currentStatus) {
+      currentStatus = mem.leadStatus;
+    }
+
+    if (isSmsChannel && !mem.firstConnectionAttempt && !mem.rawPayload?.first_connection_label) {
+      const now = new Date();
+      mem.firstConnectionAttempt = now;
+      mem.rawPayload = {
+        ...(mem.rawPayload || {}),
+        first_connection_label: 'SMS-1',
+        first_connection_attempt: now.toISOString(),
+      };
+      mem.updatedAt = now;
+      firstConnectionAttemptIso = firstConnectionAttemptIso || now.toISOString();
+      firstConnectionLabel = firstConnectionLabel || 'SMS-1';
+    }
   }
 
-  return { changed, status: currentStatus };
+  return {
+    changed,
+    status: currentStatus,
+    firstConnectionAttempt: firstConnectionAttemptIso,
+    firstConnectionLabel,
+  };
 }
 
 export async function addDbLeadCall(leadId: string | number, callData: any) {
