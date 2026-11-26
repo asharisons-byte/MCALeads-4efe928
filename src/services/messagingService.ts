@@ -440,6 +440,17 @@ export async function generateSophiaSMS(
   const smsType = options.smsType || await detectSMSType(lead);
   const personalizationLevel = options.personalizationLevel || detectSMSPersonalizationLevel(lead);
 
+  const CONFIRM_FIRST_TYPES: SMSType[] = [
+    'Confirm Contact',
+    'Website Hook',
+    'Website Pitch',
+    'Objection Handler',
+  ];
+
+  if (CONFIRM_FIRST_TYPES.includes(smsType)) {
+    return generateLocalDeterministicSMS(lead, smsType, personalizationLevel, agencyConfig);
+  }
+
   try {
     const res = await fetch('/api/ai/generate-sms', {
       method: 'POST',
@@ -519,6 +530,22 @@ function generateLocalDeterministicSMS(
     case 'Re-Engagement':
       content = `${nameGreeting} — Sophia with ${senderAgency}. Reconnecting to see if expanding ${businessName}'s customer acquisition in ${city} is still a focus this quarter?`;
       break;
+    case 'Confirm Contact':
+      content = `Hi, is this ${businessName}?`;
+      break;
+
+    case 'Website Hook':
+      content = `Great, actually I was looking for your business on Google and I think your website is playing hide and seek because I couldn't find it. Just wanna ask, if I wanted to request a quote where would I go? Do you got a website where I can do that?`;
+      break;
+
+    case 'Website Pitch':
+      content = `To be honest this is what I do for a living. I created a modern, professional website demo for your business. It's completely free to view and if you like it, you can keep it for a small one time fee. If it's not the right fit, there's absolutely no obligation and you won't owe me anything. Would you be available for a quick call?`;
+      break;
+
+    case 'Objection Handler':
+      content = `I totally understand that. But if you are not having a website in 2026, clients will not trust you and will call one of your competitors who does. Not having a website today is like a shop without a nameboard — people may pass by but they won't know who you are. A website makes clients confident to choose you over others. And nowadays it's your most loyal employee — it keeps working even when you are snoring.`;
+      break;
+
     case 'Initial Outreach':
     default:
       if (personalizationLevel === 'High' && lead.gmb_rating && lead.gmb_review_count) {

@@ -247,7 +247,11 @@ export type SMSType =
   | 'Audit Follow-Up'
   | 'Information Follow-Up'
   | 'Proposal Follow-Up'
-  | 'Re-Engagement';
+  | 'Re-Engagement'
+  | 'Confirm Contact'
+  | 'Website Hook'
+  | 'Website Pitch'
+  | 'Objection Handler';
 
 export type ReplyIntent =
   | 'Interested'

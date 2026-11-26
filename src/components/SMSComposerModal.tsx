@@ -58,6 +58,57 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   const [showConfirm, setShowConfirm] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Confirm-First 3-step flow
+  const [confirmFirstMode, setConfirmFirstMode] = useState(false);
+  type ConfirmStep = 'step1' | 'step2' | 'step3' | 'step3b';
+  const [confirmStep, setConfirmStep] = useState<ConfirmStep>('step1');
+
+  const CONFIRM_STEP_TYPE: Record<ConfirmStep, SMSType> = {
+    step1: 'Confirm Contact',
+    step2: 'Website Hook',
+    step3: 'Website Pitch',
+    step3b: 'Objection Handler',
+  };
+
+  const CONFIRM_STEP_LABEL: Record<ConfirmStep, string> = {
+    step1: 'Step 1 — Confirm Contact',
+    step2: 'Step 2 — Website Hook',
+    step3: 'Step 3 — Pitch',
+    step3b: 'Step 3B — Objection Handler',
+  };
+
+  function activateConfirmFirst() {
+    setConfirmFirstMode(true);
+    setConfirmStep('step1');
+    setSmsType('Confirm Contact');
+    setContent('');
+    handleGenerate('Confirm Contact');
+  }
+
+  function deactivateConfirmFirst() {
+    setConfirmFirstMode(false);
+    setSmsType('Initial Outreach');
+    setContent('');
+  }
+
+  function advanceStep() {
+    const next: Record<ConfirmStep, ConfirmStep> = {
+      step1: 'step2', step2: 'step3', step3: 'step3b', step3b: 'step3b',
+    };
+    const nextStep = next[confirmStep];
+    setConfirmStep(nextStep);
+    setContent('');
+    setSmsType(CONFIRM_STEP_TYPE[nextStep]);
+    handleGenerate(CONFIRM_STEP_TYPE[nextStep]);
+  }
+
+  function jumpToObjection() {
+    setConfirmStep('step3b');
+    setContent('');
+    setSmsType('Objection Handler');
+    handleGenerate('Objection Handler');
+  }
+
   // Phone validation & eligibility check
   const phoneVal = validateAndNormalizePhone(lead.phone);
   const eligibility = checkSMSEligibility(lead, phoneVal);
@@ -73,12 +124,12 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
 
   if (!isOpen) return null;
 
-  async function handleGenerate() {
+  async function handleGenerate(overrideSmsType?: SMSType) {
     setIsGenerating(true);
     setErrorMessage(null);
     try {
       const result = await generateSophiaSMS(lead, {
-        smsType,
+        smsType: overrideSmsType ?? smsType,
         personalizationLevel,
       });
       setContent(result.content);
@@ -233,6 +284,47 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
             </div>
           )}
 
+          {/* Confirm-First Mode Toggle */}
+          <div className="flex items-center justify-between p-3 rounded-xl border border-slate-700 bg-slate-950/60">
+            <div>
+              <p className="text-xs font-semibold text-slate-200">Confirm-First Mode</p>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Sends "Hi, is this [Business]?" first — pitches only after they reply.
+              </p>
+            </div>
+            <button
+              onClick={() => confirmFirstMode ? deactivateConfirmFirst() : activateConfirmFirst()}
+              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                confirmFirstMode ? 'bg-sky-600' : 'bg-slate-700'
+              }`}
+            >
+              <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                confirmFirstMode ? 'translate-x-6' : 'translate-x-1'
+              }`} />
+            </button>
+          </div>
+
+          {/* Step Progress Indicator — Confirm-First only */}
+          {confirmFirstMode && (
+            <div className="p-3 rounded-xl border border-sky-500/30 bg-sky-950/20">
+              <p className="text-[11px] font-bold text-sky-300 uppercase tracking-wider mb-2">
+                {CONFIRM_STEP_LABEL[confirmStep]}
+              </p>
+              <div className="flex items-center gap-1.5">
+                {(['step1','step2','step3','step3b'] as ConfirmStep[]).map((s, i) => (
+                  <div key={s} className={`h-1.5 flex-1 rounded-full transition-colors ${
+                    s === confirmStep ? 'bg-sky-500'
+                    : i < (['step1','step2','step3','step3b'] as ConfirmStep[]).indexOf(confirmStep)
+                    ? 'bg-sky-800' : 'bg-slate-700'
+                  }`} />
+                ))}
+              </div>
+              <div className="flex justify-between mt-1 text-[10px] text-slate-500">
+                <span>Confirm</span><span>Hook</span><span>Pitch</span><span>Objection</span>
+              </div>
+            </div>
+          )}
+
           {/* Controls: SMS Type & Personalization */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -243,7 +335,7 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
                 id="sms-type-select"
                 value={smsType}
                 onChange={(e) => setSmsType(e.target.value as SMSType)}
-                disabled={!eligibility.canSend || isGenerating}
+                disabled={!eligibility.canSend || isGenerating || confirmFirstMode}
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 transition-colors"
               >
                 <option value="Loom Video Offer">🎬 Loom Video Offer (Recommended — 1st Contact)</option>
@@ -339,7 +431,7 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               id="sms-generate-btn"
-              onClick={handleGenerate}
+              onClick={() => handleGenerate()}
               disabled={!eligibility.canSend || isGenerating}
               className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
             >
@@ -375,6 +467,24 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
             >
               Cancel
             </button>
+
+            {confirmFirstMode && confirmStep !== 'step1' && confirmStep !== 'step3b' && (
+              <button
+                onClick={jumpToObjection}
+                className="px-3 py-2 rounded-lg bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/30 text-amber-300 text-xs font-semibold transition-colors"
+              >
+                Objection → 3B
+              </button>
+            )}
+            {confirmFirstMode && confirmStep !== 'step3b' && (
+              <button
+                onClick={advanceStep}
+                disabled={!content.trim()}
+                className="px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition-colors disabled:opacity-40"
+              >
+                They Replied ✓ → Next
+              </button>
+            )}
 
             <button
               id="sms-send-trigger-btn"
