@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
 import { auth, googleAuthProvider } from './lib/firebase';
 import { Sidebar, NavigationItem } from './components/Sidebar';
@@ -42,7 +42,7 @@ import { ClientPortalAgencyHub } from './components/client-portal/ClientPortalAg
 import { ClientPortalLayout } from './components/client-portal/ClientPortalLayout';
 import { ClientLoginView } from './components/client-portal/ClientLoginView';
 import { getEmailDrafts } from './services/emailService';
-import { getSMSMessages } from './services/messagingService';
+import { getSMSMessages, fetchUnreadSMSSummary } from './services/messagingService';
 import { getStoredCallRecords } from './services/telephonyService';
 import { getFollowUpTasks } from './services/callIntelligenceService';
 import { getAIApprovals } from './services/aiWorkforceService';
@@ -64,7 +64,7 @@ import {
 } from './services/leadService';
 import { analyzeLeadWithAI, batchAnalyzeLeads } from './services/geminiService';
 import type { BulkProgress } from './services/bulkQueueService';
-import { Lead, ActivityEvent, PipelineStage, CallRecord } from './types';
+import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo } from './types';
 import { AppRole } from './constants.js';
 import { normalizeAppRole } from './utils/roleUtils';
 import AcceptInvitePage from './components/AcceptInvitePage.js';
@@ -91,6 +91,7 @@ export function App() {
   const [clientPortalActiveUser, setClientPortalActiveUser] = useState<ClientPortalUser | null>(null);
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
   const [smsCount, setSmsCount] = useState(0);
+  const [unreadSmsByLead, setUnreadSmsByLead] = useState<Record<string, LeadSMSUnreadInfo>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set());
@@ -259,6 +260,66 @@ export function App() {
     }
     initData();
   }, [firebaseUser, accessDenied.denied]);
+
+  const refreshUnreadSms = useCallback(async () => {
+    if (!firebaseUser || accessDenied.denied) {
+      setUnreadSmsByLead({});
+      return;
+    }
+    try {
+      const { unreadByLead } = await fetchUnreadSMSSummary();
+      setUnreadSmsByLead(unreadByLead || {});
+    } catch (e) {
+      console.warn('Unread SMS refresh skipped', e);
+    }
+  }, [firebaseUser, accessDenied.denied]);
+
+  useEffect(() => {
+    if (!firebaseUser || accessDenied.denied) {
+      setUnreadSmsByLead({});
+      return;
+    }
+
+    refreshUnreadSms();
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        refreshUnreadSms();
+      }
+    }, 15000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshUnreadSms();
+      }
+    };
+
+    const onUnreadChanged = (e: Event) => {
+      const detail = (e as CustomEvent).detail || {};
+      const targetLeadId = detail?.leadId ? String(detail.leadId) : undefined;
+      const nextCount = typeof detail?.unreadCount === 'number' ? detail.unreadCount : undefined;
+      if (targetLeadId && nextCount !== undefined) {
+        setUnreadSmsByLead((prev) => {
+          const updated = { ...prev };
+          if (nextCount <= 0) {
+            delete updated[targetLeadId];
+          } else if (updated[targetLeadId]) {
+            updated[targetLeadId] = { ...updated[targetLeadId], unreadCount: nextCount };
+          }
+          return updated;
+        });
+      }
+      refreshUnreadSms();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('sms-unread-changed', onUnreadChanged);
+    return () => {
+      window.clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('sms-unread-changed', onUnreadChanged);
+    };
+  }, [firebaseUser, accessDenied.denied, refreshUnreadSms]);
 
   useLayoutEffect(() => {
     const container = document.querySelector('.hud-main-content');
@@ -794,6 +855,11 @@ export function App() {
             <LeadDetail
               lead={selectedLead}
               leads={leads}
+              unreadSmsCount={
+                unreadSmsByLead[selectedLead.lead_id]?.unreadCount ||
+                (selectedLead.id ? unreadSmsByLead[String(selectedLead.id)]?.unreadCount : 0) ||
+                0
+              }
               onBack={() => setSelectedLead(null)}
               onUpdateLead={handleUpdateLead}
               onAddNote={handleAddNote}
@@ -944,6 +1010,7 @@ export function App() {
             <LeadsPage
               leads={filteredLeads}
               activities={activities}
+              unreadSmsByLead={unreadSmsByLead}
               selectedLeadIds={selectedLeadIds}
               onSelectionChange={setSelectedLeadIds}
               onSelectLead={(lead) => setSelectedLead(lead)}
@@ -976,6 +1043,7 @@ export function App() {
               onRefreshData={() => {
                 getLeads().then((fresh) => setLeads(fresh));
                 setActivities(getActivities());
+                refreshUnreadSms();
               }}
               currentPage={currentPage}
               onPageChange={setCurrentPage}
@@ -1055,6 +1123,7 @@ export function App() {
             <LeadsTable
               leads={leads}
               activities={activities}
+              unreadSmsByLead={unreadSmsByLead}
               selectedLeadIds={selectedLeadIds}
               onSelectionChange={setSelectedLeadIds}
               onSelectLead={(lead) => setSelectedLead(lead)}

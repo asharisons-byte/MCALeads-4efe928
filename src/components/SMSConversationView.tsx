@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Lead, SMSMessage, SMSType, SophiaReplyAnalysis } from '../types';
 import {
   getSMSMessages,
   receiveInboundSMS,
   sendOutboundSMS,
+  markLeadSMSAsRead,
   checkSMSEligibility,
   validateAndNormalizePhone,
   calculateSmsSegments,
@@ -66,6 +67,7 @@ function isConfirmationReply(text: string): boolean {
 interface SMSConversationViewProps {
   lead: Lead;
   messages?: SMSMessage[];
+  unreadSmsCount?: number;
   onOpenComposer: (prefillContent?: string, stepType?: SMSType) => void;
   onMessageChange?: () => void;
 }
@@ -73,18 +75,54 @@ interface SMSConversationViewProps {
 export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   lead,
   messages: propMessages,
+  unreadSmsCount = 0,
   onOpenComposer,
   onMessageChange,
 }) => {
   const [messages, setMessages] = useState<SMSMessage[]>([]);
+  const unreadSmsCountRef = useRef<number>(unreadSmsCount);
+  unreadSmsCountRef.current = unreadSmsCount;
 
   useEffect(() => {
-    async function fetchMessages() {
-      setMessages(await getSMSMessages(lead.lead_id));
+    let cancelled = false;
+    async function fetchMessagesAndClearUnread() {
+      const loaded = await getSMSMessages(lead.lead_id, true);
+      if (cancelled) return;
+      setMessages(loaded);
+
+      const unreadIds = loaded
+        .filter((m) => m.direction === 'INBOUND' && m.is_read === false && typeof m.db_id === 'number')
+        .map((m) => m.db_id as number);
+
+      if (unreadIds.length > 0 || unreadSmsCountRef.current > 0) {
+        const res = await markLeadSMSAsRead(
+          lead.lead_id,
+          unreadIds.length > 0 ? unreadIds : undefined
+        );
+        if (!cancelled && res.success) {
+          unreadSmsCountRef.current = 0;
+          const nowIso = new Date().toISOString();
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.direction === 'INBOUND' && (unreadIds.length === 0 || (m.db_id && unreadIds.includes(m.db_id)))
+                ? { ...m, is_read: true, read_at: m.read_at || nowIso }
+                : m
+            )
+          );
+          onMessageChange?.();
+        }
+      }
     }
-    fetchMessages();
-    const timer = setInterval(fetchMessages, 15000); // pick up inbound replies from the webhook
-    return () => clearInterval(timer);
+    fetchMessagesAndClearUnread();
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        fetchMessagesAndClearUnread();
+      }
+    }, 15000); // pick up inbound replies from the webhook
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [lead.lead_id]);
   const [replyInput, setReplyInput] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -134,7 +172,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   }
 
   async function refresh() {
-    setMessages(await getSMSMessages(lead.lead_id));
+    setMessages(await getSMSMessages(lead.lead_id, true));
     if (onMessageChange) onMessageChange();
   }
 
@@ -150,7 +188,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         personalizationLevel: 'High',
       });
       setReplyInput('');
-      refresh();
+      await refresh();
     } catch (e: any) {
       console.error('Inline SMS send error', e);
     } finally {
@@ -168,7 +206,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         smsType: 'Follow-Up',
         personalizationLevel: 'High',
       });
-      refresh();
+      await refresh();
     } catch (e: any) {
       console.error('Failed to send suggested reply', e);
     } finally {

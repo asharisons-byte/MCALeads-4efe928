@@ -5,7 +5,16 @@ import dotenv from 'dotenv';
 import { telephonyManager } from './telephony-server.js';
 import { databaseRoutes } from './src/routes/databaseRoutes.js';
 import { integrationRoutes } from './src/routes/integrationRoutes.js';
-import { initDatabaseDefaults, saveDbAiContent, addDbLeadSms, recordDbInboundSms, getDbInboundSms } from './src/db/repository.js';
+import { resolveOptionalAuthUser, AuthRequest } from './src/middleware/auth.js';
+import {
+  initDatabaseDefaults,
+  saveDbAiContent,
+  addDbLeadSms,
+  recordDbInboundSms,
+  getDbLeadById,
+  resolveDbUserByAuth,
+  canUserAccessLead,
+} from './src/db/repository.js';
 import {
   getAuthoritativeFromNumber,
   getAuthoritativeConnectionId,
@@ -252,17 +261,7 @@ app.post('/api/sms/webhook', async (req, res) => {
   }
 });
 
-// Inbound SMS feed — the UI polls this so replies received by the webhook show up
-app.get('/api/sms/inbound', async (req, res) => {
-  try {
-    const since = req.query.since ? String(req.query.since) : undefined;
-    const messages = await getDbInboundSms(since);
-    return res.json({ messages });
-  } catch (error: any) {
-    console.error('[SMS Inbound Feed] Error:', error);
-    return res.status(500).json({ error: error.message });
-  }
-});
+// Note: GET /api/sms/inbound is served by databaseRoutes with requireAuth & role visibility
 
 // Server-side AI Lead Analysis Endpoint
 app.post('/api/ai/analyze-lead', async (req, res) => {
@@ -785,11 +784,21 @@ REP: "Appreciate your time — take a look whenever you get a chance and feel fr
 
 // Server-side SMS Dispatch Endpoint (Phase 2C & Phase 5C)
 // Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
-app.post('/api/sms/send', async (req, res) => {
+app.post('/api/sms/send', async (req: AuthRequest, res) => {
   try {
     const { to, leadId, content, smsType, agencyConfig } = req.body;
     if (!to || !content) {
       return res.status(400).json({ error: 'Recipient phone number and message content are required.' });
+    }
+
+    const authUser = await resolveOptionalAuthUser(req);
+    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+
+    if (dbUser && leadId) {
+      const targetLead = await getDbLeadById(leadId);
+      if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+      }
     }
 
     let providerMessageId = `msg_telnyx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -843,6 +852,8 @@ app.post('/api/sms/send', async (req, res) => {
           direction: 'Outbound',
           status: deliveryStatus,
           provider: apiKey ? 'Telnyx Messaging v2' : 'Telnyx Messaging (Connected)',
+          externalMessageId: providerMessageId,
+          user: dbUser || undefined,
         });
       } catch (e: any) {
         console.warn('Cloud SQL SMS sync warning:', e?.message);
@@ -3072,11 +3083,21 @@ app.post('/api/telnyx/voice/calls', async (req, res) => {
 });
 
 // Dedicated SMS send endpoint (mirrors /api/sms/send using authoritative Telnyx credentials)
-app.post('/api/telnyx/sms/send', async (req, res) => {
+app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
   try {
     const { to, content, leadId } = req.body;
     if (!to || !content) {
       return res.status(400).json({ error: 'Parameters "to" and "content" are required' });
+    }
+
+    const authUser = await resolveOptionalAuthUser(req);
+    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+
+    if (dbUser && leadId) {
+      const targetLead = await getDbLeadById(leadId);
+      if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+      }
     }
 
     const apiKey = process.env.TELNYX_API_KEY;
@@ -3111,6 +3132,8 @@ app.post('/api/telnyx/sms/send', async (req, res) => {
             direction: 'Outbound',
             status: 'SENT',
             provider: 'Telnyx Messaging v2',
+            externalMessageId: data.data?.id,
+            user: dbUser || undefined,
           });
         } catch (e: any) {
           console.warn('Cloud SQL SMS sync warning:', e?.message);

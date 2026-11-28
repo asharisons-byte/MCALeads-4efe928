@@ -35,8 +35,9 @@ import {
   Send,
   Mail,
   RotateCcw,
+  MessageSquare,
 } from 'lucide-react';
-import { Lead, PipelineStage, ViewFilterType, ActivityEvent } from '../types';
+import { Lead, PipelineStage, ViewFilterType, ActivityEvent, LeadSMSUnreadInfo } from '../types';
 import * as XLSX from 'xlsx';
 import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
@@ -60,6 +61,7 @@ interface TeamMember {
 interface LeadsTableProps {
   leads: Lead[];
   activities: ActivityEvent[];
+  unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
   selectedLeadIds: Set<string>;
   onSelectionChange: (ids: Set<string>) => void;
   onSelectLead: (lead: Lead) => void;
@@ -90,6 +92,7 @@ async function getAuthToken(): Promise<string | null> {
 export const LeadsTable: React.FC<LeadsTableProps> = ({
   leads,
   activities,
+  unreadSmsByLead,
   onSelectLead,
   onOpenImport,
   onOpenAddLead,
@@ -931,13 +934,23 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                     selectedLeadIds.has(lead.lead_id) ||
                     (lead.id ? selectedLeadIds.has(String(lead.id)) : false);
                   const isExpanded = expandedLeadId === lead.lead_id;
+                  const unreadInfo =
+                    unreadSmsByLead?.[lead.lead_id] ||
+                    (lead.id ? unreadSmsByLead?.[String(lead.id)] : undefined);
+                  const hasUnreadSms = Boolean(unreadInfo && unreadInfo.unreadCount > 0);
 
                   return (
                     <React.Fragment key={lead.lead_id || (lead.id ? String(lead.id) : `lead-${idx}`)}>
                       <tr
                         className={`
-                        hover:bg-[var(--surface-container)]/40 transition-colors group 
-                        ${isSelected ? 'bg-[rgba(0,255,157,0.04)]' : ''}
+                        transition-colors group 
+                        ${
+                          hasUnreadSms
+                            ? 'bg-sky-950/35 hover:bg-sky-900/40'
+                            : isSelected
+                            ? 'bg-[rgba(0,255,157,0.04)] hover:bg-[var(--surface-container)]/40'
+                            : 'hover:bg-[var(--surface-container)]/40'
+                        }
                         ${
                           (lead.lead_score ?? 0) >= 75
                             ? 'ring-1 ring-inset ring-green-500/30 shadow-[0_0_8px_rgba(34,197,94,0.15)]'
@@ -945,7 +958,11 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                         }
                       `}
                       >
-                        <td className="p-2.5 text-center">
+                        <td
+                          className={`p-2.5 text-center ${
+                            hasUnreadSms ? 'shadow-[inset_3px_0_0_0_rgb(56,189,248)]' : ''
+                          }`}
+                        >
                           <button
                             type="button"
                             onClick={() =>
@@ -980,15 +997,41 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                               e.stopPropagation();
                               onSelectLead(lead);
                             }}
-                            className="cursor-pointer group-hover:text-[var(--secondary)] font-bold text-slate-100 flex items-center gap-1.5"
+                            className={`cursor-pointer group-hover:text-[var(--secondary)] flex items-center gap-1.5 ${
+                              hasUnreadSms ? 'font-extrabold text-white' : 'font-bold text-slate-100'
+                            }`}
                           >
                             <span className="truncate max-w-[150px]">
                               {lead.business_name}
                             </span>
+                            {hasUnreadSms && unreadInfo && (
+                              <span
+                                title={`${unreadInfo.unreadCount} unread inbound SMS`}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-sky-500/20 text-sky-300 border border-sky-400/40 flex-shrink-0"
+                              >
+                                <MessageSquare className="w-2.5 h-2.5 text-sky-400" />
+                                <span>NEW</span>
+                                {unreadInfo.unreadCount > 1 && (
+                                  <span className="font-mono">{unreadInfo.unreadCount}</span>
+                                )}
+                              </span>
+                            )}
                             {lead.is_hot_target && (
                               <Flame className="w-3.5 h-3.5 text-amber-400 fill-amber-400 flex-shrink-0" />
                             )}
                           </div>
+                          {hasUnreadSms && unreadInfo?.latestMessage && (
+                            <div
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectLead(lead);
+                              }}
+                              title={unreadInfo.latestMessage}
+                              className="cursor-pointer mt-0.5 truncate max-w-[190px] text-[10px] text-sky-300/85 font-normal"
+                            >
+                              "{unreadInfo.latestMessage}"
+                            </div>
+                          )}
                         </td>
                         <td className="p-2.5 text-[var(--on-surface-variant)] whitespace-nowrap">
                           {lead.city || '—'}

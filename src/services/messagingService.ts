@@ -8,6 +8,7 @@ import {
   SophiaReplyAnalysis,
   PersonalizationLevel,
   ActivityEvent,
+  LeadSMSUnreadInfo,
 } from '../types';
 import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, updateLead, getLeads, markLeadContacted } from './leadService.js';
@@ -15,6 +16,15 @@ import { saveCommunication } from './communicationService.js';
 
 const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
+
+async function getAuthToken(): Promise<string | null> {
+  try {
+    const { auth } = await import('../lib/firebase.js');
+    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface PhoneValidationResult {
   valid: boolean;
@@ -324,9 +334,15 @@ let lastInboundSync = 0;
 async function syncInboundSMSFromServer(force = false): Promise<void> {
   const now = Date.now();
   if (!force && now - lastInboundSync < 8000) return;
+
+  const token = await getAuthToken();
+  if (!token) return;
+
   lastInboundSync = now;
   try {
-    const res = await fetch('/api/sms/inbound');
+    const res = await fetch('/api/sms/inbound', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
     if (!res.ok) return;
     const data = await res.json();
     const incoming: any[] = Array.isArray(data?.messages) ? data.messages : [];
@@ -334,18 +350,38 @@ async function syncInboundSMSFromServer(force = false): Promise<void> {
 
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     const existing: SMSMessage[] = raw ? JSON.parse(raw) : [];
-    const known = new Set(existing.map((m) => m.provider_message_id).filter(Boolean));
+    const byPid = new Map<string, number>();
+    existing.forEach((m, idx) => {
+      if (m.provider_message_id) byPid.set(m.provider_message_id, idx);
+    });
     const fresh: SMSMessage[] = [];
+    let mutatedExisting = false;
 
     for (const r of incoming) {
       const pid = r.externalMessageId || `srv_in_${r.id}`;
-      if (known.has(pid)) continue;
+      const existingIdx = byPid.get(pid);
+      if (existingIdx !== undefined) {
+        const cur = existing[existingIdx];
+        const nextIsRead = typeof r.isRead === 'boolean' ? r.isRead : cur.is_read;
+        const nextReadAt = r.readAt ?? cur.read_at ?? null;
+        if (cur.db_id !== r.id || cur.is_read !== nextIsRead || cur.read_at !== nextReadAt) {
+          existing[existingIdx] = {
+            ...cur,
+            db_id: r.id,
+            is_read: nextIsRead,
+            read_at: nextReadAt,
+          };
+          mutatedExisting = true;
+        }
+        continue;
+      }
       const ts = r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString();
       const phone = String(r.phone || '');
       const text = String(r.message || '');
       const stop = /^\s*(stop|stopall|unsubscribe|cancel|end|quit)\s*$/i.test(text);
       fresh.push({
         sms_id: `sms-in-${pid}`,
+        db_id: r.id,
         lead_id: String(r.leadId),
         phone_number: phone,
         phone_e164: phone,
@@ -356,11 +392,13 @@ async function syncInboundSMSFromServer(force = false): Promise<void> {
         received_at: ts,
         created_at: ts,
         updated_at: ts,
+        is_read: typeof r.isRead === 'boolean' ? r.isRead : undefined,
+        read_at: r.readAt ?? null,
         metadata: { provider: 'Telnyx Inbound Webhook' },
       } as SMSMessage);
     }
 
-    if (fresh.length > 0) {
+    if (fresh.length > 0 || mutatedExisting) {
       saveAllSMSMessages([...fresh, ...existing]);
     }
   } catch (e) {
@@ -368,9 +406,114 @@ async function syncInboundSMSFromServer(force = false): Promise<void> {
   }
 }
 
-export async function getSMSMessages(leadId?: string): Promise<SMSMessage[]> {
+export async function fetchUnreadSMSSummary(): Promise<{
+  unreadByLead: Record<string, LeadSMSUnreadInfo>;
+  totalUnread: number;
+}> {
+  const token = await getAuthToken();
+  if (!token) {
+    return { unreadByLead: {}, totalUnread: 0 };
+  }
+
   try {
-    await syncInboundSMSFromServer();
+    const res = await fetch('/api/sms/unread', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      return { unreadByLead: {}, totalUnread: 0 };
+    }
+    const data = await res.json();
+    return {
+      unreadByLead: (data?.unreadByLead && typeof data.unreadByLead === 'object' ? data.unreadByLead : {}) as Record<string, LeadSMSUnreadInfo>,
+      totalUnread: Number(data?.totalUnread || 0),
+    };
+  } catch (e) {
+    console.warn('Failed to fetch unread SMS summary', e);
+    return { unreadByLead: {}, totalUnread: 0 };
+  }
+}
+
+export async function markLeadSMSAsRead(
+  leadId: string | number,
+  messageIds?: number[]
+): Promise<{ success: boolean; unreadCount?: number; markedCount?: number }> {
+  const token = await getAuthToken();
+  if (!token) {
+    return { success: false };
+  }
+
+  try {
+    const res = await fetch('/api/sms/read', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        leadId: String(leadId),
+        ...(Array.isArray(messageIds) && messageIds.length > 0 ? { messageIds } : {}),
+      }),
+    });
+
+    if (!res.ok) {
+      return { success: false };
+    }
+
+    const data = await res.json();
+
+    // Update local message cache metadata cleanly (never authoritative)
+    try {
+      const raw = localStorage.getItem(SMS_STORAGE_KEY);
+      if (raw) {
+        const msgs: SMSMessage[] = JSON.parse(raw);
+        const nowIso = new Date().toISOString();
+        const leadStr = String(leadId);
+        let changed = false;
+        const updated = msgs.map((m) => {
+          if (
+            m.direction === 'INBOUND' &&
+            (m.lead_id === leadStr || (data?.leadId && m.lead_id === String(data.leadId))) &&
+            (!messageIds || messageIds.length === 0 || (m.db_id && messageIds.includes(m.db_id)))
+          ) {
+            if (m.is_read !== true) {
+              changed = true;
+              return { ...m, is_read: true, read_at: nowIso };
+            }
+          }
+          return m;
+        });
+        if (changed) saveAllSMSMessages(updated);
+      }
+    } catch {
+      // ignore local cache update failure
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('sms-unread-changed', {
+          detail: {
+            leadId: String(data?.leadId || leadId),
+            leadDbId: data?.leadDbId,
+            unreadCount: Number(data?.unreadCount ?? 0),
+          },
+        })
+      );
+    }
+
+    return {
+      success: true,
+      unreadCount: Number(data?.unreadCount ?? 0),
+      markedCount: Number(data?.markedCount ?? 0),
+    };
+  } catch (e) {
+    console.warn('Failed to mark SMS messages as read', e);
+    return { success: false };
+  }
+}
+
+export async function getSMSMessages(leadId?: string, forceSync = false): Promise<SMSMessage[]> {
+  try {
+    await syncInboundSMSFromServer(forceSync);
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     let messages: SMSMessage[] = raw ? JSON.parse(raw) : [];
 
@@ -594,9 +737,13 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   let status: SMSStatus = 'SENT';
 
   try {
+    const token = await getAuthToken();
     const res = await fetch('/api/sms/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: JSON.stringify({
         to: phoneVal.e164,
         leadId: lead.lead_id,
@@ -718,6 +865,9 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         })
       );
     }
+
+    // Replying to a lead clears its unread SMS indicator for the active user
+    await markLeadSMSAsRead(lead.lead_id);
   }
 
   return { success: true, message, activity };

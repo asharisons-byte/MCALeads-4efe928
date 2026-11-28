@@ -2,7 +2,7 @@ import express, { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
-import { requireAuth, AuthRequest } from '../middleware/auth.js';
+import { requireAuth, resolveOptionalAuthUser, AuthRequest } from '../middleware/auth.js';
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
 import {
   initDatabaseDefaults,
@@ -31,6 +31,11 @@ import {
   truncateAllLeads,
   deleteAllDbLeads,
   getDbTeamPerformance,
+  resolveDbUserByAuth,
+  getDbUnreadSmsSummary,
+  getDbLeadUnreadSms,
+  markDbSmsMessagesAsRead,
+  getDbInboundSms,
 } from '../db/repository.js';
 
 const router = express.Router();
@@ -168,6 +173,138 @@ Rules:
     return res.status(500).json({
       error: err?.message || 'Failed to generate reply',
     });
+  }
+});
+// ──────────────────────────────────────────────────────────────────────
+
+// ── SMS Read / Unread & Inbound Feed (Authenticated & Role-Scoped) ─────
+router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+
+    const summary = await getDbUnreadSmsSummary(dbUser);
+    return res.json({
+      unreadByLead: summary.unreadByLead,
+      totalUnread: summary.totalUnread,
+      userId: dbUser.id,
+    });
+  } catch (err: any) {
+    console.error('GET /api/sms/unread error:', err);
+    return res.status(500).json({ error: 'Failed to load unread SMS counts' });
+  }
+});
+
+router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+
+    const leadIdParam = String(req.params.leadId || '').trim();
+    if (!leadIdParam || leadIdParam.length > 120) {
+      return res.status(400).json({ error: 'Valid leadId is required' });
+    }
+
+    const result = await getDbLeadUnreadSms(dbUser, leadIdParam);
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'Lead not found' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+
+    return res.json({
+      leadDbId: result.leadDbId,
+      leadId: result.leadId,
+      unreadCount: result.unreadCount,
+      messages: result.messages,
+    });
+  } catch (err: any) {
+    console.error('GET /api/sms/unread/:leadId error:', err);
+    return res.status(500).json({ error: 'Failed to load lead unread SMS' });
+  }
+});
+
+router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+
+    const { leadId, messageIds } = req.body || {};
+    const leadIdStr = leadId !== undefined && leadId !== null ? String(leadId).trim() : '';
+    if (!leadIdStr || leadIdStr.length > 120) {
+      return res.status(400).json({ error: 'A valid leadId is required' });
+    }
+
+    let validatedMessageIds: number[] | undefined = undefined;
+    if (messageIds !== undefined) {
+      if (!Array.isArray(messageIds)) {
+        return res.status(400).json({ error: 'messageIds must be an array of positive integers' });
+      }
+      validatedMessageIds = messageIds.map((v: any) => Number(v));
+      if (validatedMessageIds.some((n) => !Number.isInteger(n) || n <= 0)) {
+        return res.status(400).json({ error: 'All messageIds must be positive integers' });
+      }
+    }
+
+    const result = await markDbSmsMessagesAsRead({
+      user: dbUser,
+      leadIdentifier: leadIdStr,
+      messageIds: validatedMessageIds,
+    });
+
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'Lead not found' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+
+    return res.json({
+      success: true,
+      leadDbId: result.leadDbId,
+      leadId: result.leadId,
+      markedCount: result.markedCount,
+      unreadCount: result.unreadCount,
+    });
+  } catch (err: any) {
+    console.error('POST /api/sms/read error:', err);
+    return res.status(500).json({ error: 'Failed to mark SMS messages as read' });
+  }
+});
+
+router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+
+    const since = req.query.since ? String(req.query.since) : undefined;
+    const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
+    const messages = await getDbInboundSms(since, { user: dbUser, leadIdentifier: leadId });
+    return res.json({ messages });
+  } catch (err: any) {
+    console.error('GET /api/sms/inbound error:', err);
+    return res.status(500).json({ error: 'Failed to load inbound SMS messages' });
   }
 });
 // ──────────────────────────────────────────────────────────────────────
@@ -750,9 +887,14 @@ router.post('/leads/:id/contacted', async (req: Request, res: Response) => {
 });
 
 // 13. Lead SMS: Log
-router.post('/leads/:id/sms', async (req: Request, res: Response) => {
+router.post('/leads/:id/sms', async (req: AuthRequest, res: Response) => {
   try {
-    const sms = await addDbLeadSms(req.params.id, req.body);
+    const authUser = await resolveOptionalAuthUser(req);
+    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+    const sms = await addDbLeadSms(req.params.id, {
+      ...req.body,
+      user: dbUser || undefined,
+    });
     return res.status(201).json({ sms });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });

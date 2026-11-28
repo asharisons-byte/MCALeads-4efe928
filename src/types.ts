@@ -301,7 +301,19 @@ export interface SMSMessage {
   reply_analysis?: SophiaReplyAnalysis;
   reply_to_sms_id?: string;
   is_ai_suggested_reply?: boolean;
+  db_id?: number;
+  is_read?: boolean;
+  read_at?: string | null;
   metadata?: Record<string, any>;
+}
+
+export interface LeadSMSUnreadInfo {
+  leadDbId: number;
+  leadId: string;
+  unreadCount: number;
+  latestMessage: string;
+  latestMessageId: number;
+  latestAt: string;
 }
 
 export interface Communication {

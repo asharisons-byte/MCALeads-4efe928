@@ -10,7 +10,7 @@ import { BulkManualMultiDialer } from './BulkManualMultiDialer';
 import { BulkAssignModal } from './BulkAssignModal';
 import { bulkUpdateStage, getLeads } from '../services/leadService';
 import { BulkQueueController, BulkProgress } from '../services/bulkQueueService';
-import { Lead, ActivityEvent, PipelineStage } from '../types';
+import { Lead, ActivityEvent, PipelineStage, LeadSMSUnreadInfo } from '../types';
 import { sendOutboundSMS, generateSophiaSMS } from '../services/messagingService';
 import { generateSophiaEmail, markEmailPrepared, saveEmailDraft, buildGmailComposeUrl } from '../services/emailService';
 import { checkAIBackend, runAICall, INTER_CALL_PAUSE_MS, bulkSleep } from '../services/bulkAICallService';
@@ -22,6 +22,7 @@ import { X } from 'lucide-react';
 interface LeadsPageProps {
   leads: Lead[];
   activities: ActivityEvent[];
+  unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
   selectedLeadIds: Set<string>;
   onSelectionChange: (ids: Set<string>) => void;
   onSelectLead: (lead: Lead) => void;

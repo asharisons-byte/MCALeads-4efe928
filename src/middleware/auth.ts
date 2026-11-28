@@ -52,3 +52,31 @@ export const requireAuth = async (
     return res.status(401).json({ error: 'Unauthorized: Invalid token' });
   }
 };
+
+export const resolveOptionalAuthUser = async (
+  req: AuthRequest
+): Promise<FirebaseUser | null> => {
+  if (req.user?.uid) return req.user;
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.split('Bearer ')[1];
+  if (!token || token.split('.').length !== 3) return null;
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: `https://securetoken.google.com/${PROJECT_ID}`,
+      audience: PROJECT_ID,
+    });
+    const user: FirebaseUser = {
+      uid: payload.sub as string,
+      email: payload.email as string | undefined,
+      name: payload.name as string | undefined,
+      picture: payload.picture as string | undefined,
+      email_verified: payload.email_verified as boolean | undefined,
+    };
+    req.user = user;
+    return user;
+  } catch {
+    return null;
+  }
+};

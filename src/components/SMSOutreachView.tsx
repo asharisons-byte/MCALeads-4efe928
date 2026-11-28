@@ -59,7 +59,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
   // Refresh data
   async function refreshData() {
-    setMessages(await getSMSMessages());
+    setMessages(await getSMSMessages(undefined, true));
     setOptOuts(getOptOutRegistry());
     if (onRefreshLeads) onRefreshLeads();
   }
@@ -280,6 +280,12 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                           <span className="font-bold text-xs text-white truncate">
                             {msg.business_name || lead?.business_name || 'Contractor'}
                           </span>
+
+                          {!isOutbound && msg.is_read === false && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-sky-500/20 text-sky-300 border border-sky-400/40">
+                              NEW
+                            </span>
+                          )}
 
                           {msg.reply_analysis?.intent && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">

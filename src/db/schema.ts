@@ -8,6 +8,8 @@ import {
   boolean,
   numeric,
   jsonb,
+  uniqueIndex,
+  index,
 } from 'drizzle-orm/pg-core';
 
 // ==========================================
@@ -381,6 +383,35 @@ export const smsMessages = pgTable('sms_messages', {
   deliveredAt: timestamp('delivered_at'),
   createdAt: timestamp('created_at').defaultNow(),
 });
+
+export const smsReadStates = pgTable(
+  'sms_read_states',
+  {
+    id: serial('id').primaryKey(),
+    smsMessageId: integer('sms_message_id')
+      .references(() => smsMessages.id, { onDelete: 'cascade' })
+      .notNull(),
+    leadId: integer('lead_id')
+      .references(() => leads.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    isRead: boolean('is_read').notNull().default(true),
+    readAt: timestamp('read_at'),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  (table) => ({
+    smsUserUniqueIdx: uniqueIndex('sms_read_states_sms_user_idx').on(
+      table.smsMessageId,
+      table.userId
+    ),
+    userLeadIdx: index('sms_read_states_user_lead_idx').on(
+      table.userId,
+      table.leadId
+    ),
+  })
+);
 
 // ==========================================
 // 7. CRM NOTES, ACTIVITIES & STATUS HISTORY
@@ -859,4 +890,27 @@ export const clientsRelations = relations(clients, ({ one, many }) => ({
   renewals: many(clientRenewals),
   healthScores: many(clientHealthScores),
   revenueRecords: many(revenueRecords),
+}));
+
+export const smsMessagesRelations = relations(smsMessages, ({ one, many }) => ({
+  lead: one(leads, {
+    fields: [smsMessages.leadId],
+    references: [leads.id],
+  }),
+  readStates: many(smsReadStates),
+}));
+
+export const smsReadStatesRelations = relations(smsReadStates, ({ one }) => ({
+  smsMessage: one(smsMessages, {
+    fields: [smsReadStates.smsMessageId],
+    references: [smsMessages.id],
+  }),
+  lead: one(leads, {
+    fields: [smsReadStates.leadId],
+    references: [leads.id],
+  }),
+  user: one(users, {
+    fields: [smsReadStates.userId],
+    references: [users.id],
+  }),
 }));

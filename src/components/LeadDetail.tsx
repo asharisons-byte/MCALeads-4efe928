@@ -87,6 +87,7 @@ interface LeadDetailProps {
   onAddNote: (leadId: string, content: string, activityType: LeadNote['activity_type']) => void;
   onDeleteNote: (leadId: string, noteId: string) => void;
   leads: Lead[];
+  unreadSmsCount?: number;
 }
 
 export const LeadDetail: React.FC<LeadDetailProps> = ({
@@ -96,6 +97,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   onAddNote,
   onDeleteNote,
   leads,
+  unreadSmsCount = 0,
 }) => {
   useEffect(() => {
     logGmbStatus(lead);
@@ -521,7 +523,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
         {[
           { id: 'lead_intelligence', label: 'Lead Intelligence & AI Scoring (Phase 3B)' },
           { id: 'activity', label: `Activity & Communication (${activities.length})` },
-          { id: 'sms_thread', label: 'SMS Thread & Chat' },
+          { id: 'sms_thread', label: 'SMS Thread & Chat', unreadCount: unreadSmsCount },
           { id: 'call_intelligence', label: `Call Intelligence (${leadCalls.length})` },
           { id: 'overview', label: 'Overview & Digital Footprint' },
           { id: 'gaps', label: 'Marketing Gaps & Offer' },
@@ -533,13 +535,18 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as any)}
-            className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 ${
               activeTab === tab.id
                 ? 'bg-[var(--secondary-container)] text-white font-bold shadow-none'
                 : 'text-[var(--outline)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)]/40'
             }`}
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {'unreadCount' in tab && (tab.unreadCount ?? 0) > 0 && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/25 text-sky-300 border border-sky-400/40 font-mono">
+                {tab.unreadCount} NEW
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -591,6 +598,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
 
           <SMSConversationView
             lead={lead}
+            unreadSmsCount={unreadSmsCount}
             onOpenComposer={(prefill) => {
               setSmsPrefill(prefill);
               setIsSMSComposerOpen(true);
