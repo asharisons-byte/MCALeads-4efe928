@@ -132,9 +132,10 @@ async function generateAiContent(
     }
   }
 
-  // 3. Try standard model: gemini-2.5-flash
+  // 3. Try standard model: gemini-4-hydrogen
   try {
-    const resp = await tryCall('gemini-2.5-flash', config, 6000);
+    const { temperature: _t, topP: _tp, topK: _tk, candidateCount: _cc, ...hydrogenConfig } = config;
+    const resp = await tryCall('gemini-4-hydrogen', hydrogenConfig, 6000);
     const result = { text: resp?.text || '' };
     aiResponseCache.set(cacheKey, { data: result, expiresAt: Date.now() + (params.cacheTtlMs || 300000) });
     return result;
@@ -512,12 +513,32 @@ Rules:
       },
     });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-    });
+    let text = '';
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+    let lastGeminiErr: any = null;
 
-    const text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+    for (const model of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+        if (text) break;
+      } catch (geminiErr: any) {
+        lastGeminiErr = geminiErr;
+        const msg = String(geminiErr?.message || geminiErr || '');
+        const isModelNotFound = geminiErr?.status === 404 || msg.includes('NOT_FOUND') || msg.includes('404') || msg.includes('no longer available');
+        if (!isModelNotFound) {
+          throw geminiErr;
+        }
+        console.warn(`Model ${model} unavailable, trying next model...`);
+      }
+    }
+
+    if (!text && lastGeminiErr) {
+      throw lastGeminiErr;
+    }
 
     if (!text) {
       return res.status(500).json({ error: 'Gemini returned empty response' });

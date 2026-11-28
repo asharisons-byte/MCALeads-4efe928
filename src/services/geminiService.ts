@@ -258,7 +258,8 @@ export async function generateSMSReply(options: {
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Server error ${res.status}`);
+    const detailMsg = err.details ? `${err.error || 'Gemini API call failed'}: ${err.details}` : err.error;
+    throw new Error(detailMsg || `Server error ${res.status}`);
   }
 
   const data = await res.json();

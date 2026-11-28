@@ -123,17 +123,37 @@ Rules:
     }
 
     let text = '';
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-      });
-      text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
-    } catch (geminiErr: any) {
-      console.error('Gemini generateContent error:', geminiErr);
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+    let lastGeminiErr: any = null;
+
+    for (const model of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+        if (text) break;
+      } catch (geminiErr: any) {
+        lastGeminiErr = geminiErr;
+        const msg = String(geminiErr?.message || geminiErr || '');
+        const isModelNotFound = geminiErr?.status === 404 || msg.includes('NOT_FOUND') || msg.includes('404') || msg.includes('no longer available');
+        if (!isModelNotFound) {
+          console.error(`Gemini generateContent error (${model}):`, geminiErr);
+          return res.status(500).json({
+            error: 'Gemini API call failed',
+            details: geminiErr?.message || String(geminiErr),
+          });
+        }
+        console.warn(`Model ${model} unavailable, trying next model...`);
+      }
+    }
+
+    if (!text && lastGeminiErr) {
+      console.error('Gemini generateContent error:', lastGeminiErr);
       return res.status(500).json({
         error: 'Gemini API call failed',
-        details: geminiErr?.message || String(geminiErr),
+        details: lastGeminiErr?.message || String(lastGeminiErr),
       });
     }
 
