@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Lead, SMSMessage, SophiaReplyAnalysis } from '../types';
+import { Lead, SMSMessage, SMSType, SophiaReplyAnalysis } from '../types';
 import {
   getSMSMessages,
   receiveInboundSMS,
@@ -8,6 +8,7 @@ import {
   validateAndNormalizePhone,
   calculateSmsSegments,
 } from '../services/messagingService';
+import { generateSMSReply } from '../services/geminiService';
 import {
   MessageSquare,
   Send,
@@ -24,16 +25,54 @@ import {
   Bot,
   User,
   FlaskConical,
+  Copy,
 } from 'lucide-react';
+
+const CONFIRMATION_PATTERNS = [
+  /^yes\b/i,
+  /^yes[,]?\s*please\b/i,
+  /^yep\b/i,
+  /^yeah\b/i,
+  /^yup\b/i,
+  /^correct\b/i,
+  /^sure\b/i,
+  /^sure\s+thing\b/i,
+  /^it is\b/i,
+  /^that'?s\s+(me|us|correct|right)\b/i,
+  /^this is\b/i,
+  /^speaking\b/i,
+  /^(i am|we are)\b/i,
+  /^sounds\s+(good|great)\b/i,
+  /^sounds\s+like\s+a\s+plan\b/i,
+  /^that\s+works\b/i,
+  /^works\s+for\s+me\b/i,
+  /^of\s+course\b/i,
+  /^absolutely\b/i,
+  /^definitely\b/i,
+  /^for\s+sure\b/i,
+  /^you\s+got\s+it\b/i,
+  /^go\s+ahead\b/i,
+  /^(ok|okay)\b/i,
+  /^(alright|all\s+right)\b/i,
+  /^(hi|hey|hello)\b.{0,12}\b(yes|yes please|yeah|yep|yup|speaking|this is|sounds good|sounds like a plan|that works|sure thing|sure)\b/i,
+];
+
+function isConfirmationReply(text: string): boolean {
+  const normalized = text.trim().replace(/^[^\p{L}\p{N}]+/u, '');
+  if (!normalized) return false;
+  return CONFIRMATION_PATTERNS.some((p) => p.test(normalized));
+}
 
 interface SMSConversationViewProps {
   lead: Lead;
-  onOpenComposer: (prefillContent?: string) => void;
+  messages?: SMSMessage[];
+  onOpenComposer: (prefillContent?: string, stepType?: SMSType) => void;
   onMessageChange?: () => void;
 }
 
 export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   lead,
+  messages: propMessages,
   onOpenComposer,
   onMessageChange,
 }) => {
@@ -52,9 +91,47 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   const [isSimulating, setIsSimulating] = useState(false);
   const [showSimulateDrawer, setShowSimulateDrawer] = useState(false);
   const [simText, setSimText] = useState('');
+  const [aiReplyTarget, setAiReplyTarget] = useState<SMSMessage | null>(null);
+  const [aiReplyContent, setAiReplyContent] = useState('');
+  const [aiReplyLoading, setAiReplyLoading] = useState(false);
+  const [aiReplyError, setAiReplyError] = useState<string | null>(null);
+  const [aiReplyCopied, setAiReplyCopied] = useState(false);
 
   const phoneVal = validateAndNormalizePhone(lead.phone);
   const eligibility = checkSMSEligibility(lead, phoneVal);
+
+  async function generateAIReply(inboundMsg: SMSMessage) {
+    setAiReplyTarget(inboundMsg);
+    setAiReplyContent('');
+    setAiReplyError(null);
+    setAiReplyLoading(true);
+
+    const sourceMessages = propMessages && propMessages.length > 0 ? propMessages : messages;
+    const thread = sourceMessages
+      .filter((m) => m.lead_id === lead.lead_id)
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+      .map((m) =>
+        `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : lead.business_name}: ${m.content}`
+      )
+      .join('\n');
+
+    try {
+      const reply = await generateSMSReply({
+        businessName: lead.business_name,
+        city: lead.city,
+        niche: lead.niche,
+        recommendedService: lead.recommended_service,
+        conversationThread: thread,
+        inboundMessage: inboundMsg.content,
+      });
+      setAiReplyContent(reply);
+    } catch (err: any) {
+      console.error('AI reply error:', err);
+      setAiReplyError('Failed to generate reply. Try again.');
+    } finally {
+      setAiReplyLoading(false);
+    }
+  }
 
   async function refresh() {
     setMessages(await getSMSMessages(lead.lead_id));
@@ -357,6 +434,30 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                   </div>
                 </div>
 
+                {msg.direction === 'INBOUND' && (
+                  <div className="mt-1.5 flex justify-start">
+                    <button
+                      onClick={() => generateAIReply(msg)}
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-600/20 hover:bg-purple-600/40 border border-purple-500/40 text-purple-300 text-[11px] font-semibold transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>AI Reply</span>
+                    </button>
+                  </div>
+                )}
+
+                {msg.direction === 'INBOUND' && isConfirmationReply(msg.content) && (
+                  <div className="mt-1.5 flex justify-start">
+                    <button
+                      onClick={() => onOpenComposer(undefined, 'Website Hook')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 border border-sky-500/40 text-sky-300 text-[11px] font-semibold transition-colors"
+                    >
+                      <span>⚡</span>
+                      <span>They confirmed — Send Step 2 Hook</span>
+                    </button>
+                  </div>
+                )}
+
                 {/* Sophia Reply Analysis Card (for Inbound messages) */}
                 {!isOutbound && analysis && (
                   <div className="mt-2.5 max-w-[90%] bg-slate-950/90 border border-slate-800 rounded-xl p-3 shadow-lg space-y-2">
@@ -422,6 +523,98 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
           })
         )}
       </div>
+
+      {/* AI Reply Panel */}
+      {aiReplyTarget && (
+        <div className="mx-3 mb-2 border border-purple-500/30 rounded-xl bg-purple-950/20 p-3 space-y-2">
+          {/* Header */}
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+              <span className="text-[11px] font-bold text-purple-300 uppercase tracking-wider">
+                Sophia AI — Smart Reply
+              </span>
+            </div>
+            <button
+              onClick={() => {
+                setAiReplyTarget(null);
+                setAiReplyContent('');
+              }}
+              className="text-slate-500 hover:text-white text-xs"
+            >
+              ✕
+            </button>
+          </div>
+
+          {/* Replying to preview */}
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-400 italic">
+            Replying to: "{aiReplyTarget.content}"
+          </div>
+
+          {/* Generated content */}
+          {aiReplyLoading ? (
+            <div className="flex items-center gap-2 text-xs text-purple-300 py-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              <span>Sophia is drafting a reply...</span>
+            </div>
+          ) : aiReplyError ? (
+            <div className="text-xs text-rose-400">{aiReplyError}</div>
+          ) : aiReplyContent ? (
+            <>
+              <textarea
+                rows={3}
+                value={aiReplyContent}
+                onChange={(e) => setAiReplyContent(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-purple-500 resize-none leading-relaxed"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`text-[11px] font-mono ${
+                    aiReplyContent.length > 320
+                      ? 'text-rose-400'
+                      : aiReplyContent.length > 160
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
+                  }`}
+                >
+                  {aiReplyContent.length} chars
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => generateAIReply(aiReplyTarget)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Regenerate
+                  </button>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(aiReplyContent);
+                      setAiReplyCopied(true);
+                      setTimeout(() => setAiReplyCopied(false), 2000);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                  >
+                    {aiReplyCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {aiReplyCopied ? 'Copied' : 'Copy'}
+                  </button>
+                  <button
+                    onClick={() => {
+                      onOpenComposer(aiReplyContent);
+                      setAiReplyTarget(null);
+                      setAiReplyContent('');
+                    }}
+                    className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold flex items-center gap-1.5 transition-colors"
+                  >
+                    <Send className="w-3 h-3" />
+                    Send This
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
 
       {/* Bottom Composer Bar */}
       <div className="p-3 border-t border-slate-800 bg-slate-950/70">

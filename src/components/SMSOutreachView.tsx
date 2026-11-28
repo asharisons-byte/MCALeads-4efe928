@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Lead, SMSMessage } from '../types';
+import { Lead, SMSMessage, SMSType } from '../types';
 import {
   getSMSMessages,
   getOptOutRegistry,
@@ -55,6 +55,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [activeThreadLead, setActiveThreadLead] = useState<Lead | null>(null);
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
+  const [composerStepType, setComposerStepType] = useState<SMSType | undefined>(undefined);
 
   // Refresh data
   async function refreshData() {
@@ -103,9 +104,10 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     });
   }, [messages, filterTab, searchQuery]);
 
-  function handleOpenComposer(lead: Lead, prefill?: string) {
+  function handleOpenComposer(lead: Lead, prefill?: string, stepType?: SMSType) {
     setComposerLead(lead);
     setComposerPrefill(prefill);
+    setComposerStepType(stepType);
   }
 
   return (
@@ -356,7 +358,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
             <SMSConversationView
               lead={activeThreadLead}
-              onOpenComposer={(prefill) => handleOpenComposer(activeThreadLead, prefill)}
+              messages={messages}
+              onOpenComposer={(prefill, stepType) => handleOpenComposer(activeThreadLead, prefill, stepType)}
               onMessageChange={refreshData}
             />
           </div>
@@ -368,10 +371,12 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         <SMSComposerModal
           lead={composerLead}
           isOpen={Boolean(composerLead)}
+          initialType={composerStepType}
           prefillContent={composerPrefill}
           onClose={() => {
             setComposerLead(null);
             setComposerPrefill(undefined);
+            setComposerStepType(undefined);
           }}
           onSMSSent={() => {
             refreshData();

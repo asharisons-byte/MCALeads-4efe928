@@ -59,9 +59,21 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Confirm-First 3-step flow
-  const [confirmFirstMode, setConfirmFirstMode] = useState(false);
   type ConfirmStep = 'step1' | 'step2' | 'step3' | 'step3b';
-  const [confirmStep, setConfirmStep] = useState<ConfirmStep>('step1');
+  const CONFIRM_FIRST_TYPES: SMSType[] = ['Confirm Contact', 'Website Hook', 'Website Pitch', 'Objection Handler'];
+  const isConfirmFirstType = (t?: SMSType) => !!t && CONFIRM_FIRST_TYPES.includes(t);
+
+  const TYPE_TO_STEP: Partial<Record<SMSType, ConfirmStep>> = {
+    'Confirm Contact': 'step1',
+    'Website Hook': 'step2',
+    'Website Pitch': 'step3',
+    'Objection Handler': 'step3b',
+  };
+
+  const [confirmFirstMode, setConfirmFirstMode] = useState(() => isConfirmFirstType(initialType));
+  const [confirmStep, setConfirmStep] = useState<ConfirmStep>(
+    () => (initialType && TYPE_TO_STEP[initialType]) || 'step1'
+  );
 
   const CONFIRM_STEP_TYPE: Record<ConfirmStep, SMSType> = {
     step1: 'Confirm Contact',
@@ -118,7 +130,11 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   // Auto-generate on open if empty
   useEffect(() => {
     if (isOpen && !content && eligibility.canSend) {
-      handleGenerate();
+      if (isConfirmFirstType(initialType)) {
+        handleGenerate(initialType);
+      } else {
+        handleGenerate();
+      }
     }
   }, [isOpen, lead.lead_id]);
 

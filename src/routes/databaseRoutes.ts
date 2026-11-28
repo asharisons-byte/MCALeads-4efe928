@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
 import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
 import { requireAuth, AuthRequest } from '../middleware/auth.js';
@@ -33,6 +34,21 @@ import {
 } from '../db/repository.js';
 
 const router = express.Router();
+
+let geminiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  if (!geminiClient && process.env.GEMINI_API_KEY) {
+    geminiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return geminiClient;
+}
 
 // 1. User Info Endpoint
 router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, res: Response) => {
@@ -1150,6 +1166,69 @@ router.put('/users/:id/status', requireAuth, async (req: AuthRequest, res: Respo
   } catch (error: any) {
     console.error('Update status error:', error);
     return res.status(500).json({ error: 'Failed to update status', details: error.message });
+  }
+});
+
+router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
+  try {
+    const { replyText, lead, conversationHistory } = req.body;
+
+    if (!replyText) {
+      return res.status(400).json({ error: 'replyText is required' });
+    }
+
+    const thread = Array.isArray(conversationHistory)
+      ? conversationHistory
+          .map((m: any) =>
+            `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : (lead?.business_name || 'Prospect')}: ${m.content}`
+          )
+          .join('\n')
+      : '';
+
+    const prompt = `You are Sophia, a professional SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.
+
+BUSINESS WE ARE CONTACTING:
+- Name: ${lead?.business_name || 'Unknown'}
+- City: ${lead?.city || 'Unknown'}
+- Trade: ${lead?.niche || 'General Contractor'}
+- Service we offer them: ${lead?.recommended_service || 'Website Development'}
+
+CONVERSATION SO FAR:
+${thread || 'No prior messages.'}
+
+THEIR LATEST REPLY:
+"${replyText}"
+
+Write a short, natural, conversational SMS reply (under 160 characters if possible, max 320).
+Rules:
+- Sound human, warm, not salesy
+- If they confirmed identity → ask about their website / quote process
+- If skeptical or think it is a scam → briefly reassure, say you are Sophia from Marketing Charm Agency, pivot naturally
+- If they already have a website → acknowledge it, pivot to improving visibility or getting more leads
+- If interested → push gently toward a quick call or the demo site you built for them
+- If they want to do business via text → go along, ask about their quoting process
+- If they said no website → YES signal, pivot immediately to the pitch
+- If hostile or not interested → acknowledge respectfully, offer to close conversation
+- Never mention you are AI
+- Sign as Sophia from Marketing Charm Agency only if not yet introduced
+- No hashtags, no emojis unless they used one
+- Output the SMS reply text ONLY — no labels, no preamble, no quotes around it`;
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
+    }
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+    });
+    const text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+
+    return res.json({ suggested_response: text });
+  } catch (err: any) {
+    console.error('analyze-sms-reply error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to generate reply' });
   }
 });
 

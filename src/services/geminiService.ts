@@ -223,3 +223,49 @@ export async function fetchSophiaExecutiveInsights(summaryData: any): Promise<an
     return null;
   }
 }
+
+export async function generateSMSReply(options: {
+  businessName: string;
+  city?: string;
+  niche?: string;
+  recommendedService?: string;
+  conversationThread: string;
+  inboundMessage: string;
+}): Promise<string> {
+  const { businessName, city, niche, recommendedService, conversationThread, inboundMessage } = options;
+
+  const conversationHistory = conversationThread
+    ? conversationThread.split('\n').map((line) => ({
+        direction: line.startsWith('Sophia (us):') ? 'OUTBOUND' : 'INBOUND',
+        content: line.replace(/^[^:]+:\s*/, ''),
+      }))
+    : [];
+
+  const res = await fetch('/api/ai/analyze-sms-reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      replyText: inboundMessage,
+      lead: {
+        business_name: businessName,
+        city,
+        niche,
+        recommended_service: recommendedService,
+      },
+      conversationHistory,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Server error ${res.status}`);
+  }
+
+  const data = await res.json();
+
+  if (!data?.suggested_response) {
+    throw new Error('Empty response from AI');
+  }
+
+  return String(data.suggested_response).trim();
+}
