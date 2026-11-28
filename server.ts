@@ -429,56 +429,107 @@ app.post('/api/ai/generate-sms', async (req, res) => {
   }
 });
 
+app.get('/api/ai/env-check', async (req, res) => {
+  return res.json({
+    GEMINI_API: !!process.env.GEMINI_API,
+    GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
+    GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
+    GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
+    AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
+    GEMINI_KEY: !!process.env.GEMINI_KEY,
+    SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
+    NODE_ENV: process.env.NODE_ENV,
+  });
+});
+
 // Server-side AI SMS Reply Analysis Endpoint (Phase 2C)
 app.post('/api/ai/analyze-sms-reply', async (req, res) => {
   try {
     const { replyText, lead, conversationHistory } = req.body;
+
     if (!replyText) {
-      return res.status(400).json({ error: 'Reply text is required' });
+      return res.status(400).json({ error: 'replyText is required' });
     }
 
-    // Fast check for explicit opt-out keywords
-    const upper = replyText.trim().toUpperCase();
-    const optOutKeywords = ['STOP', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END'];
-    const isExplicitOptOut = optOutKeywords.some(
-      (kw) => upper === kw || upper.startsWith(kw + ' ') || upper.endsWith(' ' + kw)
-    );
+    const thread = Array.isArray(conversationHistory) && conversationHistory.length > 0
+      ? conversationHistory
+          .map((m: any) =>
+            `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : (lead?.business_name || 'Prospect')}: ${m.content}`
+          )
+          .join('\n')
+      : 'No prior messages.';
 
-    if (isExplicitOptOut) {
-      return res.json({
-        source: 'rule_engine',
-        intent: 'Opt-Out',
-        summary: 'Prospect requested to stop receiving SMS messages.',
-        suggested_response: 'You have been unsubscribed from SMS notifications. No further messages will be sent.',
-        recommended_next_action: 'Contact opted out. Suppress all future SMS communication.',
-        confidence: 1.0,
+    const prompt = `You are Sophia, a professional SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.
+
+BUSINESS WE ARE CONTACTING:
+- Name: ${lead?.business_name || 'Unknown'}
+- City: ${lead?.city || 'Unknown'}
+- Trade: ${lead?.niche || 'General Contractor'}
+- Service we offer them: ${lead?.recommended_service || 'Website Development'}
+
+CONVERSATION SO FAR:
+${thread}
+
+THEIR LATEST REPLY:
+"${replyText}"
+
+Write a short, natural, conversational SMS reply (under 160 characters if possible, max 320).
+Rules:
+- Sound human, warm, not salesy
+- If they confirmed identity → ask about their website / quote process
+- If skeptical or think it is a scam → briefly reassure, say you are Sophia from Marketing Charm Agency doing B2B outreach for local businesses, pivot naturally
+- If they already have a website → acknowledge it, pivot to improving visibility or getting more leads
+- If interested → push gently toward a quick call or the demo site you built for them
+- If they want to do business via text → go along, ask about their quoting process
+- If they said no website → YES signal, pivot immediately to the pitch
+- If hostile or not interested → acknowledge respectfully, offer to close conversation
+- Never mention you are AI
+- Sign as Sophia from Marketing Charm Agency only if not yet introduced
+- No hashtags, no emojis unless they used one
+- Output the SMS reply text ONLY — no labels, no preamble, no quotes around it`;
+
+    const apiKey =
+      process.env.GEMINI_API ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      process.env.GOOGLE_GENERATIVE_AI_KEY ||
+      process.env.AI_STUDIO_API_KEY ||
+      process.env.GEMINI_KEY;
+
+    if (!apiKey) {
+      return res.status(500).json({
+        error: 'Gemini API key not configured. Add GEMINI_API_KEY to Vercel environment variables.',
+        checked: ['GEMINI_API', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_KEY', 'AI_STUDIO_API_KEY', 'GEMINI_KEY'],
       });
     }
 
-    const ai = getGemini();
-    if (!ai) {
-      return res.json({
-        source: 'deterministic_fallback',
-        ...analyzeDeterministicSMSReply(replyText, lead),
-      });
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: prompt,
+    });
+
+    const text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+
+    if (!text) {
+      return res.status(500).json({ error: 'Gemini returned empty response' });
     }
 
-    try {
-      const analysisResult = await analyzeSMSReplyWithGemini(ai, replyText, lead, conversationHistory);
-      return res.json({
-        source: 'gemini',
-        ...analysisResult,
-      });
-    } catch (geminiError: any) {
-      console.warn('Gemini SMS reply analysis failed, falling back:', geminiError.message);
-      return res.json({
-        source: 'deterministic_fallback',
-        ...analyzeDeterministicSMSReply(replyText, lead),
-      });
-    }
-  } catch (error: any) {
-    console.error('SMS reply analysis error:', error);
-    return res.status(500).json({ error: error.message });
+    return res.json({ suggested_response: text });
+
+  } catch (err: any) {
+    console.error('analyze-sms-reply error:', err);
+    return res.status(500).json({
+      error: err?.message || 'Failed to generate reply',
+    });
   }
 });
 

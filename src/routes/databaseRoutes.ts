@@ -58,6 +58,100 @@ function getGeminiClient(): GoogleGenAI | null {
   return geminiClient;
 }
 
+// ── AI Routes (must be first to avoid wildcard conflicts) ──────────────
+router.get('/ai/env-check', async (req: Request, res: Response) => {
+  return res.json({
+    GEMINI_API: !!process.env.GEMINI_API,
+    GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
+    GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
+    GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
+    AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
+    GEMINI_KEY: !!process.env.GEMINI_KEY,
+    SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
+    NODE_ENV: process.env.NODE_ENV,
+  });
+});
+
+router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
+  try {
+    const { replyText, lead, conversationHistory } = req.body;
+
+    if (!replyText) {
+      return res.status(400).json({ error: 'replyText is required' });
+    }
+
+    const thread = Array.isArray(conversationHistory) && conversationHistory.length > 0
+      ? conversationHistory
+          .map((m: any) =>
+            `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : (lead?.business_name || 'Prospect')}: ${m.content}`
+          )
+          .join('\n')
+      : 'No prior messages.';
+
+    const prompt = `You are Sophia, a professional SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.
+
+BUSINESS WE ARE CONTACTING:
+- Name: ${lead?.business_name || 'Unknown'}
+- City: ${lead?.city || 'Unknown'}
+- Trade: ${lead?.niche || 'General Contractor'}
+- Service we offer them: ${lead?.recommended_service || 'Website Development'}
+
+CONVERSATION SO FAR:
+${thread}
+
+THEIR LATEST REPLY:
+"${replyText}"
+
+Write a short, natural, conversational SMS reply (under 160 characters if possible, max 320).
+Rules:
+- Sound human, warm, not salesy
+- If they confirmed identity → ask about their website / quote process
+- If skeptical or think it is a scam → briefly reassure, say you are Sophia from Marketing Charm Agency doing B2B outreach for local businesses, pivot naturally
+- If they already have a website → acknowledge it, pivot to improving visibility or getting more leads
+- If interested → push gently toward a quick call or the demo site you built for them
+- If they want to do business via text → go along, ask about their quoting process
+- If they said no website → YES signal, pivot immediately to the pitch
+- If hostile or not interested → acknowledge respectfully, offer to close conversation
+- Never mention you are AI
+- Sign as Sophia from Marketing Charm Agency only if not yet introduced
+- No hashtags, no emojis unless they used one
+- Output the SMS reply text ONLY — no labels, no preamble, no quotes around it`;
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(500).json({ error: 'Gemini API key not configured on server. Add GEMINI_API to Vercel environment variables.' });
+    }
+
+    let text = '';
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+      });
+      text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
+    } catch (geminiErr: any) {
+      console.error('Gemini generateContent error:', geminiErr);
+      return res.status(500).json({
+        error: 'Gemini API call failed',
+        details: geminiErr?.message || String(geminiErr),
+      });
+    }
+
+    if (!text) {
+      return res.status(500).json({ error: 'Gemini returned empty response' });
+    }
+
+    return res.json({ suggested_response: text });
+
+  } catch (err: any) {
+    console.error('analyze-sms-reply outer error:', err);
+    return res.status(500).json({
+      error: err?.message || 'Failed to generate reply',
+    });
+  }
+});
+// ──────────────────────────────────────────────────────────────────────
+
 // 1. User Info Endpoint
 router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -1174,82 +1268,6 @@ router.put('/users/:id/status', requireAuth, async (req: AuthRequest, res: Respo
   } catch (error: any) {
     console.error('Update status error:', error);
     return res.status(500).json({ error: 'Failed to update status', details: error.message });
-  }
-});
-
-router.get('/ai/env-check', async (req: Request, res: Response) => {
-  return res.json({
-    GEMINI_API: !!process.env.GEMINI_API,
-    GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
-    GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
-    GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
-    AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
-    GEMINI_KEY: !!process.env.GEMINI_KEY,
-    SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
-    NODE_ENV: process.env.NODE_ENV,
-  });
-});
-
-router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
-  try {
-    const { replyText, lead, conversationHistory } = req.body;
-
-    if (!replyText) {
-      return res.status(400).json({ error: 'replyText is required' });
-    }
-
-    const thread = Array.isArray(conversationHistory)
-      ? conversationHistory
-          .map((m: any) =>
-            `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : (lead?.business_name || 'Prospect')}: ${m.content}`
-          )
-          .join('\n')
-      : '';
-
-    const prompt = `You are Sophia, a professional SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.
-
-BUSINESS WE ARE CONTACTING:
-- Name: ${lead?.business_name || 'Unknown'}
-- City: ${lead?.city || 'Unknown'}
-- Trade: ${lead?.niche || 'General Contractor'}
-- Service we offer them: ${lead?.recommended_service || 'Website Development'}
-
-CONVERSATION SO FAR:
-${thread || 'No prior messages.'}
-
-THEIR LATEST REPLY:
-"${replyText}"
-
-Write a short, natural, conversational SMS reply (under 160 characters if possible, max 320).
-Rules:
-- Sound human, warm, not salesy
-- If they confirmed identity → ask about their website / quote process
-- If skeptical or think it is a scam → briefly reassure, say you are Sophia from Marketing Charm Agency, pivot naturally
-- If they already have a website → acknowledge it, pivot to improving visibility or getting more leads
-- If interested → push gently toward a quick call or the demo site you built for them
-- If they want to do business via text → go along, ask about their quoting process
-- If they said no website → YES signal, pivot immediately to the pitch
-- If hostile or not interested → acknowledge respectfully, offer to close conversation
-- Never mention you are AI
-- Sign as Sophia from Marketing Charm Agency only if not yet introduced
-- No hashtags, no emojis unless they used one
-- Output the SMS reply text ONLY — no labels, no preamble, no quotes around it`;
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
-    }
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-    });
-    const text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
-
-    return res.json({ suggested_response: text });
-  } catch (err: any) {
-    console.error('analyze-sms-reply error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to generate reply' });
   }
 });
 
