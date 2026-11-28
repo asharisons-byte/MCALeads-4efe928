@@ -37,9 +37,17 @@ const router = express.Router();
 
 let geminiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI | null {
-  if (!geminiClient && process.env.GEMINI_API_KEY) {
+  const apiKey =
+    process.env.GEMINI_API ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_KEY ||
+    process.env.AI_STUDIO_API_KEY ||
+    process.env.GEMINI_KEY;
+
+  if (!geminiClient && apiKey) {
     geminiClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -1169,6 +1177,19 @@ router.put('/users/:id/status', requireAuth, async (req: AuthRequest, res: Respo
   }
 });
 
+router.get('/ai/env-check', async (req: Request, res: Response) => {
+  return res.json({
+    GEMINI_API: !!process.env.GEMINI_API,
+    GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
+    GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
+    GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
+    AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
+    GEMINI_KEY: !!process.env.GEMINI_KEY,
+    SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
+    NODE_ENV: process.env.NODE_ENV,
+  });
+});
+
 router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
   try {
     const { replyText, lead, conversationHistory } = req.body;
@@ -1220,7 +1241,7 @@ Rules:
     }
 
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-2.5-flash',
       contents: prompt,
     });
     const text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
