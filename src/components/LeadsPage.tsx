@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from 'react';
 import { LeadsTable } from './LeadsTable';
 import { BulkActionsToolbar } from './BulkActionsToolbar';
 import { BulkTagModal } from './BulkTagModal';
@@ -20,7 +20,16 @@ import {
 import { generateSophiaEmail, markEmailPrepared, saveEmailDraft, buildGmailComposeUrl } from '../services/emailService';
 import { checkAIBackend, runAICall, INTER_CALL_PAUSE_MS, bulkSleep } from '../services/bulkAICallService';
 import { updateLead, addActivity } from '../services/leadService';
-import { X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, X } from 'lucide-react';
+import {
+  LeadPageQueryContext,
+  BulkDeleteResult,
+  filterAndSortLeads,
+  getPaginatedPageLeads,
+  getSelectedLeadsForCurrentPage,
+  getSelectedLeadIdsForCurrentPage,
+  verifyAllSelectedIdsBelongToPage,
+} from '../utils/leadSelection';
 
 // ── Props ─────────────────────────────────────────────────────────────────────
 
@@ -34,7 +43,7 @@ interface LeadsPageProps {
   onOpenImport: (mode?: 'upload' | 'sheets' | 'paste' | 'preset') => void;
   onOpenAddLead: () => void;
   onBulkUpdateStage: (leadIds: string[], stage: string) => Promise<void>;
-  onBulkDelete: (leadIds: string[]) => Promise<void>;
+  onBulkDelete: (leadIds: string[], pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void>;
   onTriggerAIEnrichment: (leadIds: string[]) => Promise<void>;
   onClearAllLeads: () => Promise<void>;
   onOpenDialer: (lead: Lead) => void;
@@ -43,6 +52,8 @@ interface LeadsPageProps {
   onRefreshData?: () => void;
   currentPage: number;
   onPageChange: (page: number) => void;
+  globalSearchQuery?: string;
+  globalFilters?: { stages: string[]; locations: string[] };
   activeBulkProgress: BulkProgress | null;
   setActiveBulkProgress: (progress: BulkProgress | null) => void;
 }
@@ -79,11 +90,58 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   const [showTagModal, setShowTagModal] = useState(false);
   const [showMultiDialModal, setShowMultiDialModal] = useState(false);
   const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
+  const [isDeletingBulk, setIsDeletingBulk] = useState(false);
+  const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [showAddCampaignModal, setShowAddCampaignModal] = useState(false);
   const [showChangeStageModal, setShowChangeStageModal] = useState(false);
+  const [pageState, setPageState] = useState<{
+    pageLeads: Lead[];
+    pageContext: LeadPageQueryContext;
+  } | null>(null);
   const activeControllerRef = useRef<BulkQueueController | null>(null);
   const leadsRef = useRef(leads);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const fallbackPageState = useMemo(() => {
+    const contextBase: LeadPageQueryContext = {
+      page: props.currentPage || 1,
+      pageSize: 100,
+      view: 'All Leads',
+      sortField: 'lead_score',
+      sortOrder: 'desc',
+      searchQuery: props.globalSearchQuery || '',
+      stages: props.globalFilters?.stages || [],
+      locations: props.globalFilters?.locations || [],
+      columnFilters: {},
+    };
+    const sorted = filterAndSortLeads(leads, contextBase, activities);
+    const paged = getPaginatedPageLeads(sorted, contextBase.page, contextBase.pageSize, {
+      clampPage: true,
+    });
+    return {
+      pageLeads: paged.pageLeads,
+      pageContext: { ...contextBase, page: paged.page },
+    };
+  }, [leads, activities, props.currentPage, props.globalSearchQuery, props.globalFilters]);
+
+  const currentPageLeads = pageState ? pageState.pageLeads : fallbackPageState.pageLeads;
+  const currentPageContext = pageState ? pageState.pageContext : fallbackPageState.pageContext;
+
+  const currentPageSelectedLeads = useMemo(
+    () => getSelectedLeadsForCurrentPage(currentPageLeads, selectedLeadIds),
+    [currentPageLeads, selectedLeadIds]
+  );
+  const currentPageSelectedIds = useMemo(
+    () => getSelectedLeadIdsForCurrentPage(currentPageLeads, selectedLeadIds),
+    [currentPageLeads, selectedLeadIds]
+  );
+
+  useEffect(() => {
+    if (!deleteNotice) return;
+    const timer = window.setTimeout(() => setDeleteNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [deleteNotice]);
   
   const handleAdvanceManualCall = useCallback(async () => {
     if (activeControllerRef.current) {
@@ -475,15 +533,46 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="flex flex-col w-full h-full px-4 py-4 gap-0">
-      {selectedLeadIds.size > 0 && (
+      {deleteNotice && (
+        <div
+          role="status"
+          className={`mb-3 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs font-medium ${
+            deleteNotice.type === 'success'
+              ? 'border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-950/50 text-rose-200'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {deleteNotice.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            )}
+            <span>{deleteNotice.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice(null)}
+            className="text-slate-400 hover:text-white cursor-pointer"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {currentPageSelectedIds.length > 0 && (
         <div className="flex items-center gap-4 mb-3">
           <BulkActionsToolbar
-            selectedCount={selectedLeadIds.size}
+            selectedCount={currentPageSelectedIds.length}
             onBulkAssign={handleBulkAssign}
             onBulkMoveStage={handleBulkMoveStage}
-            onBulkArchive={() => props.onBulkUpdateStage(Array.from(selectedLeadIds), 'Archived')}
+            onBulkArchive={() => props.onBulkUpdateStage(currentPageSelectedIds, 'Archived')}
             onBulkChangeStage={() => setShowChangeStageModal(true)}
-            onBulkDelete={() => setShowBulkDeleteModal(true)}
+            onBulkDelete={() => {
+              setBulkDeleteError(null);
+              setShowBulkDeleteModal(true);
+            }}
             onBulkEnrich={handleBulkEnrich}
             onBulkAICall={handleBulkAICall}
             onBulkManualCall={handleBulkManualCall}
@@ -556,27 +645,91 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
       {showBulkDeleteModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
           <div className="bg-[var(--surface-container)] border border-[var(--hud-border-base)] rounded-xl max-w-md w-full p-6 shadow-2xl">
-            <h3 className="text-base font-bold text-white mb-2">Delete {selectedLeadIds.size} Selected Lead{selectedLeadIds.size > 1 ? 's' : ''}?</h3>
-            <p className="text-xs text-[var(--outline)] mb-6">
-              Are you sure you want to remove the {selectedLeadIds.size} selected lead(s)? This will archive them and remove them from your active leads view. Only the selected leads will be deleted.
+            <h3 className="text-base font-bold text-white mb-2">
+              Delete {currentPageSelectedIds.length} Selected Lead{currentPageSelectedIds.length === 1 ? '' : 's'}?
+            </h3>
+            <p className="text-xs text-[var(--outline)] mb-4">
+              This will delete only the {currentPageSelectedIds.length} selected lead{currentPageSelectedIds.length === 1 ? '' : 's'} on the current page (Page {currentPageContext.page}). Leads on other pages will not be deleted.
             </p>
+            {bulkDeleteError && (
+              <div className="mb-4 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+                <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                <span>{bulkDeleteError}</span>
+              </div>
+            )}
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setShowBulkDeleteModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-[var(--outline)] hover:text-white bg-[var(--surface-dim)] rounded-lg transition-colors"
+                type="button"
+                disabled={isDeletingBulk}
+                onClick={() => {
+                  setBulkDeleteError(null);
+                  setShowBulkDeleteModal(false);
+                }}
+                className="px-4 py-2 text-xs font-semibold text-[var(--outline)] hover:text-white bg-[var(--surface-dim)] rounded-lg transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
+                type="button"
+                disabled={isDeletingBulk || currentPageSelectedIds.length === 0}
                 onClick={async () => {
-                  const idsToDelete = Array.from(selectedLeadIds);
-                  setShowBulkDeleteModal(false);
-                  await props.onBulkDelete(idsToDelete);
-                  props.onSelectionChange(new Set());
+                  const idsToDelete = getSelectedLeadIdsForCurrentPage(
+                    currentPageLeads,
+                    selectedLeadIds
+                  );
+                  const verification = verifyAllSelectedIdsBelongToPage(
+                    idsToDelete,
+                    currentPageLeads
+                  );
+                  if (!verification.valid || verification.validIds.length === 0) {
+                    setBulkDeleteError(
+                      'Selection does not match the current page. Stale selections have been cleared.'
+                    );
+                    props.onSelectionChange(new Set());
+                    return;
+                  }
+
+                  setIsDeletingBulk(true);
+                  setBulkDeleteError(null);
+                  try {
+                    const result = await props.onBulkDelete(
+                      verification.validIds,
+                      currentPageContext
+                    );
+                    if (result && !result.success) {
+                      const errMsg =
+                        result.error || result.message || 'Failed to delete selected leads.';
+                      setBulkDeleteError(errMsg);
+                      setDeleteNotice({ type: 'error', message: errMsg });
+                      return;
+                    }
+                    setShowBulkDeleteModal(false);
+                    props.onSelectionChange(new Set());
+                    const deletedCount =
+                      result && 'deletedCount' in result
+                        ? result.deletedCount
+                        : verification.validIds.length;
+                    const customMessage =
+                      result && 'message' in result ? result.message : undefined;
+                    setDeleteNotice({
+                      type: 'success',
+                      message:
+                        customMessage ||
+                        `Deleted ${deletedCount} selected lead${deletedCount === 1 ? '' : 's'} from Page ${currentPageContext.page}.`,
+                    });
+                  } catch (err: any) {
+                    const errMsg = err?.message || 'Failed to delete selected leads.';
+                    setBulkDeleteError(errMsg);
+                    setDeleteNotice({ type: 'error', message: errMsg });
+                  } finally {
+                    setIsDeletingBulk(false);
+                  }
                 }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 rounded-lg transition-colors shadow-lg shadow-red-600/20"
+                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 rounded-lg transition-colors shadow-lg shadow-red-600/20 disabled:opacity-50"
               >
-                Delete Selected ({selectedLeadIds.size})
+                {isDeletingBulk
+                  ? 'Deleting...'
+                  : `Confirm Delete (${currentPageSelectedIds.length})`}
               </button>
             </div>
           </div>
@@ -588,8 +741,37 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
           {...props}
           leads={leads}
           activities={activities}
+          globalSearchQuery={props.globalSearchQuery}
+          globalFilters={props.globalFilters}
+          onPageStateChange={setPageState}
           scrollRef={scrollRef}
-          onDeleteLead={(id) => props.onBulkDelete([id])}
+          onDeleteLead={async (id, ctx) => {
+            const effectiveCtx = ctx || currentPageContext;
+            const verification = verifyAllSelectedIdsBelongToPage([id], currentPageLeads);
+            if (!verification.valid) {
+              setDeleteNotice({
+                type: 'error',
+                message: 'Cannot delete a lead outside the currently displayed page.',
+              });
+              return;
+            }
+            const result = await props.onBulkDelete(verification.validIds, effectiveCtx);
+            if (result && !result.success) {
+              setDeleteNotice({
+                type: 'error',
+                message: result.error || result.message || 'Failed to delete lead.',
+              });
+              return result;
+            }
+            props.onSelectionChange(new Set());
+            const singleDeleteMsg =
+              result && 'message' in result ? result.message : undefined;
+            setDeleteNotice({
+              type: 'success',
+              message: singleDeleteMsg || 'Deleted 1 lead from the current page.',
+            });
+            return result;
+          }}
         />
       </div>
     </div>

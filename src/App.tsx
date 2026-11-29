@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
 import { auth, googleAuthProvider } from './lib/firebase';
 import { Sidebar, NavigationItem } from './components/Sidebar';
@@ -68,6 +68,7 @@ import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo } fro
 import { AppRole } from './constants.js';
 import { normalizeAppRole } from './utils/roleUtils';
 import AcceptInvitePage from './components/AcceptInvitePage.js';
+import type { LeadPageQueryContext, BulkDeleteResult } from './utils/leadSelection';
 
 export function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -140,6 +141,17 @@ export function App() {
 
     return result;
   }, [leads, searchQuery, filters]);
+
+  // Clear selections and reset to page 1 when global search or header filters change
+  const hasMountedGlobalFilterRef = useRef(false);
+  useEffect(() => {
+    if (!hasMountedGlobalFilterRef.current) {
+      hasMountedGlobalFilterRef.current = true;
+      return;
+    }
+    setCurrentPage(1);
+    setSelectedLeadIds(new Set());
+  }, [searchQuery, filters]);
   // Global search results for header dropdown
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return [];
@@ -535,11 +547,37 @@ export function App() {
     setActivities(getActivities());
   };
 
-  const handleBulkDelete = async (leadIds: string[]) => {
-    console.log('[handleBulkDelete] Deleting leads:', leadIds);
-    await bulkDelete(leadIds);
-    setLeads(await getLeads());
-    setActivities(getActivities());
+  const handleBulkDelete = async (
+    leadIds: string[],
+    pageContext?: LeadPageQueryContext
+  ): Promise<BulkDeleteResult> => {
+    console.log('[handleBulkDelete] Deleting current-page leads:', leadIds, pageContext);
+    const result = await bulkDelete(leadIds, pageContext);
+    if (result.success) {
+      const deletedSet = new Set(result.deletedIds);
+      setLeads((prev) =>
+        prev.filter(
+          (l) =>
+            !deletedSet.has(l.lead_id) &&
+            !(l.id !== undefined && l.id !== null && deletedSet.has(String(l.id)))
+        )
+      );
+      setSelectedLeadIds(new Set());
+      if (
+        selectedLead &&
+        (deletedSet.has(selectedLead.lead_id) ||
+          (selectedLead.id !== undefined &&
+            selectedLead.id !== null &&
+            deletedSet.has(String(selectedLead.id))))
+      ) {
+        setSelectedLead(null);
+      }
+      const freshLeads = await getLeads();
+      setLeads(freshLeads);
+      setActivities(getActivities());
+      refreshUnreadSms();
+    }
+    return result;
   };
 
   const handleAddNote = (
@@ -1111,6 +1149,8 @@ export function App() {
               }}
               currentPage={currentPage}
               onPageChange={setCurrentPage}
+              globalSearchQuery={searchQuery}
+              globalFilters={filters}
             />
           ) : currentTab === 'pipeline' ? (
             <PipelineView
@@ -1195,6 +1235,9 @@ export function App() {
               onOpenAddLead={() => setAddLeadModalOpen(true)}
               onBulkUpdateStage={handleBulkUpdateStage}
               onBulkDelete={handleBulkDelete}
+              onDeleteLead={(id, ctx) => handleBulkDelete([id], ctx)}
+              currentPage={currentPage}
+              onPageChange={setCurrentPage}
               onTriggerAIEnrichment={handleTriggerAIEnrichment}
               onClearAllLeads={handleClearAllLeads}
               onOpenDialer={(lead) => {

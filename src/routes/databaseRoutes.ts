@@ -13,6 +13,8 @@ import {
   createDbLead,
   updateDbLead,
   archiveOrDeleteDbLead,
+  bulkArchiveOrDeleteAuthorizedDbLeads,
+  canUserAccessLead,
   addDbLeadNote,
   deleteDbLeadNote,
   addDbLeadCall,
@@ -859,9 +861,108 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
-// 8. Leads: Delete / Archive
-router.delete('/leads/:id', requireAuth, async (req: Request, res: Response) => {
+// 8. Leads: Bulk Delete / Archive (Strict Current-Page & Authorization Validation)
+router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Missing user identity' });
+    }
+
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: User account is not authorized to delete leads.',
+      });
+    }
+
+    const { leadIds, pageContext } = req.body || {};
+    if (!Array.isArray(leadIds) || leadIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        error: 'leadIds must be a non-empty array of selected lead IDs from the current page.',
+      });
+    }
+
+    if (leadIds.length > 500) {
+      return res.status(400).json({
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        error: 'Too many lead IDs submitted in a single page deletion request.',
+      });
+    }
+
+    if (!pageContext || typeof pageContext !== 'object') {
+      return res.status(400).json({
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        error: 'pageContext is required to validate that deletions apply only to the current page.',
+      });
+    }
+
+    const requestedPage = Number(pageContext.page);
+    const requestedPageSize = Number(pageContext.pageSize);
+    if (!Number.isInteger(requestedPage) || requestedPage < 1) {
+      return res.status(400).json({
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        error: 'pageContext.page must be a positive integer.',
+      });
+    }
+    if (!Number.isInteger(requestedPageSize) || requestedPageSize < 1 || requestedPageSize > 500) {
+      return res.status(400).json({
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        error: 'pageContext.pageSize must be an integer between 1 and 500.',
+      });
+    }
+
+    const soft = req.query.soft !== 'false';
+    const result = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds,
+      dbUser,
+      pageContext,
+      softDelete: soft,
+    });
+
+    return res.status(result.status).json({
+      success: result.success,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds,
+      invalidIds: result.invalidIds,
+      error: result.error,
+    });
+  } catch (err: any) {
+    console.error('POST /leads/bulk-delete error:', err);
+    return res.status(500).json({ success: false, deletedCount: 0, deletedIds: [], error: err.message });
+  }
+});
+
+// 8b. Leads: Delete / Archive
+router.delete('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is not authorized to delete leads.' });
+    }
+
+    const existingLead = await getDbLeadById(req.params.id);
+    if (!existingLead) {
+      return res.status(404).json({ error: `Lead not found (ID: ${req.params.id})` });
+    }
+    if (!canUserAccessLead(dbUser, existingLead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+
     const soft = req.query.soft !== 'false';
     const deleted = await archiveOrDeleteDbLead(req.params.id, soft);
     return res.json({ success: true, lead: deleted });

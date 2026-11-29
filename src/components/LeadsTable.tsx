@@ -51,6 +51,18 @@ import {
 import { TableColumnHeader } from './TableColumnHeader';
 import { TableHeaderFilterPopover } from './TableHeaderFilterPopover';
 import { ActiveFilterChips } from './ActiveFilterChips';
+import {
+  LeadPageQueryContext,
+  BulkDeleteResult,
+  filterAndSortLeads,
+  getPaginatedPageLeads,
+  selectAllOnCurrentPage,
+  toggleRowSelectionOnCurrentPage,
+  getSelectedLeadsForCurrentPage,
+  getSelectedLeadIdsForCurrentPage,
+  verifyAllSelectedIdsBelongToPage,
+  getCanonicalLeadId,
+} from '../utils/leadSelection';
 
 interface TeamMember {
   id: number;
@@ -68,8 +80,8 @@ interface LeadsTableProps {
   onOpenImport?: (mode?: 'upload' | 'sheets' | 'paste' | 'preset') => void;
   onOpenAddLead?: () => void;
   onBulkUpdateStage: (leadIds: string[], stage: PipelineStage) => Promise<void>;
-  onBulkDelete: (leadIds: string[]) => void;
-  onDeleteLead: (leadId: string) => void;
+  onBulkDelete: (leadIds: string[], pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void> | void;
+  onDeleteLead?: (leadId: string, pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void> | void;
   onTriggerAIEnrichment: (leadIds: string[]) => void;
   onClearAllLeads?: () => void;
   onOpenDialer?: (lead: Lead) => void;
@@ -77,6 +89,9 @@ interface LeadsTableProps {
   onImportComplete?: (leads: Lead[], source: string, count: number) => void;
   currentPage?: number;
   onPageChange?: (page: number) => void;
+  globalSearchQuery?: string;
+  globalFilters?: { stages: string[]; locations: string[] };
+  onPageStateChange?: (state: { pageLeads: Lead[]; pageContext: LeadPageQueryContext }) => void;
   scrollRef?: React.RefObject<HTMLDivElement>;
 }
 
@@ -106,6 +121,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   onImportComplete,
   currentPage: propCurrentPage,
   onPageChange,
+  globalSearchQuery,
+  globalFilters,
+  onPageStateChange,
   selectedLeadIds,
   onSelectionChange,
   scrollRef: propScrollRef,
@@ -259,72 +277,102 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     sessionStorage.setItem('leads-scroll-left', target.scrollLeft.toString());
   };
 
-  // Filtered Leads
-  const filteredLeads = useMemo(() => {
-    return leads.filter((l) => {
-      // 1. View Filter Type
-      if (currentView === 'Hot Leads' && !l.is_hot_target) return false;
-      if (currentView === 'No Website' && l.website_status !== 'No Website') return false;
-      if (
-        currentView === 'No GMB' &&
-        l.gmb_status !== 'No GMB' &&
-        l.gmb_status !== 'Thin GMB'
-      )
-        return false;
-      if (currentView === 'No Google Ads' && l.google_ads_status !== 'No Ads') return false;
-      if (currentView === 'No Meta Pixel' && l.meta_pixel_status !== 'No Pixel') return false;
-      if (currentView === 'High Value' && (l.estimated_retainer || 0) < 2400) return false;
-      if (
-        currentView === 'Needs Follow-Up' &&
-        l.pipeline_stage !== 'Contacted' &&
-        l.pipeline_stage !== 'Audit Sent'
-      )
-        return false;
-      if (currentView === 'New Leads' && l.pipeline_stage !== 'New Lead') return false;
+  // Filtered & Sorted Leads (shared pure implementation with backend)
+  const sortedLeads = useMemo(
+    () =>
+      filterAndSortLeads(
+        leads,
+        {
+          view: currentView,
+          columnFilters,
+          sortField: String(sortField),
+          sortOrder,
+          searchQuery: globalSearchQuery || '',
+          stages: globalFilters?.stages || [],
+          locations: globalFilters?.locations || [],
+        },
+        activities
+      ),
+    [leads, currentView, columnFilters, sortField, sortOrder, globalSearchQuery, globalFilters, activities]
+  );
 
-      // 2. Advanced Column Header Filters (incorporating Unified Global Search)
-      if (!evaluateLeadAgainstFilters(l, columnFilters, activities)) {
-        return false;
-      }
-
-      return true;
-    });
-  }, [
-    leads,
-    currentView,
-    columnFilters,
-    activities,
-  ]);
-
-  // Sorted Leads
-  const sortedLeads = useMemo(() => {
-    return [...filteredLeads].sort((a, b) => {
-      let aVal = a[sortField];
-      let bVal = b[sortField];
-      if (typeof aVal === 'string') aVal = (aVal as string).toLowerCase();
-      if (typeof bVal === 'string') bVal = (bVal as string).toLowerCase();
-      if (aVal === undefined || aVal === null) return 1;
-      if (bVal === undefined || bVal === null) return -1;
-      if (aVal < bVal) return sortOrder === 'asc' ? -1 : 1;
-      if (aVal > bVal) return sortOrder === 'asc' ? 1 : -1;
-      return 0;
-    });
-  }, [filteredLeads, sortField, sortOrder]);
+  const filteredLeads = sortedLeads;
 
   // Paginated Leads
-  const totalPages = Math.max(1, Math.ceil(sortedLeads.length / pageSize));
+  const pageResult = useMemo(
+    () => getPaginatedPageLeads(sortedLeads, currentPage, pageSize, { clampPage: true }),
+    [sortedLeads, currentPage, pageSize]
+  );
+  const totalPages = pageResult.totalPages;
+  const paginatedLeads = pageResult.pageLeads;
 
-  // Clamp page if out of bounds
+  const pageContext = useMemo<LeadPageQueryContext>(
+    () => ({
+      page: pageResult.page,
+      pageSize,
+      view: currentView,
+      sortField: String(sortField),
+      sortOrder,
+      searchQuery: globalSearchQuery || '',
+      stages: globalFilters?.stages || [],
+      locations: globalFilters?.locations || [],
+      columnFilters,
+    }),
+    [
+      pageResult.page,
+      pageSize,
+      currentView,
+      sortField,
+      sortOrder,
+      globalSearchQuery,
+      globalFilters,
+      columnFilters,
+    ]
+  );
+
+  // Clamp page if out of bounds (avoid clamping while initial empty leads array has not loaded yet)
   useEffect(() => {
-    if (currentPage > totalPages) {
+    if (leads.length > 0 && currentPage > totalPages) {
       setCurrentPage(totalPages);
+      onSelectionChange(new Set());
     }
-  }, [totalPages, currentPage]);
+  }, [leads.length, totalPages, currentPage]);
 
-  const paginatedLeads = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return sortedLeads.slice(start, start + pageSize);
-  }, [sortedLeads, currentPage, pageSize]);
+  // Clear selection whenever page, pageSize, view, column filters, or sorting changes
+  const prevIsolationKeyRef = useRef<string | null>(null);
+  const isolationKey = useMemo(
+    () =>
+      JSON.stringify({
+        page: pageResult.page,
+        pageSize,
+        view: currentView,
+        sortField: String(sortField),
+        sortOrder,
+        columnFilters,
+      }),
+    [pageResult.page, pageSize, currentView, sortField, sortOrder, columnFilters]
+  );
+
+  useEffect(() => {
+    if (prevIsolationKeyRef.current === null) {
+      prevIsolationKeyRef.current = isolationKey;
+      return;
+    }
+    if (prevIsolationKeyRef.current !== isolationKey) {
+      prevIsolationKeyRef.current = isolationKey;
+      if (selectedLeadIds.size > 0) {
+        onSelectionChange(new Set());
+      }
+    }
+  }, [isolationKey, selectedLeadIds.size, onSelectionChange]);
+
+  // Emit current page leads and query context to parent (LeadsPage)
+  useEffect(() => {
+    onPageStateChange?.({
+      pageLeads: paginatedLeads,
+      pageContext,
+    });
+  }, [onPageStateChange, paginatedLeads, pageContext]);
 
   // Sort handler
   const handleSort = (field: keyof Lead) => {
@@ -334,6 +382,8 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       setSortField(field);
       setSortOrder('desc');
     }
+    setCurrentPage(1);
+    onSelectionChange(new Set());
   };
 
   // Filter Popover handlers
@@ -375,6 +425,8 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       saveTableState({ columnFilters: next });
       return next;
     });
+    setCurrentPage(1);
+    onSelectionChange(new Set());
   };
 
   const handleClearColumnFilter = (key: keyof ColumnFilters) => {
@@ -384,23 +436,36 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       saveTableState({ columnFilters: next });
       return next;
     });
+    setCurrentPage(1);
+    onSelectionChange(new Set());
   };
 
   const handleClearAllColumnFilters = () => {
     setColumnFilters({});
     saveTableState({ columnFilters: {} });
+    setCurrentPage(1);
+    onSelectionChange(new Set());
   };
 
-  const isLeadSelected = (lead: Lead): boolean =>
-    Boolean(
-      (lead.lead_id && selectedLeadIds.has(lead.lead_id)) ||
-      (lead.id !== undefined && lead.id !== null && selectedLeadIds.has(String(lead.id)))
-    );
-
-  const selectedOnPageCount = useMemo(
-    () => paginatedLeads.filter(isLeadSelected).length,
+  const currentPageSelectedLeads = useMemo(
+    () => getSelectedLeadsForCurrentPage(paginatedLeads, selectedLeadIds),
     [paginatedLeads, selectedLeadIds]
   );
+  const currentPageSelectedIds = useMemo(
+    () => getSelectedLeadIdsForCurrentPage(paginatedLeads, selectedLeadIds),
+    [paginatedLeads, selectedLeadIds]
+  );
+
+  const isLeadSelected = (lead: Lead): boolean => {
+    const canonical = getCanonicalLeadId(lead);
+    return Boolean(
+      (canonical && selectedLeadIds.has(canonical)) ||
+        (lead.lead_id && selectedLeadIds.has(lead.lead_id)) ||
+        (lead.id !== undefined && lead.id !== null && selectedLeadIds.has(String(lead.id)))
+    );
+  };
+
+  const selectedOnPageCount = currentPageSelectedLeads.length;
   const allPageSelected = paginatedLeads.length > 0 && selectedOnPageCount === paginatedLeads.length;
   const somePageSelected = selectedOnPageCount > 0 && selectedOnPageCount < paginatedLeads.length;
 
@@ -410,40 +475,18 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     }
   }, [somePageSelected]);
 
-  // Selection handlers (scoped strictly to current paginated page)
+  // Selection handlers (scoped strictly to current paginated page only)
   const handleSelectAll = (checked: boolean) => {
-    const next = new Set(selectedLeadIds);
-    paginatedLeads.forEach((l) => {
-      const key = l.lead_id || String(l.id);
-      const altKey = l.id !== undefined && l.id !== null ? String(l.id) : '';
-      if (checked) {
-        if (key) next.add(key);
-      } else {
-        if (key) next.delete(key);
-        if (altKey) next.delete(altKey);
-      }
-    });
-    onSelectionChange(next);
+    onSelectionChange(selectAllOnCurrentPage(paginatedLeads, checked));
   };
 
   const handleSelectRow = (lead: Lead) => {
-    const next = new Set(selectedLeadIds);
-    const key = lead.lead_id || String(lead.id);
-    const altKey = lead.id !== undefined && lead.id !== null ? String(lead.id) : '';
-    const isCurrentlySelected = isLeadSelected(lead);
-
-    if (isCurrentlySelected) {
-      if (key) next.delete(key);
-      if (altKey) next.delete(altKey);
-    } else {
-      if (key) next.add(key);
-    }
-    onSelectionChange(next);
+    onSelectionChange(toggleRowSelectionOnCurrentPage(paginatedLeads, selectedLeadIds, lead));
   };
 
   // Bulk Reassign via API
   const handleBulkReassign = async () => {
-    if (!selectedMemberId || selectedLeadIds.size === 0) return;
+    if (!selectedMemberId || currentPageSelectedIds.length === 0) return;
     setIsAssigning(true);
     setAssignError(null);
     try {
@@ -455,7 +498,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          leadIds: Array.from(selectedLeadIds),
+          leadIds: currentPageSelectedIds,
           targetMemberId: selectedMemberId,
         }),
       });
@@ -663,6 +706,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               onClick={() => {
                 setCurrentView(view);
                 setCurrentPage(1);
+                onSelectionChange(new Set());
               }}
               className={`px-3 py-1.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-all cursor-pointer ${
                 currentView === view
@@ -931,9 +975,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 </tr>
               ) : (
                 paginatedLeads.map((lead, idx) => {
-                  const isSelected =
-                    selectedLeadIds.has(lead.lead_id) ||
-                    (lead.id ? selectedLeadIds.has(String(lead.id)) : false);
+                  const isSelected = isLeadSelected(lead);
                   const isExpanded = expandedLeadId === lead.lead_id;
                   const unreadInfo =
                     unreadSmsByLead?.[lead.lead_id] ||
@@ -1187,7 +1229,11 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (window.confirm(`Delete lead "${lead.business_name}"?`)) {
-                                  onDeleteLead(lead.lead_id);
+                                  if (onDeleteLead) {
+                                    onDeleteLead(lead.lead_id, pageContext);
+                                  } else {
+                                    onBulkDelete([lead.lead_id], pageContext);
+                                  }
                                 }
                               }}
                               className="text-rose-400 hover:text-rose-300 cursor-pointer"
@@ -1350,7 +1396,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  Bulk Assign {selectedLeadIds.size} Leads
+                  Bulk Assign {selectedOnPageCount} Leads
                 </h3>
                 <p className="text-xs text-[var(--outline)] mt-0.5">
                   Reassign selected leads to a sales team member
@@ -1415,7 +1461,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                   </>
                 ) : (
                   <>
-                    <UserCheck className="w-3.5 h-3.5" /> Assign {selectedLeadIds.size} Leads
+                    <UserCheck className="w-3.5 h-3.5" /> Assign {selectedOnPageCount} Leads
                   </>
                 )}
               </button>
@@ -1430,7 +1476,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-bold text-white">
-                Bulk Update Stage ({selectedLeadIds.size} Leads)
+                Bulk Update Stage ({selectedOnPageCount} Leads)
               </h3>
               <button
                 onClick={() => setShowBulkStageModal(false)}
@@ -1463,7 +1509,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 disabled={isBulkUpdating}
                 onClick={async () => {
                   setIsBulkUpdating(true);
-                  await onBulkUpdateStage(Array.from(selectedLeadIds), bulkStageTarget);
+                  await onBulkUpdateStage(currentPageSelectedIds, bulkStageTarget);
                   onSelectionChange(new Set());
                   setShowBulkStageModal(false);
                   setIsBulkUpdating(false);
@@ -1484,11 +1530,11 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             <div className="flex items-center gap-3 text-rose-400">
               <AlertCircle className="w-6 h-6" />
               <h3 className="text-sm font-bold text-white">
-                Delete {selectedLeadIds.size} Leads?
+                Delete {selectedOnPageCount} Selected Lead{selectedOnPageCount === 1 ? '' : 's'}?
               </h3>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              This cannot be undone. {selectedLeadIds.size} lead records will be permanently removed.
+              This will delete only the {selectedOnPageCount} selected lead{selectedOnPageCount === 1 ? '' : 's'} on the current page (Page {pageContext.page}). Leads on other pages will not be affected.
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1498,9 +1544,17 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  if (selectedLeadIds.size === 0) return;
-                  onBulkDelete(Array.from(selectedLeadIds));
+                onClick={async () => {
+                  const verification = verifyAllSelectedIdsBelongToPage(
+                    currentPageSelectedIds,
+                    paginatedLeads
+                  );
+                  if (!verification.valid) {
+                    onSelectionChange(new Set());
+                    setShowConfirmDelete(false);
+                    return;
+                  }
+                  await onBulkDelete(verification.validIds, pageContext);
                   onSelectionChange(new Set());
                   setShowConfirmDelete(false);
                 }}

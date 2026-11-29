@@ -6,6 +6,14 @@ import { TeamMemberPerformance } from '../types.js';
 import { AppRole, ROLE_DISPLAY_TITLES } from '../constants.js';
 import { normalizeAppRole, formatOwnerDisplay, getDefaultLeadOwner } from '../utils/roleUtils.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
+import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
+import {
+  LeadPageQueryContext,
+  normalizePageContext,
+  filterAndSortLeads,
+  getPaginatedPageLeads,
+  verifyAllSelectedIdsBelongToPage,
+} from '../utils/leadSelection.js';
 
 // ==========================================
 // IN-MEMORY RESILIENT STATE STORAGE
@@ -507,11 +515,20 @@ export async function getDbLeads(params: {
     filtered = filtered.filter((l) => l.assignedTo === params.assignedTo);
   }
 
-  // Sort by lead score desc, then createdAt desc
-  filtered.sort((a, b) => (b.leadScore || 0) - (a.leadScore || 0));
+  if (params.assignedUserId) {
+    filtered = filtered.filter((l) => Number(l.assignedUserId) === Number(params.assignedUserId));
+  }
+
+  // Sort by createdAt desc, then lead score desc (matches DB ordering)
+  filtered.sort((a, b) => {
+    const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    return (b.leadScore || 0) - (a.leadScore || 0);
+  });
 
   const offset = params.offset || 0;
-  const limit = params.limit || 150;
+  const limit = params.limit || 5000;
   return filtered.slice(offset, offset + limit);
 }
 
@@ -1109,6 +1126,156 @@ export async function archiveOrDeleteDbLead(leadId: string | number, softDelete 
   }
 
   return target || { success: true };
+}
+
+export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
+  leadIds: string[];
+  dbUser: { id: number; role: string; status?: string } | null;
+  pageContext?: Partial<LeadPageQueryContext> | null;
+  softDelete?: boolean;
+}): Promise<{
+  success: boolean;
+  status: number;
+  deletedCount: number;
+  deletedIds: string[];
+  invalidIds: string[];
+  error?: string;
+}> {
+  const { leadIds, dbUser, pageContext, softDelete = true } = params;
+
+  if (!dbUser || dbUser.status === 'suspended') {
+    return {
+      success: false,
+      status: 403,
+      deletedCount: 0,
+      deletedIds: [],
+      invalidIds: [],
+      error: 'Forbidden: User account is not authorized to delete leads.',
+    };
+  }
+
+  const submittedIds = Array.from(
+    new Set(
+      (Array.isArray(leadIds) ? leadIds : [])
+        .map((id) => (typeof id === 'string' || typeof id === 'number' ? String(id).trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  if (submittedIds.length === 0) {
+    return {
+      success: false,
+      status: 400,
+      deletedCount: 0,
+      deletedIds: [],
+      invalidIds: [],
+      error: 'At least one lead ID from the current page must be selected.',
+    };
+  }
+
+  const normalizedContext = normalizePageContext(pageContext);
+  const restricted = isRestrictedSalesRole(dbUser.role);
+  const rawAuthorizedRows = await getDbLeads({
+    assignedUserId: restricted ? dbUser.id : undefined,
+    limit: 5000,
+  });
+
+  const authorizedRowsByLeadId = new Map<string, any>();
+  for (const row of rawAuthorizedRows) {
+    if (canUserAccessLead(dbUser, row)) {
+      if (row.leadId) authorizedRowsByLeadId.set(String(row.leadId), row);
+    }
+  }
+
+  const mappedAuthorizedLeads = rawAuthorizedRows
+    .filter((row) => canUserAccessLead(dbUser, row))
+    .map((row) => mapDbLeadRowToLead(row));
+
+  const sortedLeads = filterAndSortLeads(mappedAuthorizedLeads, normalizedContext);
+  const pageResult = getPaginatedPageLeads(
+    sortedLeads,
+    normalizedContext.page,
+    normalizedContext.pageSize,
+    { clampPage: false }
+  );
+
+  const pageValidation = verifyAllSelectedIdsBelongToPage(submittedIds, pageResult.pageLeads);
+
+  if (!pageValidation.valid) {
+    return {
+      success: false,
+      status: 400,
+      deletedCount: 0,
+      deletedIds: [],
+      invalidIds: pageValidation.invalidIds,
+      error:
+        'Bulk deletion rejected: one or more selected lead IDs do not belong to the current page or your authorized access.',
+    };
+  }
+
+  // Final defense-in-depth ownership check against raw DB records
+  const canonicalIdsToDelete: string[] = [];
+  const unauthorizedIds: string[] = [];
+  for (const canonicalId of pageValidation.validIds) {
+    const rawRow = authorizedRowsByLeadId.get(canonicalId);
+    if (!rawRow || !canUserAccessLead(dbUser, rawRow)) {
+      unauthorizedIds.push(canonicalId);
+    } else {
+      canonicalIdsToDelete.push(canonicalId);
+    }
+  }
+
+  if (unauthorizedIds.length > 0 || canonicalIdsToDelete.length !== pageValidation.validIds.length) {
+    return {
+      success: false,
+      status: 403,
+      deletedCount: 0,
+      deletedIds: [],
+      invalidIds: unauthorizedIds,
+      error: 'Forbidden: One or more selected leads are outside your authorized access.',
+    };
+  }
+
+  // Apply deletion in memory state
+  const deleteIdSet = new Set(canonicalIdsToDelete);
+  if (softDelete) {
+    for (const memLead of inMemoryLeads) {
+      if (memLead.leadId && deleteIdSet.has(String(memLead.leadId))) {
+        memLead.deletedAt = new Date();
+        memLead.leadStatus = 'Archived';
+      }
+    }
+  } else {
+    inMemoryLeads = inMemoryLeads.filter((l) => !l.leadId || !deleteIdSet.has(String(l.leadId)));
+  }
+
+  // Apply parameterized deletion in PostgreSQL
+  if (isDbConfigured && db) {
+    const whereConditions = [
+      inArray(schema.leads.leadId, canonicalIdsToDelete),
+      sql`${schema.leads.deletedAt} IS NULL`,
+    ];
+    if (restricted) {
+      whereConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
+    }
+
+    if (softDelete) {
+      await db
+        .update(schema.leads)
+        .set({ deletedAt: new Date(), leadStatus: 'Archived', updatedAt: new Date() })
+        .where(and(...whereConditions));
+    } else {
+      await db.delete(schema.leads).where(and(...whereConditions));
+    }
+  }
+
+  return {
+    success: true,
+    status: 200,
+    deletedCount: canonicalIdsToDelete.length,
+    deletedIds: canonicalIdsToDelete,
+    invalidIds: [],
+  };
 }
 
 export async function addDbLeadNote(leadId: string | number, noteData: any) {

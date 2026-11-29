@@ -13,6 +13,8 @@ import { calculateLeadScore } from './scoringService.js';
 import { calculateMultiDimensionalScores } from './leadIntelligenceService.js';
 import { TelephonyService } from './telephonyService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
+import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
+import type { LeadPageQueryContext, BulkDeleteResult } from '../utils/leadSelection.js';
 
 // Centralized Event Emitter
 export const leadEvents = new EventEmitter();
@@ -158,100 +160,7 @@ async function bgApiCall(endpoint: string, method = 'GET', data?: any): Promise<
 }
 
 export function mapDbLeadToModel(dbLead: any): Lead {
-  const raw = dbLead.rawPayload || dbLead.original_data || {};
-  const resolvedYelpRaw =
-    dbLead && 'yelpUrl' in dbLead
-      ? dbLead.yelpUrl
-      : dbLead && 'yelp_url' in dbLead
-      ? dbLead.yelp_url
-      : resolveYelpUrlAlias(raw);
-  const yelpCheck = validateYelpUrl(resolvedYelpRaw);
-  return {
-    ...raw,
-    id: dbLead.id,
-    lead_id: dbLead.leadId || dbLead.lead_id || raw.lead_id,
-    business_name: dbLead.businessName || dbLead.business_name || raw.business_name,
-    contact_name: dbLead.contactName || dbLead.contact_name || raw.contact_name || dbLead.businessName || raw.business_name,
-    phone: dbLead.phone || raw.phone || '',
-    phone_e164: dbLead.phoneE164 || dbLead.phone_e164 || raw.phone_e164 || dbLead.phone || raw.phone || '',
-    email: dbLead.email || raw.email || 'Not provided',
-    website: dbLead.website || raw.website || 'Not provided',
-    yelp_url: yelpCheck.valid ? yelpCheck.normalized : undefined,
-    address: dbLead.address || raw.address || '',
-    city: dbLead.city || raw.city || null,
-    county: dbLead.county || raw.county || null,
-    state: dbLead.stateRegion || dbLead.state || raw.state || null,
-    country: dbLead.country || raw.country || 'USA',
-    postal_code: dbLead.postalCode || dbLead.postal_code || raw.postal_code || null,
-    niche: dbLead.niche || raw.niche || 'General Contractor',
-    gmb_status: (() => {
-      const v = String(dbLead.gmbStatus || dbLead.gmb_status || raw.gmb_status || '');
-      const lower = v.toLowerCase();
-      if (lower.includes('gmb found')) return 'Established';
-      if (v) return v;
-      // Legacy rows with no stored gmb_status: infer from the original CCB/GMB export columns
-      const st = String(raw.Status || raw.status || '').toLowerCase();
-      if (st.includes('no gmb')) return 'No GMB';
-      if (st.includes('gmb found') || raw.gmbName || raw.gmbMapsUrl) {
-        const rc = Number(raw.gmbReviews ?? 0);
-        return rc > 20 ? 'Established' : rc > 0 ? 'Thin GMB' : 'Needs Optimization';
-      }
-      return 'No GMB';
-    })(),
-    gmb_rating: dbLead.googleRating ? Number(dbLead.googleRating) : (dbLead.gmb_rating || raw.gmb_rating || null),
-    gmb_review_count: dbLead.reviewCount || dbLead.gmb_review_count || raw.gmb_review_count || null,
-    google_maps_url: dbLead.googleMapsUrl || dbLead.google_maps_url || raw.google_maps_url || '',
-    website_status: dbLead.websiteStatus || dbLead.website_status || raw.website_status || null,
-    google_ads_status: dbLead.googleAdsDetected ? 'Active' : (raw.google_ads_status || 'No Ads'),
-    meta_pixel_status: dbLead.metaPixelDetected ? 'Installed' : (raw.meta_pixel_status || 'No Pixel'),
-    seo_status: (dbLead.seo_status as any) || raw.seo_status || 'Needs Technical SEO',
-    lead_score: dbLead.leadScore || dbLead.lead_score || raw.lead_score || 70,
-    score_breakdown: {
-      business_fit: 12,
-      gmb_opportunity: 12,
-      website_opportunity: 12,
-      seo_opportunity: 8,
-      google_ads_opportunity: 8,
-      meta_ads_opportunity: 8,
-      reputation: 8,
-      contactability: 8,
-      revenue_potential: 4,
-      total: dbLead.leadScore || dbLead.lead_score || raw.lead_score || 70,
-      ...(raw.score_breakdown || {}),
-      ...(dbLead.score_breakdown || {}),
-    },
-    gaps: raw.gaps || dbLead.gaps || ['Missing Local Schema', 'Needs Technical SEO'],
-    owner: dbLead.assignedTo || dbLead.owner || raw.owner || 'Sophia (AI Sales Rep)',
-    original_data: raw,
-    pipeline_stage: (dbLead.leadStatus || dbLead.pipeline_stage || raw.pipeline_stage || 'New Lead') as PipelineStage,
-    estimated_retainer: dbLead.estimatedRetainer || dbLead.estimated_retainer || raw.estimated_retainer || 2500,
-    is_hot_target: dbLead.isHotTarget !== undefined ? dbLead.isHotTarget : (raw.is_hot_target !== undefined ? raw.is_hot_target : ((dbLead.leadScore || raw.lead_score || 0) >= 80)),
-    opportunity_angle: dbLead.opportunityAngle || dbLead.opportunity_angle || raw.opportunity_angle || 'Local Search & Conversion Optimization',
-    recommended_service: dbLead.recommendedService || dbLead.recommended_service || raw.recommended_service || 'SEO & GMB Optimization',
-    notes: (dbLead.notes && dbLead.notes.length > 0 ? dbLead.notes : (raw.notes || [])).map((n: any) => ({
-      id: String(n.id || `n-${Date.now()}`),
-      timestamp: n.createdAt ? new Date(n.createdAt).toISOString() : (n.timestamp || new Date().toISOString()),
-      author: n.authorName || n.author || 'Sophia',
-      content: n.content,
-      activity_type: n.noteType || n.activity_type || 'Note',
-      is_ai_generated: n.authorName?.includes('Sophia') || n.is_ai_generated || false,
-    })),
-    stage_history: (dbLead.statusHistory && dbLead.statusHistory.length > 0 ? dbLead.statusHistory : (raw.stage_history || [])).map((h: any) => ({
-      id: String(h.id || `sh-${Date.now()}`),
-      previous_stage: h.previousStatus || h.previous_stage || 'Initial Import',
-      new_stage: h.newStatus || h.new_stage || 'New Lead',
-      timestamp: h.createdAt ? new Date(h.createdAt).toISOString() : (h.timestamp || new Date().toISOString()),
-      changed_by: h.changedBy || h.changed_by || 'Sophia',
-      reason: h.reason || 'Pipeline progression',
-    })),
-    first_connection_attempt: dbLead.firstConnectionAttempt
-      ? new Date(dbLead.firstConnectionAttempt).toISOString()
-      : (dbLead.first_connection_attempt || raw.first_connection_attempt || undefined),
-    first_connection_label:
-      raw.first_connection_label || dbLead.firstConnectionLabel || dbLead.first_connection_label || undefined,
-    created_at: dbLead.createdAt ? new Date(dbLead.createdAt).toISOString() : (raw.created_at || new Date().toISOString()),
-    updated_at: dbLead.updatedAt ? new Date(dbLead.updatedAt).toISOString() : (raw.updated_at || new Date().toISOString()),
-  };
+  return mapDbLeadRowToLead(dbLead);
 }
 
 export async function syncWithDatabase(): Promise<Lead[]> {
@@ -593,12 +502,15 @@ export async function updateLead(
 
 export async function deleteLead(leadId: string): Promise<boolean> {
   const current = await getLeads();
-  const lead = current.find((l) => l.lead_id === leadId || String(l.id) === String(leadId) || ((l as any).leadId && (l as any).leadId === leadId));
+  const lead = current.find(
+    (l) =>
+      l.lead_id === leadId ||
+      String(l.id) === String(leadId) ||
+      ((l as any).leadId && (l as any).leadId === leadId)
+  );
   const targetLeadId = lead ? lead.lead_id : leadId;
-  const filtered = current.filter((l) => l.lead_id !== targetLeadId && String(l.id) !== String(leadId));
-  if (lead || filtered.length !== current.length) {
-    // Background Cloud SQL persistence
-    bgApiCall(`/api/leads/${encodeURIComponent(targetLeadId)}?soft=true`, 'DELETE');
+  const res = await bgApiCall(`/api/leads/${encodeURIComponent(targetLeadId)}?soft=true`, 'DELETE');
+  if (res && res.success !== false) {
     if (lead) {
       addActivity({
         id: `act-${Date.now()}`,
@@ -644,14 +556,87 @@ export async function bulkUpdateStage(leadIds: string[], stage: PipelineStage): 
   console.log(`[bulkUpdateStage] Bulk update completed for stage "${stage}"`);
 }
 
-export async function bulkDelete(leadIds: string[]): Promise<void> {
-  for (const id of leadIds) {
-    try {
-      await deleteLead(id);
-    } catch (err) {
-      console.error(`Failed to delete lead ${id}:`, err);
-      // Continue to next lead even if one fails
+export async function bulkDelete(
+  leadIds: string[],
+  pageContext?: LeadPageQueryContext
+): Promise<BulkDeleteResult> {
+  const uniqueIds = Array.from(
+    new Set(
+      (Array.isArray(leadIds) ? leadIds : [])
+        .map((id) => String(id).trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (uniqueIds.length === 0) {
+    return {
+      success: false,
+      deletedCount: 0,
+      deletedIds: [],
+      error: 'No selected leads on the current page to delete.',
+    };
+  }
+
+  try {
+    const token = await getAuthToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch('/api/leads/bulk-delete?soft=true', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leadIds: uniqueIds,
+        pageContext: pageContext || { page: 1, pageSize: 100 },
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        deletedCount: 0,
+        deletedIds: [],
+        invalidIds: Array.isArray(data.invalidIds) ? data.invalidIds : undefined,
+        error: data.error || `Failed to delete selected leads (HTTP ${res.status}).`,
+      };
     }
+
+    const deletedIds: string[] = Array.isArray(data.deletedIds) ? data.deletedIds : uniqueIds;
+    const deletedCount: number =
+      typeof data.deletedCount === 'number' ? data.deletedCount : deletedIds.length;
+
+    if (deletedIds.length > 0) {
+      addActivity({
+        id: `act-bulk-del-${Date.now()}`,
+        activity_id: `act-bulk-del-${Date.now()}`,
+        lead_id: deletedIds[0],
+        lead_name: `${deletedCount} Selected Lead${deletedCount === 1 ? '' : 's'}`,
+        timestamp: new Date().toISOString(),
+        type: 'lead_updated',
+        activity_type: 'lead_updated',
+        channel: 'SYSTEM',
+        title: `Bulk Archived (${deletedCount} Leads)`,
+        description: `Archived and removed ${deletedCount} lead(s) selected from the active page.`,
+        author: 'Agency User',
+        source: 'Agency User',
+      });
+    }
+
+    return {
+      success: true,
+      deletedCount,
+      deletedIds,
+      message: `Deleted ${deletedCount} selected lead${deletedCount === 1 ? '' : 's'} from the current page.`,
+    };
+  } catch (err: any) {
+    console.error('bulkDelete failed:', err);
+    return {
+      success: false,
+      deletedCount: 0,
+      deletedIds: [],
+      error: err?.message || 'Network error while deleting selected leads.',
+    };
   }
 }
 
