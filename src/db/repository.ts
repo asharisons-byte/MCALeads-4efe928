@@ -1129,27 +1129,40 @@ export async function archiveOrDeleteDbLead(leadId: string | number, softDelete 
 }
 
 export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
-  leadIds: string[];
+  leadIds: (string | number)[];
   dbUser: { id: number; role: string; status?: string } | null;
   pageContext?: Partial<LeadPageQueryContext> | null;
   softDelete?: boolean;
 }): Promise<{
   success: boolean;
+  partialSuccess: boolean;
   status: number;
   deletedCount: number;
+  failedCount: number;
   deletedIds: string[];
+  failedIds: string[];
+  unauthorizedIds: string[];
+  notFoundIds: string[];
   invalidIds: string[];
   error?: string;
 }> {
-  const { leadIds, dbUser, pageContext, softDelete = true } = params;
+  const { leadIds, dbUser, softDelete = true } = params;
 
   if (!dbUser || dbUser.status === 'suspended') {
+    const rawIds = Array.isArray(leadIds)
+      ? leadIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
     return {
       success: false,
+      partialSuccess: false,
       status: 403,
       deletedCount: 0,
+      failedCount: rawIds.length,
       deletedIds: [],
-      invalidIds: [],
+      failedIds: rawIds,
+      unauthorizedIds: rawIds,
+      notFoundIds: [],
+      invalidIds: rawIds,
       error: 'Forbidden: User account is not authorized to delete leads.',
     };
   }
@@ -1165,116 +1178,221 @@ export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
   if (submittedIds.length === 0) {
     return {
       success: false,
+      partialSuccess: false,
       status: 400,
       deletedCount: 0,
+      failedCount: 0,
       deletedIds: [],
+      failedIds: [],
+      unauthorizedIds: [],
+      notFoundIds: [],
       invalidIds: [],
-      error: 'At least one lead ID from the current page must be selected.',
+      error: 'At least one selected lead ID must be provided for bulk deletion.',
     };
   }
 
-  const normalizedContext = normalizePageContext(pageContext);
-  const restricted = isRestrictedSalesRole(dbUser.role);
-  const rawAuthorizedRows = await getDbLeads({
-    assignedUserId: restricted ? dbUser.id : undefined,
-    limit: 5000,
-  });
+  const numericSubmittedIds = submittedIds
+    .filter((id) => /^\d+$/.test(id))
+    .map((id) => Number(id))
+    .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
 
-  const authorizedRowsByLeadId = new Map<string, any>();
-  for (const row of rawAuthorizedRows) {
-    if (canUserAccessLead(dbUser, row)) {
-      if (row.leadId) authorizedRowsByLeadId.set(String(row.leadId), row);
+  // Resolve matching active leads distinguishing external lead_id vs internal numeric PK id
+  const activeRowsByLeadId = new Map<string, any>();
+  const activeRowsByNumericId = new Map<number, any>();
+
+  if (isDbConfigured && db) {
+    const idPredicates = [inArray(schema.leads.leadId, submittedIds)];
+    if (numericSubmittedIds.length > 0) {
+      idPredicates.push(inArray(schema.leads.id, numericSubmittedIds));
     }
-  }
 
-  const mappedAuthorizedLeads = rawAuthorizedRows
-    .filter((row) => canUserAccessLead(dbUser, row))
-    .map((row) => mapDbLeadRowToLead(row));
+    const dbRows = await db
+      .select({
+        id: schema.leads.id,
+        leadId: schema.leads.leadId,
+        assignedUserId: schema.leads.assignedUserId,
+        deletedAt: schema.leads.deletedAt,
+      })
+      .from(schema.leads)
+      .where(and(sql`${schema.leads.deletedAt} IS NULL`, or(...idPredicates)));
 
-  const sortedLeads = filterAndSortLeads(mappedAuthorizedLeads, normalizedContext);
-  const pageResult = getPaginatedPageLeads(
-    sortedLeads,
-    normalizedContext.page,
-    normalizedContext.pageSize,
-    { clampPage: false }
-  );
-
-  const pageValidation = verifyAllSelectedIdsBelongToPage(submittedIds, pageResult.pageLeads);
-
-  if (!pageValidation.valid) {
-    return {
-      success: false,
-      status: 400,
-      deletedCount: 0,
-      deletedIds: [],
-      invalidIds: pageValidation.invalidIds,
-      error:
-        'Bulk deletion rejected: one or more selected lead IDs do not belong to the current page or your authorized access.',
-    };
-  }
-
-  // Final defense-in-depth ownership check against raw DB records
-  const canonicalIdsToDelete: string[] = [];
-  const unauthorizedIds: string[] = [];
-  for (const canonicalId of pageValidation.validIds) {
-    const rawRow = authorizedRowsByLeadId.get(canonicalId);
-    if (!rawRow || !canUserAccessLead(dbUser, rawRow)) {
-      unauthorizedIds.push(canonicalId);
-    } else {
-      canonicalIdsToDelete.push(canonicalId);
-    }
-  }
-
-  if (unauthorizedIds.length > 0 || canonicalIdsToDelete.length !== pageValidation.validIds.length) {
-    return {
-      success: false,
-      status: 403,
-      deletedCount: 0,
-      deletedIds: [],
-      invalidIds: unauthorizedIds,
-      error: 'Forbidden: One or more selected leads are outside your authorized access.',
-    };
-  }
-
-  // Apply deletion in memory state
-  const deleteIdSet = new Set(canonicalIdsToDelete);
-  if (softDelete) {
-    for (const memLead of inMemoryLeads) {
-      if (memLead.leadId && deleteIdSet.has(String(memLead.leadId))) {
-        memLead.deletedAt = new Date();
-        memLead.leadStatus = 'Archived';
-      }
+    for (const row of dbRows) {
+      if (row.leadId) activeRowsByLeadId.set(String(row.leadId), row);
+      if (row.id !== undefined && row.id !== null) activeRowsByNumericId.set(Number(row.id), row);
     }
   } else {
-    inMemoryLeads = inMemoryLeads.filter((l) => !l.leadId || !deleteIdSet.has(String(l.leadId)));
+    for (const memRow of inMemoryLeads) {
+      if (memRow.deletedAt) continue;
+      if (memRow.leadId) activeRowsByLeadId.set(String(memRow.leadId), memRow);
+      if (memRow.id !== undefined && memRow.id !== null) {
+        activeRowsByNumericId.set(Number(memRow.id), memRow);
+      }
+    }
   }
 
-  // Apply parameterized deletion in PostgreSQL
+  const authorizedDbIds: number[] = [];
+  const authorizedLeadIdStrings: string[] = [];
+  const authorizedCanonicalMap = new Map<string, string>();
+  const unauthorizedIds: string[] = [];
+  const notFoundIds: string[] = [];
+  const failedIds: string[] = [];
+  const seenRowKeys = new Set<string>();
+
+  for (const submittedId of submittedIds) {
+    const numericCandidate = /^\d+$/.test(submittedId) ? Number(submittedId) : NaN;
+    // Prefer external lead_id match first; fall back to internal numeric primary key id
+    const matchedRow =
+      activeRowsByLeadId.get(submittedId) ??
+      (Number.isSafeInteger(numericCandidate) ? activeRowsByNumericId.get(numericCandidate) : undefined);
+
+    if (!matchedRow) {
+      notFoundIds.push(submittedId);
+      failedIds.push(submittedId);
+      continue;
+    }
+
+    if (!canUserAccessLead(dbUser, matchedRow)) {
+      unauthorizedIds.push(submittedId);
+      failedIds.push(submittedId);
+      continue;
+    }
+
+    const rowKey =
+      matchedRow.id !== undefined && matchedRow.id !== null
+        ? `pk:${matchedRow.id}`
+        : `lid:${matchedRow.leadId}`;
+    const canonicalId = matchedRow.leadId ? String(matchedRow.leadId) : String(matchedRow.id);
+
+    if (!seenRowKeys.has(rowKey)) {
+      seenRowKeys.add(rowKey);
+      if (typeof matchedRow.id === 'number' && Number.isSafeInteger(matchedRow.id)) {
+        authorizedDbIds.push(matchedRow.id);
+      }
+      if (matchedRow.leadId) {
+        authorizedLeadIdStrings.push(String(matchedRow.leadId));
+      }
+      authorizedCanonicalMap.set(rowKey, canonicalId);
+    }
+  }
+
+  const candidateCount = authorizedCanonicalMap.size;
+  if (candidateCount === 0) {
+    const status = unauthorizedIds.length > 0 && notFoundIds.length === 0 ? 403 : 404;
+    const error =
+      unauthorizedIds.length > 0 && notFoundIds.length === 0
+        ? 'Forbidden: You do not have permission to delete the selected leads.'
+        : unauthorizedIds.length > 0
+        ? 'No authorized active leads found among the selected IDs.'
+        : 'None of the selected leads were found or they were already deleted.';
+    return {
+      success: false,
+      partialSuccess: false,
+      status,
+      deletedCount: 0,
+      failedCount: failedIds.length,
+      deletedIds: [],
+      failedIds,
+      unauthorizedIds,
+      notFoundIds,
+      invalidIds: failedIds,
+      error,
+    };
+  }
+
+  const restricted = isRestrictedSalesRole(dbUser.role);
+  const authorizedDbIdSet = new Set(authorizedDbIds);
+  const authorizedLeadIdSet = new Set(authorizedLeadIdStrings);
+  let actualDeletedIds: string[] = [];
+
   if (isDbConfigured && db) {
-    const whereConditions = [
-      inArray(schema.leads.leadId, canonicalIdsToDelete),
-      sql`${schema.leads.deletedAt} IS NULL`,
-    ];
+    const targetPredicates = [];
+    if (authorizedDbIds.length > 0) {
+      targetPredicates.push(inArray(schema.leads.id, authorizedDbIds));
+    }
+    if (authorizedLeadIdStrings.length > 0) {
+      targetPredicates.push(inArray(schema.leads.leadId, authorizedLeadIdStrings));
+    }
+
+    const whereConditions = [or(...targetPredicates), sql`${schema.leads.deletedAt} IS NULL`];
     if (restricted) {
       whereConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
     }
 
     if (softDelete) {
-      await db
+      const updatedRows = await db
         .update(schema.leads)
         .set({ deletedAt: new Date(), leadStatus: 'Archived', updatedAt: new Date() })
-        .where(and(...whereConditions));
+        .where(and(...whereConditions))
+        .returning({ id: schema.leads.id, leadId: schema.leads.leadId });
+
+      actualDeletedIds = updatedRows.map((r) => (r.leadId ? String(r.leadId) : String(r.id)));
+      const deletedDbIdSet = new Set(updatedRows.map((r) => Number(r.id)));
+      const deletedLeadIdSet = new Set(updatedRows.map((r) => String(r.leadId)));
+
+      for (const memLead of inMemoryLeads) {
+        if (
+          (memLead.id !== undefined && deletedDbIdSet.has(Number(memLead.id))) ||
+          (memLead.leadId && deletedLeadIdSet.has(String(memLead.leadId)))
+        ) {
+          memLead.deletedAt = new Date();
+          memLead.leadStatus = 'Archived';
+        }
+      }
     } else {
-      await db.delete(schema.leads).where(and(...whereConditions));
+      const deletedRows = await db
+        .delete(schema.leads)
+        .where(and(...whereConditions))
+        .returning({ id: schema.leads.id, leadId: schema.leads.leadId });
+
+      actualDeletedIds = deletedRows.map((r) => (r.leadId ? String(r.leadId) : String(r.id)));
+      const deletedDbIdSet = new Set(deletedRows.map((r) => Number(r.id)));
+      const deletedLeadIdSet = new Set(deletedRows.map((r) => String(r.leadId)));
+
+      inMemoryLeads = inMemoryLeads.filter(
+        (l) =>
+          !(l.id !== undefined && deletedDbIdSet.has(Number(l.id))) &&
+          !(l.leadId && deletedLeadIdSet.has(String(l.leadId)))
+      );
+    }
+  } else {
+    const matchesAuthorized = (l: any) =>
+      !l.deletedAt &&
+      (!restricted || Number(l.assignedUserId) === Number(dbUser.id)) &&
+      ((l.id !== undefined && l.id !== null && authorizedDbIdSet.has(Number(l.id))) ||
+        (l.leadId && authorizedLeadIdSet.has(String(l.leadId))));
+
+    if (softDelete) {
+      for (const memLead of inMemoryLeads) {
+        if (matchesAuthorized(memLead)) {
+          memLead.deletedAt = new Date();
+          memLead.leadStatus = 'Archived';
+          actualDeletedIds.push(memLead.leadId ? String(memLead.leadId) : String(memLead.id));
+        }
+      }
+    } else {
+      const kept: any[] = [];
+      for (const memLead of inMemoryLeads) {
+        if (matchesAuthorized(memLead)) {
+          actualDeletedIds.push(memLead.leadId ? String(memLead.leadId) : String(memLead.id));
+        } else {
+          kept.push(memLead);
+        }
+      }
+      inMemoryLeads = kept;
     }
   }
 
   return {
-    success: true,
-    status: 200,
-    deletedCount: canonicalIdsToDelete.length,
-    deletedIds: canonicalIdsToDelete,
-    invalidIds: [],
+    success: actualDeletedIds.length > 0,
+    partialSuccess: actualDeletedIds.length > 0 && failedIds.length > 0,
+    status: actualDeletedIds.length > 0 ? 200 : 404,
+    deletedCount: actualDeletedIds.length,
+    failedCount: failedIds.length,
+    deletedIds: actualDeletedIds,
+    failedIds,
+    unauthorizedIds,
+    notFoundIds,
+    invalidIds: failedIds,
   };
 }
 

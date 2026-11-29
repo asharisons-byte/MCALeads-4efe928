@@ -571,9 +571,12 @@ export async function bulkDelete(
   if (uniqueIds.length === 0) {
     return {
       success: false,
+      partialSuccess: false,
       deletedCount: 0,
+      failedCount: 0,
       deletedIds: [],
-      error: 'No selected leads on the current page to delete.',
+      failedIds: [],
+      error: 'No selected leads to delete.',
     };
   }
 
@@ -587,7 +590,7 @@ export async function bulkDelete(
       headers,
       body: JSON.stringify({
         leadIds: uniqueIds,
-        pageContext: pageContext || { page: 1, pageSize: 100 },
+        ...(pageContext ? { pageContext } : {}),
       }),
     });
 
@@ -595,8 +598,13 @@ export async function bulkDelete(
     if (!res.ok || !data.success) {
       return {
         success: false,
+        partialSuccess: false,
         deletedCount: 0,
+        failedCount: typeof data.failedCount === 'number' ? data.failedCount : uniqueIds.length,
         deletedIds: [],
+        failedIds: Array.isArray(data.failedIds) ? data.failedIds : uniqueIds,
+        unauthorizedIds: Array.isArray(data.unauthorizedIds) ? data.unauthorizedIds : undefined,
+        notFoundIds: Array.isArray(data.notFoundIds) ? data.notFoundIds : undefined,
         invalidIds: Array.isArray(data.invalidIds) ? data.invalidIds : undefined,
         error: data.error || `Failed to delete selected leads (HTTP ${res.status}).`,
       };
@@ -605,6 +613,10 @@ export async function bulkDelete(
     const deletedIds: string[] = Array.isArray(data.deletedIds) ? data.deletedIds : uniqueIds;
     const deletedCount: number =
       typeof data.deletedCount === 'number' ? data.deletedCount : deletedIds.length;
+    const failedIds: string[] = Array.isArray(data.failedIds) ? data.failedIds : [];
+    const failedCount: number =
+      typeof data.failedCount === 'number' ? data.failedCount : failedIds.length;
+    const partialSuccess = Boolean(data.partialSuccess || failedCount > 0);
 
     if (deletedIds.length > 0) {
       addActivity({
@@ -617,7 +629,7 @@ export async function bulkDelete(
         activity_type: 'lead_updated',
         channel: 'SYSTEM',
         title: `Bulk Archived (${deletedCount} Leads)`,
-        description: `Archived and removed ${deletedCount} lead(s) selected from the active page.`,
+        description: `Archived and removed ${deletedCount} selected lead(s) across pages.`,
         author: 'Agency User',
         source: 'Agency User',
       });
@@ -625,16 +637,28 @@ export async function bulkDelete(
 
     return {
       success: true,
+      partialSuccess,
       deletedCount,
+      failedCount,
       deletedIds,
-      message: `Deleted ${deletedCount} selected lead${deletedCount === 1 ? '' : 's'} from the current page.`,
+      failedIds,
+      unauthorizedIds: Array.isArray(data.unauthorizedIds) ? data.unauthorizedIds : [],
+      notFoundIds: Array.isArray(data.notFoundIds) ? data.notFoundIds : [],
+      invalidIds: Array.isArray(data.invalidIds) ? data.invalidIds : [],
+      message:
+        failedCount > 0
+          ? `Deleted ${deletedCount} selected lead${deletedCount === 1 ? '' : 's'}; ${failedCount} could not be deleted and remain selected.`
+          : `Deleted ${deletedCount} selected lead${deletedCount === 1 ? '' : 's'}.`,
     };
   } catch (err: any) {
     console.error('bulkDelete failed:', err);
     return {
       success: false,
+      partialSuccess: false,
       deletedCount: 0,
+      failedCount: uniqueIds.length,
       deletedIds: [],
+      failedIds: uniqueIds,
       error: err?.message || 'Network error while deleting selected leads.',
     };
   }

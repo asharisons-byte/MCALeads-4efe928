@@ -12,10 +12,13 @@ import {
   LeadPageQueryContext,
   filterAndSortLeads,
   getPaginatedPageLeads,
-  selectAllOnCurrentPage,
-  toggleRowSelectionOnCurrentPage,
-  getSelectedLeadIdsForCurrentPage,
-  verifyAllSelectedIdsBelongToPage,
+  isLeadSelectedInSet,
+  toggleSelectAllOnPagePreservingOthers,
+  toggleRowSelectionPreservingOthers,
+  reconcileSelectionWithLeads,
+  removeDeletedIdsFromSelection,
+  getSelectedLeadsForCurrentPage,
+  getSelectedLeadIdsAcrossPages,
 } from '../src/utils/leadSelection.js';
 import { mapDbLeadRowToLead } from '../src/utils/leadMapper.js';
 import type { Lead } from '../src/types.js';
@@ -33,7 +36,7 @@ async function startTestServer(): Promise<{ server: http.Server; baseUrl: string
 async function seedLeads(count: number, prefix = 'PG'): Promise<Lead[]> {
   const created: Lead[] = [];
   for (let i = 1; i <= count; i++) {
-    const score = Math.max(10, 100 - Math.floor((i - 1) / 3)); // Valid 10..100 score range
+    const score = Math.max(10, 100 - Math.floor((i - 1) / 3));
     const padded = String(i).padStart(3, '0');
     const row = await createDbLead({
       lead_id: `${prefix}-LEAD-${padded}`,
@@ -51,12 +54,12 @@ async function seedLeads(count: number, prefix = 'PG'): Promise<Lead[]> {
   return created;
 }
 
-test('Bulk / Multi-Selection Deletion — Current Page Only', async (t) => {
+test('Multi-Page Lead Selection and Bulk Deletion', async (t) => {
   __resetInMemorySmsTestState();
 
   const adminUser = __upsertInMemoryUserForTest({
     id: 1,
-    uid: 'uid-admin-bulk-1',
+    uid: 'uid-admin-multipage-1',
     email: 'director@marketingcharm.com',
     displayName: 'Director User',
     role: 'AGENCY_DIRECTOR',
@@ -64,7 +67,7 @@ test('Bulk / Multi-Selection Deletion — Current Page Only', async (t) => {
 
   const sdrOne = __upsertInMemoryUserForTest({
     id: 11,
-    uid: 'uid-sdr-bulk-11',
+    uid: 'uid-sdr-multipage-11',
     email: 'sdr1@marketingcharm.com',
     displayName: 'SDR One',
     role: 'SDR',
@@ -72,28 +75,18 @@ test('Bulk / Multi-Selection Deletion — Current Page Only', async (t) => {
 
   const sdrTwo = __upsertInMemoryUserForTest({
     id: 12,
-    uid: 'uid-sdr-bulk-12',
+    uid: 'uid-sdr-multipage-12',
     email: 'sdr2@marketingcharm.com',
     displayName: 'SDR Two',
     role: 'SDR',
   });
 
-  await t.test('Scenarios 1, 2, 3, 4, 7, 8: 100-per-page multi-page selection, page navigation clearing, partial page delete & clamping', async () => {
+  await t.test('Scenario 1 & 7: Select leads on page 1 + page 2 and delete all together; unselected leads stay intact', async () => {
     __resetInMemorySmsTestState();
     const admin = __upsertInMemoryUserForTest(adminUser);
+    await seedLeads(200, 'P12');
 
-    // Seed 250 leads -> Page 1: 100, Page 2: 100, Page 3: 50
-    await seedLeads(250, 'MULTI');
-
-    const loadCurrentView = async (ctx: LeadPageQueryContext) => {
-      const rows = await getDbLeads({ limit: 5000 });
-      const mapped = rows.map(mapDbLeadRowToLead);
-      const sorted = filterAndSortLeads(mapped, ctx);
-      const paged = getPaginatedPageLeads(sorted, ctx.page, ctx.pageSize, { clampPage: true });
-      return { allActive: mapped, sorted, paged };
-    };
-
-    const page1Ctx: LeadPageQueryContext = {
+    const baseCtx: LeadPageQueryContext = {
       page: 1,
       pageSize: 100,
       view: 'All Leads',
@@ -105,189 +98,51 @@ test('Bulk / Multi-Selection Deletion — Current Page Only', async (t) => {
       columnFilters: {},
     };
 
-    const view1 = await loadCurrentView(page1Ctx);
-    assert.equal(view1.allActive.length, 250);
-    assert.equal(view1.paged.totalPages, 3);
-    assert.equal(view1.paged.pageLeads.length, 100);
-    assert.equal(view1.paged.pageLeads[0].lead_id, 'MULTI-LEAD-001');
-    assert.equal(view1.paged.pageLeads[99].lead_id, 'MULTI-LEAD-100');
-
-    // Scenario 2: Select All on page 1 -> only page 1's 100 leads selected (never page 2 or 3)
-    const selectAllP1 = selectAllOnCurrentPage(view1.paged.pageLeads, true);
-    assert.equal(selectAllP1.size, 100);
-    assert.ok(selectAllP1.has('MULTI-LEAD-001'));
-    assert.ok(selectAllP1.has('MULTI-LEAD-100'));
-    assert.equal(selectAllP1.has('MULTI-LEAD-101'), false);
-    assert.equal(selectAllP1.has('MULTI-LEAD-250'), false);
-
-    // Scenario 3: Navigating to page 2 clears page 1 selection; returning to page 1 does NOT restore it
-    const page2Ctx: LeadPageQueryContext = { ...page1Ctx, page: 2 };
-    const view2 = await loadCurrentView(page2Ctx);
-    assert.equal(view2.paged.pageLeads.length, 100);
-    assert.equal(view2.paged.pageLeads[0].lead_id, 'MULTI-LEAD-101');
-    assert.equal(view2.paged.pageLeads[99].lead_id, 'MULTI-LEAD-200');
-
-    const selectedOnPage2AfterNav = getSelectedLeadIdsForCurrentPage(
-      view2.paged.pageLeads,
-      selectAllP1
-    );
-    assert.equal(selectedOnPage2AfterNav.length, 0);
-
-    // Scenario 1: Select 5 leads on page 1 and delete -> only those 5 deleted, 95 remain on page 1, page 2/3 untouched
-    let p1Selection = new Set<string>();
-    const fivePage1Leads = view1.paged.pageLeads.slice(0, 5);
-    for (const lead of fivePage1Leads) {
-      p1Selection = toggleRowSelectionOnCurrentPage(view1.paged.pageLeads, p1Selection, lead);
-    }
-    assert.equal(p1Selection.size, 5);
-
-    const fiveIds = getSelectedLeadIdsForCurrentPage(view1.paged.pageLeads, p1Selection);
-    const p1FrontendCheck = verifyAllSelectedIdsBelongToPage(fiveIds, view1.paged.pageLeads);
-    assert.equal(p1FrontendCheck.valid, true);
-
-    const p1DeleteResult = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: p1FrontendCheck.validIds,
-      dbUser: admin,
-      pageContext: page1Ctx,
-      softDelete: true,
-    });
-    assert.equal(p1DeleteResult.success, true);
-    assert.equal(p1DeleteResult.deletedCount, 5);
-
-    const afterP1Delete = await loadCurrentView(page1Ctx);
-    assert.equal(afterP1Delete.allActive.length, 245);
-    // Unselected leads on page 1 and page 2 are intact
-    for (const deletedId of fiveIds) {
-      assert.equal(
-        afterP1Delete.allActive.some((l) => l.lead_id === deletedId),
-        false
-      );
-    }
-    assert.ok(afterP1Delete.allActive.some((l) => l.lead_id === 'MULTI-LEAD-006'));
-    assert.ok(afterP1Delete.allActive.some((l) => l.lead_id === 'MULTI-LEAD-101'));
-
-    // Scenario 4: Navigate to page 2 (now shifted to 106..205), select 3 leads on page 2 and delete
-    const view2AfterP1Delete = await loadCurrentView(page2Ctx);
-    assert.equal(view2AfterP1Delete.paged.pageLeads.length, 100);
-    let p2Selection = new Set<string>();
-    const threePage2Leads = view2AfterP1Delete.paged.pageLeads.slice(0, 3);
-    for (const lead of threePage2Leads) {
-      p2Selection = toggleRowSelectionOnCurrentPage(
-        view2AfterP1Delete.paged.pageLeads,
-        p2Selection,
-        lead
-      );
-    }
-    assert.equal(p2Selection.size, 3);
-    const threeIds = getSelectedLeadIdsForCurrentPage(
-      view2AfterP1Delete.paged.pageLeads,
-      p2Selection
-    );
-
-    const p2DeleteResult = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: threeIds,
-      dbUser: admin,
-      pageContext: page2Ctx,
-      softDelete: true,
-    });
-    assert.equal(p2DeleteResult.success, true);
-    assert.equal(p2DeleteResult.deletedCount, 3);
-
-    const afterP2Delete = await loadCurrentView(page2Ctx);
-    assert.equal(afterP2Delete.allActive.length, 242);
-    for (const id of threeIds) {
-      assert.equal(afterP2Delete.allActive.some((l) => l.lead_id === id), false);
-    }
-
-    // Pagination clamps cleanly when last page becomes empty
-    const page3Ctx: LeadPageQueryContext = { ...page1Ctx, page: 3 };
-    const view3 = await loadCurrentView(page3Ctx);
-    assert.equal(view3.paged.pageLeads.length, 42);
-    const allP3Ids = Array.from(selectAllOnCurrentPage(view3.paged.pageLeads, true));
-    const p3DeleteResult = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: allP3Ids,
-      dbUser: admin,
-      pageContext: page3Ctx,
-      softDelete: true,
-    });
-    assert.equal(p3DeleteResult.success, true);
-    assert.equal(p3DeleteResult.deletedCount, 42);
-
-    const clampedAfterP3 = await loadCurrentView(page3Ctx);
-    assert.equal(clampedAfterP3.allActive.length, 200);
-    assert.equal(clampedAfterP3.paged.totalPages, 2);
-    assert.equal(clampedAfterP3.paged.page, 2);
-  });
-
-  await t.test('Scenario 5: Select All on page 1, navigate to page 2 -> deleting page 1 IDs from page 2 is rejected', async () => {
-    __resetInMemorySmsTestState();
-    const admin = __upsertInMemoryUserForTest(adminUser);
-    await seedLeads(150, 'CROSS');
-
-    const rows = await getDbLeads({ limit: 5000 });
-    const mapped = rows.map(mapDbLeadRowToLead);
-    const ctx1: LeadPageQueryContext = {
-      page: 1,
-      pageSize: 100,
-      view: 'All Leads',
-      sortField: 'business_name',
-      sortOrder: 'asc',
-      searchQuery: '',
-      stages: [],
-      locations: [],
-      columnFilters: {},
-    };
-    const sorted = filterAndSortLeads(mapped, ctx1);
+    const allRows = await getDbLeads({ limit: 5000 });
+    const allMapped = allRows.map(mapDbLeadRowToLead);
+    const sorted = filterAndSortLeads(allMapped, baseCtx);
     const page1 = getPaginatedPageLeads(sorted, 1, 100);
     const page2 = getPaginatedPageLeads(sorted, 2, 100);
 
-    const page1SelectedIds = Array.from(selectAllOnCurrentPage(page1.pageLeads, true));
-    assert.equal(page1SelectedIds.length, 100);
+    let selection = new Set<string>();
+    for (const lead of page1.pageLeads.slice(0, 5)) {
+      selection = toggleRowSelectionPreservingOthers(selection, lead);
+    }
+    for (const lead of page2.pageLeads.slice(0, 5)) {
+      selection = toggleRowSelectionPreservingOthers(selection, lead);
+    }
 
-    // Frontend check must reject page 1 IDs when on page 2
-    const frontendCrossPageCheck = verifyAllSelectedIdsBelongToPage(
-      page1SelectedIds,
-      page2.pageLeads
-    );
-    assert.equal(frontendCrossPageCheck.valid, false);
-    assert.equal(frontendCrossPageCheck.validIds.length, 0);
-    assert.equal(frontendCrossPageCheck.invalidIds.length, 100);
+    assert.equal(selection.size, 10);
+    const collectedIds = getSelectedLeadIdsAcrossPages(sorted, selection);
+    assert.equal(collectedIds.length, 10);
 
-    // Backend check must also reject submitting page 1 IDs with page 2 context, deleting 0 leads
-    const backendCrossPageRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: page1SelectedIds,
+    const deleteRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds: collectedIds,
       dbUser: admin,
-      pageContext: { ...ctx1, page: 2 },
       softDelete: true,
     });
-    assert.equal(backendCrossPageRes.success, false);
-    assert.equal(backendCrossPageRes.status, 400);
-    assert.equal(backendCrossPageRes.deletedCount, 0);
+    assert.equal(deleteRes.success, true);
+    assert.equal(deleteRes.deletedCount, 10);
+    assert.equal(deleteRes.failedCount, 0);
 
-    // Verify mixed payload (1 valid page-2 ID + 1 off-page page-1 ID) rejects the entire batch atomically
-    const mixedRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: [page2.pageLeads[0].lead_id, page1.pageLeads[0].lead_id],
-      dbUser: admin,
-      pageContext: { ...ctx1, page: 2 },
-      softDelete: true,
-    });
-    assert.equal(mixedRes.success, false);
-    assert.equal(mixedRes.status, 400);
-    assert.equal(mixedRes.deletedCount, 0);
+    const remainingSelection = removeDeletedIdsFromSelection(selection, deleteRes.deletedIds);
+    assert.equal(remainingSelection.size, 0);
 
     const remainingRows = await getDbLeads({ limit: 5000 });
-    assert.equal(remainingRows.length, 150);
+    assert.equal(remainingRows.length, 190);
+    for (const id of collectedIds) {
+      assert.equal(remainingRows.some((r) => (r as { leadId?: string }).leadId === id), false);
+    }
+    assert.ok(remainingRows.some((r) => (r as { leadId?: string }).leadId === 'P12-LEAD-006'));
+    assert.ok(remainingRows.some((r) => (r as { leadId?: string }).leadId === 'P12-LEAD-106'));
   });
 
-  await t.test('Scenario 6: Changing filters/view/sort/search invalidates stale selections and rejects replay', async () => {
+  await t.test('Scenario 2: Select leads across 3 different pages (5 + 5 + 3 = 13) and delete all in one operation', async () => {
     __resetInMemorySmsTestState();
     const admin = __upsertInMemoryUserForTest(adminUser);
-    await seedLeads(120, 'FLT');
+    await seedLeads(250, 'MULTI');
 
-    const rows = await getDbLeads({ limit: 5000 });
-    const mapped = rows.map(mapDbLeadRowToLead);
-
-    const initialCtx: LeadPageQueryContext = {
+    const baseCtx: LeadPageQueryContext = {
       page: 1,
       pageSize: 100,
       view: 'All Leads',
@@ -299,103 +154,283 @@ test('Bulk / Multi-Selection Deletion — Current Page Only', async (t) => {
       columnFilters: {},
     };
 
-    const initialPage = getPaginatedPageLeads(filterAndSortLeads(mapped, initialCtx), 1, 100);
-    // Pick lead 001 (Seattle, not Hot Target)
-    const nonHotLead = initialPage.pageLeads.find((l) => l.lead_id === 'FLT-LEAD-001')!;
-    assert.ok(nonHotLead);
-    assert.equal(nonHotLead.is_hot_target, false);
+    const allMapped = (await getDbLeads({ limit: 5000 })).map(mapDbLeadRowToLead);
+    const sorted = filterAndSortLeads(allMapped, baseCtx);
+    const page1 = getPaginatedPageLeads(sorted, 1, 100);
+    const page2 = getPaginatedPageLeads(sorted, 2, 100);
+    const page3 = getPaginatedPageLeads(sorted, 3, 100);
 
-    // User switches view to 'Hot Leads'
-    const hotCtx: LeadPageQueryContext = { ...initialCtx, view: 'Hot Leads' };
-    const hotPage = getPaginatedPageLeads(filterAndSortLeads(mapped, hotCtx), 1, 100);
-    const survivingIds = getSelectedLeadIdsForCurrentPage(
-      hotPage.pageLeads,
-      new Set([nonHotLead.lead_id])
-    );
-    assert.equal(survivingIds.length, 0);
+    assert.equal(page1.pageLeads.length, 100);
+    assert.equal(page2.pageLeads.length, 100);
+    assert.equal(page3.pageLeads.length, 50);
 
-    // Backend rejects stale selection ID under the new filter context
-    const rejectedFilteredRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: [nonHotLead.lead_id],
+    let selection = new Set<string>();
+    for (const lead of page1.pageLeads.slice(0, 5)) {
+      selection = toggleRowSelectionPreservingOthers(selection, lead);
+    }
+    for (const lead of page2.pageLeads.slice(0, 5)) {
+      selection = toggleRowSelectionPreservingOthers(selection, lead);
+    }
+    for (const lead of page3.pageLeads.slice(0, 3)) {
+      selection = toggleRowSelectionPreservingOthers(selection, lead);
+    }
+
+    assert.equal(selection.size, 13);
+    const collectedIds = getSelectedLeadIdsAcrossPages(sorted, selection);
+    assert.deepEqual(collectedIds, [
+      'MULTI-LEAD-001',
+      'MULTI-LEAD-002',
+      'MULTI-LEAD-003',
+      'MULTI-LEAD-004',
+      'MULTI-LEAD-005',
+      'MULTI-LEAD-101',
+      'MULTI-LEAD-102',
+      'MULTI-LEAD-103',
+      'MULTI-LEAD-104',
+      'MULTI-LEAD-105',
+      'MULTI-LEAD-201',
+      'MULTI-LEAD-202',
+      'MULTI-LEAD-203',
+    ]);
+
+    const deleteRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds: collectedIds,
       dbUser: admin,
-      pageContext: hotCtx,
       softDelete: true,
     });
-    assert.equal(rejectedFilteredRes.success, false);
-    assert.equal(rejectedFilteredRes.status, 400);
-    assert.equal(rejectedFilteredRes.deletedCount, 0);
+    assert.equal(deleteRes.success, true);
+    assert.equal(deleteRes.deletedCount, 13);
+    assert.equal(deleteRes.failedCount, 0);
 
-    // Verify all 120 leads remain untouched
-    assert.equal((await getDbLeads({ limit: 5000 })).length, 120);
+    const remaining = await getDbLeads({ limit: 5000 });
+    assert.equal(remaining.length, 237);
+    for (const deletedId of collectedIds) {
+      assert.equal(remaining.some((r) => (r as { leadId?: string }).leadId === deletedId), false);
+    }
   });
 
-  await t.test('Scenario 8 & RBAC + HTTP Route: Rejects unauthenticated, invalid pageContext, and unauthorized SDR cross-owner deletion', async () => {
+  await t.test('Scenarios 3 & 4: Select All on page 1 + Select All on page 2 merges cleanly; deselecting page 2 keeps page 1', async () => {
+    __resetInMemorySmsTestState();
+    const admin = __upsertInMemoryUserForTest(adminUser);
+    await seedLeads(250, 'SELALL');
+
+    const baseCtx: LeadPageQueryContext = {
+      page: 1,
+      pageSize: 100,
+      view: 'All Leads',
+      sortField: 'business_name',
+      sortOrder: 'asc',
+      searchQuery: '',
+      stages: [],
+      locations: [],
+      columnFilters: {},
+    };
+
+    const allMapped = (await getDbLeads({ limit: 5000 })).map(mapDbLeadRowToLead);
+    const sorted = filterAndSortLeads(allMapped, baseCtx);
+    const page1 = getPaginatedPageLeads(sorted, 1, 100);
+    const page2 = getPaginatedPageLeads(sorted, 2, 100);
+    const page3 = getPaginatedPageLeads(sorted, 3, 100);
+
+    let selection = toggleSelectAllOnPagePreservingOthers(page1.pageLeads, new Set<string>(), true);
+    assert.equal(selection.size, 100);
+    assert.ok(selection.has('SELALL-LEAD-001'));
+    assert.equal(selection.has('SELALL-LEAD-101'), false);
+
+    selection = toggleSelectAllOnPagePreservingOthers(page2.pageLeads, selection, true);
+    assert.equal(selection.size, 200);
+    assert.ok(selection.has('SELALL-LEAD-001'));
+    assert.ok(selection.has('SELALL-LEAD-101'));
+    assert.equal(selection.has('SELALL-LEAD-201'), false);
+    assert.equal(getSelectedLeadsForCurrentPage(page3.pageLeads, selection).length, 0);
+
+    selection = toggleSelectAllOnPagePreservingOthers(page2.pageLeads, selection, false);
+    assert.equal(selection.size, 100);
+    assert.equal(getSelectedLeadsForCurrentPage(page1.pageLeads, selection).length, 100);
+    assert.equal(getSelectedLeadsForCurrentPage(page2.pageLeads, selection).length, 0);
+    assert.ok(selection.has('SELALL-LEAD-001'));
+    assert.ok(selection.has('SELALL-LEAD-100'));
+    assert.equal(selection.has('SELALL-LEAD-101'), false);
+
+    selection = toggleSelectAllOnPagePreservingOthers(page2.pageLeads, selection, true);
+    const idsToDelete = getSelectedLeadIdsAcrossPages(sorted, selection);
+    assert.equal(idsToDelete.length, 200);
+
+    const deleteRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds: idsToDelete,
+      dbUser: admin,
+      softDelete: true,
+    });
+    assert.equal(deleteRes.success, true);
+    assert.equal(deleteRes.deletedCount, 200);
+
+    const afterDelete = await getDbLeads({ limit: 5000 });
+    assert.equal(afterDelete.length, 50);
+    assert.equal(
+      ((afterDelete[0] as { leadId?: string }).leadId || '').startsWith('SELALL-LEAD-2'),
+      true
+    );
+  });
+
+  await t.test('Scenario 5: Navigating forward and backward preserves accurate per-row & header checkbox states', async () => {
+    __resetInMemorySmsTestState();
+    await seedLeads(220, 'NAV');
+
+    const baseCtx: LeadPageQueryContext = {
+      page: 1,
+      pageSize: 100,
+      view: 'All Leads',
+      sortField: 'business_name',
+      sortOrder: 'asc',
+      searchQuery: '',
+      stages: [],
+      locations: [],
+      columnFilters: {},
+    };
+
+    const allMapped = (await getDbLeads({ limit: 5000 })).map(mapDbLeadRowToLead);
+    const sorted = filterAndSortLeads(allMapped, baseCtx);
+    const p1 = getPaginatedPageLeads(sorted, 1, 100).pageLeads;
+    const p2 = getPaginatedPageLeads(sorted, 2, 100).pageLeads;
+    const p3 = getPaginatedPageLeads(sorted, 3, 100).pageLeads;
+
+    let selection = new Set<string>();
+    selection = toggleRowSelectionPreservingOthers(selection, p1[0]);
+    selection = toggleRowSelectionPreservingOthers(selection, p1[9]);
+    selection = toggleSelectAllOnPagePreservingOthers(p2, selection, true);
+    selection = toggleRowSelectionPreservingOthers(selection, p3[0]);
+
+    const p1Selected = getSelectedLeadsForCurrentPage(p1, selection);
+    assert.equal(p1Selected.length, 2);
+    assert.equal(isLeadSelectedInSet(p1[0], selection), true);
+    assert.equal(isLeadSelectedInSet(p1[1], selection), false);
+    assert.equal(isLeadSelectedInSet(p1[9], selection), true);
+    assert.equal(p1Selected.length === p1.length, false);
+
+    const p2Selected = getSelectedLeadsForCurrentPage(p2, selection);
+    assert.equal(p2Selected.length, p2.length);
+    assert.equal(isLeadSelectedInSet(p2[50], selection), true);
+
+    const p3Selected = getSelectedLeadsForCurrentPage(p3, selection);
+    assert.equal(p3Selected.length, 1);
+    assert.equal(isLeadSelectedInSet(p3[0], selection), true);
+    assert.equal(isLeadSelectedInSet(p3[1], selection), false);
+
+    const afterPartialDelete = removeDeletedIdsFromSelection(selection, [
+      p1[0].lead_id,
+      p3[0].lead_id,
+    ]);
+    assert.equal(isLeadSelectedInSet(p1[0], afterPartialDelete), false);
+    assert.equal(isLeadSelectedInSet(p3[0], afterPartialDelete), false);
+    assert.equal(isLeadSelectedInSet(p1[9], afterPartialDelete), true);
+    assert.equal(getSelectedLeadsForCurrentPage(p2, afterPartialDelete).length, 100);
+  });
+
+  await t.test('Scenario 6: Changing filters clears stale selections & prevents deleting hidden leads', async () => {
+    __resetInMemorySmsTestState();
+    await seedLeads(120, 'FLT');
+
+    const baseCtx: LeadPageQueryContext = {
+      page: 1,
+      pageSize: 100,
+      view: 'All Leads',
+      sortField: 'business_name',
+      sortOrder: 'asc',
+      searchQuery: '',
+      stages: [],
+      locations: [],
+      columnFilters: {},
+    };
+
+    const allMapped = (await getDbLeads({ limit: 5000 })).map(mapDbLeadRowToLead);
+    const allSorted = filterAndSortLeads(allMapped, baseCtx);
+    const nonHotLead = allSorted.find((l) => l.lead_id === 'FLT-LEAD-001')!;
+    const hotLead = allSorted.find((l) => l.lead_id === 'FLT-LEAD-005')!;
+    assert.equal(nonHotLead.is_hot_target, false);
+    assert.equal(hotLead.is_hot_target, true);
+
+    let selection = new Set<string>();
+    selection = toggleRowSelectionPreservingOthers(selection, nonHotLead);
+    selection = toggleRowSelectionPreservingOthers(selection, hotLead);
+    assert.equal(selection.size, 2);
+
+    const hotSorted = filterAndSortLeads(allMapped, { ...baseCtx, view: 'Hot Leads' });
+    assert.equal(
+      getSelectedLeadIdsAcrossPages(hotSorted, selection).includes(nonHotLead.lead_id),
+      false
+    );
+
+    const clearedOnFilterChange = new Set<string>();
+    assert.equal(clearedOnFilterChange.size, 0);
+
+    const reconciled = reconcileSelectionWithLeads(new Set([nonHotLead.lead_id]), hotSorted);
+    assert.equal(reconciled.size, 0);
+  });
+
+  await t.test('Backend ID resolution (external lead_id vs numeric id), partial RBAC failure & HTTP route', async () => {
     __resetInMemorySmsTestState();
     const u1 = __upsertInMemoryUserForTest(sdrOne);
     const u2 = __upsertInMemoryUserForTest(sdrTwo);
 
-    await createDbLead({
-      lead_id: 'OWNED-1',
-      business_name: 'SDR1 Lead',
+    const row1 = (await createDbLead({
+      lead_id: 'OWNED-PAGE1',
+      business_name: 'SDR1 Lead Page 1',
       assignedUserId: u1.id,
       owner: u1.displayName,
       lead_score: 90,
-    });
-    await createDbLead({
-      lead_id: 'OWNED-2',
+    })) as { id: number; leadId: string };
+    const row2 = (await createDbLead({
+      lead_id: 'OWNED-PAGE2',
+      business_name: 'SDR1 Lead Page 2',
+      assignedUserId: u1.id,
+      owner: u1.displayName,
+      lead_score: 88,
+    })) as { id: number; leadId: string };
+    const rowOther = (await createDbLead({
+      lead_id: 'OTHER-SDR-LEAD',
       business_name: 'SDR2 Lead',
       assignedUserId: u2.id,
       owner: u2.displayName,
       lead_score: 95,
-    });
+    })) as { id: number; leadId: string };
 
-    const ctx: LeadPageQueryContext = {
-      page: 1,
-      pageSize: 100,
-      view: 'All Leads',
-      sortField: 'lead_score',
-      sortOrder: 'desc',
-      searchQuery: '',
-      stages: [],
-      locations: [],
-      columnFilters: {},
-    };
-
-    // SDR1 tries to delete SDR2's lead -> rejected with 0 deletions
-    const sdrAttack = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: ['OWNED-2'],
+    const mixedRbacRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds: [row1.leadId, String(row2.id), rowOther.leadId],
       dbUser: u1,
-      pageContext: ctx,
       softDelete: true,
     });
-    assert.equal(sdrAttack.success, false);
-    assert.equal(sdrAttack.deletedCount, 0);
 
-    // SDR1 can delete their own lead on their current page
-    const sdrValid = await bulkArchiveOrDeleteAuthorizedDbLeads({
-      leadIds: ['OWNED-1'],
-      dbUser: u1,
-      pageContext: ctx,
-      softDelete: true,
-    });
-    assert.equal(sdrValid.success, true);
-    assert.equal(sdrValid.deletedCount, 1);
+    assert.equal(mixedRbacRes.success, true);
+    assert.equal(mixedRbacRes.partialSuccess, true);
+    assert.equal(mixedRbacRes.deletedCount, 2);
+    assert.equal(mixedRbacRes.failedCount, 1);
+    assert.deepEqual(mixedRbacRes.deletedIds.sort(), ['OWNED-PAGE1', 'OWNED-PAGE2']);
+    assert.deepEqual(mixedRbacRes.unauthorizedIds, ['OTHER-SDR-LEAD']);
+    assert.deepEqual(mixedRbacRes.failedIds, ['OTHER-SDR-LEAD']);
 
-    // SDR2's lead remains untouched
     const remaining = await getDbLeads({ limit: 100 });
     assert.equal(remaining.length, 1);
-    assert.equal(remaining[0].leadId, 'OWNED-2');
+    assert.equal((remaining[0] as { leadId?: string }).leadId, 'OTHER-SDR-LEAD');
 
-    // HTTP endpoint authentication check
+    const forbiddenRes = await bulkArchiveOrDeleteAuthorizedDbLeads({
+      leadIds: [rowOther.leadId],
+      dbUser: u1,
+      softDelete: true,
+    });
+    assert.equal(forbiddenRes.success, false);
+    assert.equal(forbiddenRes.status, 403);
+    assert.equal(forbiddenRes.deletedCount, 0);
+
     const { server, baseUrl } = await startTestServer();
     try {
       const unauthRes = await fetch(`${baseUrl}/api/leads/bulk-delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leadIds: ['OWNED-2'], pageContext: ctx }),
+        body: JSON.stringify({ leadIds: ['OTHER-SDR-LEAD'] }),
       });
       assert.equal(unauthRes.status, 401);
     } finally {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

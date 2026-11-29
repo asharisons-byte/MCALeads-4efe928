@@ -68,7 +68,11 @@ import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo } fro
 import { AppRole } from './constants.js';
 import { normalizeAppRole } from './utils/roleUtils';
 import AcceptInvitePage from './components/AcceptInvitePage.js';
-import type { LeadPageQueryContext, BulkDeleteResult } from './utils/leadSelection';
+import {
+  removeDeletedIdsFromSelection,
+  type LeadPageQueryContext,
+  type BulkDeleteResult,
+} from './utils/leadSelection';
 
 export function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -551,21 +555,30 @@ export function App() {
     leadIds: string[],
     pageContext?: LeadPageQueryContext
   ): Promise<BulkDeleteResult> => {
-    console.log('[handleBulkDelete] Deleting current-page leads:', leadIds, pageContext);
+    console.log('[handleBulkDelete] Deleting multi-page selected leads:', leadIds);
     const result = await bulkDelete(leadIds, pageContext);
-    if (result.success) {
-      const deletedSet = new Set(result.deletedIds);
+    const deletedIds = Array.isArray(result.deletedIds) ? result.deletedIds : [];
+    const deletedSet = new Set(deletedIds);
+
+    if (deletedSet.size > 0) {
+      const deletedRecords = leads.filter(
+        (l) =>
+          (l.lead_id && deletedSet.has(l.lead_id)) ||
+          (l.id !== undefined && l.id !== null && deletedSet.has(String(l.id)))
+      );
       setLeads((prev) =>
         prev.filter(
           (l) =>
-            !deletedSet.has(l.lead_id) &&
+            !(l.lead_id && deletedSet.has(l.lead_id)) &&
             !(l.id !== undefined && l.id !== null && deletedSet.has(String(l.id)))
         )
       );
-      setSelectedLeadIds(new Set());
+      setSelectedLeadIds((prev) =>
+        removeDeletedIdsFromSelection(prev, deletedIds, deletedRecords)
+      );
       if (
         selectedLead &&
-        (deletedSet.has(selectedLead.lead_id) ||
+        ((selectedLead.lead_id && deletedSet.has(selectedLead.lead_id)) ||
           (selectedLead.id !== undefined &&
             selectedLead.id !== null &&
             deletedSet.has(String(selectedLead.id))))

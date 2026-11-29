@@ -15,8 +15,13 @@ export interface LeadPageQueryContext {
 
 export interface BulkDeleteResult {
   success: boolean;
+  partialSuccess?: boolean;
   deletedCount: number;
+  failedCount?: number;
   deletedIds: string[];
+  failedIds?: string[];
+  unauthorizedIds?: string[];
+  notFoundIds?: string[];
   invalidIds?: string[];
   error?: string;
   message?: string;
@@ -61,6 +66,17 @@ export function leadMatchesId(
   if (lead?.lead_id && String(lead.lead_id) === normalized) return true;
   if (lead?.leadId && String(lead.leadId) === normalized) return true;
   if (lead?.id !== undefined && lead?.id !== null && String(lead.id) === normalized) return true;
+  return false;
+}
+
+export function isLeadSelectedInSet(
+  lead: { lead_id?: string; leadId?: string; id?: number | string | null },
+  selectedLeadIds: Set<string>
+): boolean {
+  if (!selectedLeadIds || selectedLeadIds.size === 0 || !lead) return false;
+  if (lead.lead_id && selectedLeadIds.has(String(lead.lead_id))) return true;
+  if (lead.leadId && selectedLeadIds.has(String(lead.leadId))) return true;
+  if (lead.id !== undefined && lead.id !== null && selectedLeadIds.has(String(lead.id))) return true;
   return false;
 }
 
@@ -237,6 +253,126 @@ export function getPaginatedPageLeads(
     totalPages,
     pageLeads: sortedLeads.slice(start, start + safePageSize),
   };
+}
+
+/**
+ * Selects or deselects ONLY the leads on the currently displayed page,
+ * preserving selections from all other visited pages.
+ */
+export function toggleSelectAllOnPagePreservingOthers(
+  pageLeads: Lead[],
+  currentSelection: Set<string>,
+  checked: boolean
+): Set<string> {
+  const next = new Set(currentSelection);
+  for (const lead of pageLeads) {
+    const canonical = getCanonicalLeadId(lead);
+    const altNumeric = lead.id !== undefined && lead.id !== null ? String(lead.id) : '';
+    const altCamel = (lead as any).leadId ? String((lead as any).leadId) : '';
+    if (checked) {
+      if (canonical) next.add(canonical);
+    } else {
+      if (canonical) next.delete(canonical);
+      if (altNumeric) next.delete(altNumeric);
+      if (altCamel) next.delete(altCamel);
+    }
+  }
+  return next;
+}
+
+/**
+ * Toggles a single row's selection state while preserving selections across all other pages.
+ */
+export function toggleRowSelectionPreservingOthers(
+  currentSelection: Set<string>,
+  targetLead: Lead
+): Set<string> {
+  const next = new Set(currentSelection);
+  const canonical = getCanonicalLeadId(targetLead);
+  const altNumeric =
+    targetLead.id !== undefined && targetLead.id !== null ? String(targetLead.id) : '';
+  const altCamel = (targetLead as any).leadId ? String((targetLead as any).leadId) : '';
+
+  if (isLeadSelectedInSet(targetLead, currentSelection)) {
+    if (canonical) next.delete(canonical);
+    if (altNumeric) next.delete(altNumeric);
+    if (altCamel) next.delete(altCamel);
+  } else if (canonical) {
+    next.add(canonical);
+  }
+  return next;
+}
+
+/**
+ * Keeps only selections that correspond to leads currently in validLeads,
+ * canonicalized to each lead's primary identifier.
+ */
+export function reconcileSelectionWithLeads(
+  selectedLeadIds: Set<string>,
+  validLeads: Lead[]
+): Set<string> {
+  const next = new Set<string>();
+  if (!selectedLeadIds || selectedLeadIds.size === 0 || !validLeads || validLeads.length === 0) {
+    return next;
+  }
+  for (const lead of validLeads) {
+    if (isLeadSelectedInSet(lead, selectedLeadIds)) {
+      const canonical = getCanonicalLeadId(lead);
+      if (canonical) next.add(canonical);
+    }
+  }
+  return next;
+}
+
+/**
+ * Removes successfully deleted lead IDs (and numeric/camelCase aliases for deleted records)
+ * while preserving any failed selections that were not deleted.
+ */
+export function removeDeletedIdsFromSelection(
+  selectedLeadIds: Set<string>,
+  deletedIds: string[],
+  deletedLeadRecords: Lead[] = []
+): Set<string> {
+  const next = new Set(selectedLeadIds);
+  const toRemove = new Set<string>(deletedIds.map((id) => String(id).trim()).filter(Boolean));
+  for (const lead of deletedLeadRecords) {
+    if (lead.lead_id) toRemove.add(String(lead.lead_id));
+    if ((lead as any).leadId) toRemove.add(String((lead as any).leadId));
+    if (lead.id !== undefined && lead.id !== null) toRemove.add(String(lead.id));
+  }
+  for (const id of toRemove) {
+    next.delete(id);
+  }
+  return next;
+}
+
+/**
+ * Collects all selected leads across all pages matching the current filter/search set.
+ */
+export function getSelectedLeadsAcrossPages(
+  allMatchingLeads: Lead[],
+  selectedLeadIds: Set<string>
+): Lead[] {
+  if (!selectedLeadIds || selectedLeadIds.size === 0 || !allMatchingLeads || allMatchingLeads.length === 0) {
+    return [];
+  }
+  return allMatchingLeads.filter((lead) => isLeadSelectedInSet(lead, selectedLeadIds));
+}
+
+export function getSelectedLeadIdsAcrossPages(
+  allMatchingLeads: Lead[],
+  selectedLeadIds: Set<string>
+): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const lead of getSelectedLeadsAcrossPages(allMatchingLeads, selectedLeadIds)) {
+    const canonical = getCanonicalLeadId(lead);
+    if (canonical && !seen.has(canonical)) {
+      seen.add(canonical);
+      ids.push(canonical);
+    }
+  }
+  return ids;
 }
 
 /**

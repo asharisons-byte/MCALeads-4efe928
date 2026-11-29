@@ -861,7 +861,7 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
-// 8. Leads: Bulk Delete / Archive (Strict Current-Page & Authorization Validation)
+// 8. Leads: Bulk Delete / Archive (Multi-Page Selection & Per-Record Authorization Validation)
 router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     if (!req.user?.uid) {
@@ -880,46 +880,24 @@ router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Res
     if (!Array.isArray(leadIds) || leadIds.length === 0) {
       return res.status(400).json({
         success: false,
+        partialSuccess: false,
         deletedCount: 0,
+        failedCount: 0,
         deletedIds: [],
-        error: 'leadIds must be a non-empty array of selected lead IDs from the current page.',
+        failedIds: [],
+        error: 'leadIds must be a non-empty array of selected lead IDs.',
       });
     }
 
-    if (leadIds.length > 500) {
+    if (leadIds.length > 5000) {
       return res.status(400).json({
         success: false,
+        partialSuccess: false,
         deletedCount: 0,
+        failedCount: leadIds.length,
         deletedIds: [],
-        error: 'Too many lead IDs submitted in a single page deletion request.',
-      });
-    }
-
-    if (!pageContext || typeof pageContext !== 'object') {
-      return res.status(400).json({
-        success: false,
-        deletedCount: 0,
-        deletedIds: [],
-        error: 'pageContext is required to validate that deletions apply only to the current page.',
-      });
-    }
-
-    const requestedPage = Number(pageContext.page);
-    const requestedPageSize = Number(pageContext.pageSize);
-    if (!Number.isInteger(requestedPage) || requestedPage < 1) {
-      return res.status(400).json({
-        success: false,
-        deletedCount: 0,
-        deletedIds: [],
-        error: 'pageContext.page must be a positive integer.',
-      });
-    }
-    if (!Number.isInteger(requestedPageSize) || requestedPageSize < 1 || requestedPageSize > 500) {
-      return res.status(400).json({
-        success: false,
-        deletedCount: 0,
-        deletedIds: [],
-        error: 'pageContext.pageSize must be an integer between 1 and 500.',
+        failedIds: [],
+        error: 'Too many lead IDs submitted in a single bulk deletion request (max 5000).',
       });
     }
 
@@ -927,20 +905,33 @@ router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Res
     const result = await bulkArchiveOrDeleteAuthorizedDbLeads({
       leadIds,
       dbUser,
-      pageContext,
+      pageContext: pageContext && typeof pageContext === 'object' ? pageContext : undefined,
       softDelete: soft,
     });
 
     return res.status(result.status).json({
       success: result.success,
+      partialSuccess: result.partialSuccess,
       deletedCount: result.deletedCount,
+      failedCount: result.failedCount,
       deletedIds: result.deletedIds,
+      failedIds: result.failedIds,
+      unauthorizedIds: result.unauthorizedIds,
+      notFoundIds: result.notFoundIds,
       invalidIds: result.invalidIds,
       error: result.error,
     });
   } catch (err: any) {
     console.error('POST /leads/bulk-delete error:', err);
-    return res.status(500).json({ success: false, deletedCount: 0, deletedIds: [], error: err.message });
+    return res.status(500).json({
+      success: false,
+      partialSuccess: false,
+      deletedCount: 0,
+      failedCount: 0,
+      deletedIds: [],
+      failedIds: [],
+      error: err.message,
+    });
   }
 });
 
