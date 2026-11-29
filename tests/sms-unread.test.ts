@@ -265,6 +265,22 @@ test('SMS Unread / Read Notification System', async (t) => {
     const adminSummary = await getDbUnreadSmsSummary(adminUser);
     assert.equal(adminSummary.unreadByLead['LEAD-TEST-002']?.unreadCount, 1);
 
+    // Toggling read state back to unread restores unread count for that user only
+    const markUnread = await markDbSmsMessagesAsRead({
+      user: adminUser,
+      leadIdentifier: 'LEAD-TEST-002',
+      isRead: false,
+    });
+    assert.equal(markUnread.status, 'ok');
+    assert.equal(markUnread.isRead, false);
+    assert.equal(markUnread.unreadCount, 1);
+
+    const lead2Unread = await getDbLeadUnreadSms(adminUser, 'LEAD-TEST-002');
+    assert.equal(lead2Unread.status, 'ok');
+    if (lead2Unread.status === 'ok') {
+      assert.equal(lead2Unread.unreadCount, 1);
+    }
+
     // Non-existent lead returns not_found
     const missing = await markDbSmsMessagesAsRead({
       user: adminUser,

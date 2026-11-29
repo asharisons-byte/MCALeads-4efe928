@@ -79,6 +79,7 @@ import { SophiaAICallModal } from './SophiaAICallModal';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
+import { validateYelpUrl, YELP_URL_PLACEHOLDER } from '../utils/yelpUrl';
 
 interface LeadDetailProps {
   lead: Lead;
@@ -162,6 +163,16 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   const recommendation = getSophiaRecommendedAction(lead, activities, communications);
 
   const [isUpdating, setIsUpdating] = useState(false);
+  const [isEditingYelpUrl, setIsEditingYelpUrl] = useState(false);
+  const [yelpUrlDraft, setYelpUrlDraft] = useState(lead.yelp_url || '');
+  const [yelpUrlError, setYelpUrlError] = useState<string | null>(null);
+  const [isSavingYelpUrl, setIsSavingYelpUrl] = useState(false);
+
+  useEffect(() => {
+    setYelpUrlDraft(lead.yelp_url || '');
+    setYelpUrlError(null);
+    setIsEditingYelpUrl(false);
+  }, [lead.lead_id, lead.yelp_url]);
 
   // Handle stage update
   const handleStageChange = async (newStage: PipelineStage) => {
@@ -841,6 +852,93 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 ) : (
                   <span className="text-rose-400 font-semibold">None (Opportunity)</span>
                 )}
+              </div>
+              <div className="py-2 border-b border-[var(--hud-border-dim)]">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[var(--outline)] shrink-0">Yelp URL</span>
+                  {!isEditingYelpUrl ? (
+                    <div className="flex items-center gap-2 min-w-0">
+                      {lead.yelp_url && validateYelpUrl(lead.yelp_url).valid && validateYelpUrl(lead.yelp_url).normalized ? (
+                        <a
+                          href={validateYelpUrl(lead.yelp_url).normalized}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-indigo-400 hover:underline flex items-center gap-1 truncate max-w-[260px]"
+                          title={lead.yelp_url}
+                        >
+                          <span className="truncate">{lead.yelp_url}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-[var(--outline)]">Not provided</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setYelpUrlDraft(lead.yelp_url || '');
+                          setYelpUrlError(null);
+                          setIsEditingYelpUrl(true);
+                        }}
+                        className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                        title="Edit Yelp URL"
+                      >
+                        <Edit2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex-1 max-w-sm space-y-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={yelpUrlDraft}
+                          onChange={(e) => {
+                            setYelpUrlDraft(e.target.value);
+                            if (yelpUrlError) setYelpUrlError(null);
+                          }}
+                          placeholder={YELP_URL_PLACEHOLDER}
+                          className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-indigo-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={isSavingYelpUrl}
+                          onClick={async () => {
+                            const check = validateYelpUrl(yelpUrlDraft);
+                            if (!check.valid) {
+                              setYelpUrlError(check.error || 'Invalid Yelp URL');
+                              return;
+                            }
+                            setIsSavingYelpUrl(true);
+                            try {
+                              await onUpdateLead(lead.lead_id, { yelp_url: check.normalized ?? '' });
+                              setIsEditingYelpUrl(false);
+                              setYelpUrlError(null);
+                            } finally {
+                              setIsSavingYelpUrl(false);
+                            }
+                          }}
+                          className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingYelpUrl}
+                          onClick={() => {
+                            setYelpUrlDraft(lead.yelp_url || '');
+                            setYelpUrlError(null);
+                            setIsEditingYelpUrl(false);
+                          }}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      {yelpUrlError && (
+                        <p className="text-[11px] text-rose-400">{yelpUrlError}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
               <div className="flex justify-between py-2 border-b border-[var(--hud-border-dim)]">
                 <span className="text-[var(--outline)]">PageSpeed Performance Score</span>

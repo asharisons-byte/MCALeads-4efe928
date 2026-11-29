@@ -45,7 +45,7 @@ import { getEmailDrafts } from './services/emailService';
 import { getSMSMessages, fetchUnreadSMSSummary } from './services/messagingService';
 import { getStoredCallRecords } from './services/telephonyService';
 import { getFollowUpTasks } from './services/callIntelligenceService';
-import { getAIApprovals } from './services/aiWorkforceService';
+import { getAIApprovals, recalculateAndUpdateLeadScore } from './services/aiWorkforceService';
 import {
   getLeads,
   saveLeads,
@@ -118,6 +118,7 @@ export function App() {
           l.phone?.toLowerCase().includes(q) ||
           l.gmb_status?.toLowerCase().includes(q) ||
           l.website?.toLowerCase().includes(q) ||
+          l.yelp_url?.toLowerCase().includes(q) ||
           l.gaps?.some(g => g.toLowerCase().includes(q)) ||
           l.opportunity_angle?.toLowerCase().includes(q) ||
           l.recommended_service?.toLowerCase().includes(q) ||
@@ -409,28 +410,87 @@ export function App() {
   };
 
   const handleUpdateLead = async (leadId: string, updates: Partial<Lead>) => {
-    // 1. Optimistic Update: Update React state immediately
+    const currentLead =
+      leads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) ||
+      (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))
+        ? selectedLead
+        : undefined);
+
+    let effectiveUpdates: Partial<Lead> = { ...updates };
+    if (currentLead) {
+      const recalc = await recalculateAndUpdateLeadScore(currentLead, updates, {
+        persist: false,
+        triggerSource: 'handleUpdateLead',
+      });
+      if (recalc) {
+        effectiveUpdates = recalc.updates_with_score;
+      }
+    }
+
+    // 1. Optimistic Update: Update React state immediately with recalculated scores
     setLeads((prevLeads) =>
-      prevLeads.map((l) => (l.lead_id === leadId ? { ...l, ...updates } : l))
+      prevLeads.map((l) =>
+        l.lead_id === leadId || String(l.id) === String(leadId)
+          ? { ...l, ...effectiveUpdates }
+          : l
+      )
     );
-    
+
     // Also update selectedLead if it matches
-    if (selectedLead && selectedLead.lead_id === leadId) {
-      setSelectedLead((prev) => prev ? { ...prev, ...updates } : null);
+    if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
+      setSelectedLead((prev) => (prev ? { ...prev, ...effectiveUpdates } : null));
     }
 
     try {
       // 2. Perform backend mutation with current state validation
-      const currentLead = leads.find(l => l.lead_id === leadId);
-      const updated = await updateLead(leadId, updates, currentLead);
-      
+      const updated = await updateLead(leadId, effectiveUpdates, currentLead);
+
       if (updated) {
+        let finalUpdated: Lead = {
+          ...updated,
+          ...(effectiveUpdates.intelligence ? { intelligence: effectiveUpdates.intelligence } : {}),
+          ...(effectiveUpdates.overall_priority_score !== undefined
+            ? { overall_priority_score: effectiveUpdates.overall_priority_score }
+            : {}),
+          ...(effectiveUpdates.priority_tier !== undefined ? { priority_tier: effectiveUpdates.priority_tier } : {}),
+          ...(effectiveUpdates.opportunity_score !== undefined
+            ? { opportunity_score: effectiveUpdates.opportunity_score }
+            : {}),
+          ...(effectiveUpdates.service_match_score !== undefined
+            ? { service_match_score: effectiveUpdates.service_match_score }
+            : {}),
+          ...(effectiveUpdates.revenue_potential_score !== undefined
+            ? { revenue_potential_score: effectiveUpdates.revenue_potential_score }
+            : {}),
+          ...(effectiveUpdates.contactability_score !== undefined
+            ? { contactability_score: effectiveUpdates.contactability_score }
+            : {}),
+          ...(effectiveUpdates.buying_intent_score !== undefined
+            ? { buying_intent_score: effectiveUpdates.buying_intent_score }
+            : {}),
+          ...(effectiveUpdates.data_confidence_score !== undefined
+            ? { data_confidence_score: effectiveUpdates.data_confidence_score }
+            : {}),
+        };
+
+        if (!currentLead) {
+          const fallbackRecalc = await recalculateAndUpdateLeadScore(finalUpdated, updates, {
+            persist: true,
+            triggerSource: 'handleUpdateLead',
+          });
+          if (fallbackRecalc) {
+            finalUpdated = fallbackRecalc.updated_lead;
+          }
+        }
+
         // 3. On success, ensure state matches backend
         setLeads((prevLeads) =>
-          prevLeads.map((l) => (l.lead_id === leadId ? updated : l))
+          prevLeads.map((l) =>
+            l.lead_id === leadId || String(l.id) === String(leadId) ? finalUpdated : l
+          )
         );
-        if (selectedLead && selectedLead.lead_id === leadId) {
-          setSelectedLead(updated);
+        if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
+          setSelectedLead(finalUpdated);
         }
         setActivities(getActivities()); // Optional: Refresh activities if needed
       } else {
@@ -438,8 +498,10 @@ export function App() {
         console.warn(`Lead update for ${leadId} failed (returned null) - re-syncing...`);
         const freshLeads = await getLeads();
         setLeads(freshLeads);
-        if (selectedLead && selectedLead.lead_id === leadId) {
-          setSelectedLead(freshLeads.find((l) => l.lead_id === leadId) || null);
+        if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
+          setSelectedLead(
+            freshLeads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) || null
+          );
         }
       }
     } catch (error) {
@@ -447,8 +509,10 @@ export function App() {
       console.error(`Update failed for ${leadId}, reverting...`, error);
       const freshLeads = await getLeads();
       setLeads(freshLeads);
-      if (selectedLead && selectedLead.lead_id === leadId) {
-        setSelectedLead(freshLeads.find((l) => l.lead_id === leadId) || null);
+      if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
+        setSelectedLead(
+          freshLeads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) || null
+        );
       }
     }
   };

@@ -795,6 +795,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                               <option value="phone">Phone</option>
                               <option value="email">Email</option>
                               <option value="website">Website URL</option>
+                              <option value="yelp_url">Yelp URL</option>
                               <option value="address">Address</option>
                               <option value="city">City</option>
                               <option value="state">State</option>

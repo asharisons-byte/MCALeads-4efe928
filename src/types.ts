@@ -428,6 +428,7 @@ export interface Lead {
   sms_opt_out_reason?: string;
   email?: string;
   website?: string;
+  yelp_url?: string;
   address?: string;
   city?: string;
   county?: string;

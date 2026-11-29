@@ -4,6 +4,7 @@ import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
 import { requireAuth, resolveOptionalAuthUser, AuthRequest } from '../middleware/auth.js';
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
+import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import {
   initDatabaseDefaults,
   getDbLeads,
@@ -187,6 +188,31 @@ router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) =
     if (!dbUser) {
       return res.status(403).json({ error: 'Forbidden: User account not registered' });
     }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const queryLeadIdRaw = req.query.leadId ?? req.query.lead_id;
+    if (queryLeadIdRaw !== undefined) {
+      const leadIdParam = String(queryLeadIdRaw).trim();
+      if (!leadIdParam || leadIdParam.length > 120) {
+        return res.status(400).json({ error: 'Valid leadId is required' });
+      }
+      const result = await getDbLeadUnreadSms(dbUser, leadIdParam);
+      if (result.status === 'not_found') {
+        return res.status(404).json({ error: 'Lead not found' });
+      }
+      if (result.status === 'forbidden') {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+      }
+      return res.json({
+        leadDbId: result.leadDbId,
+        leadId: result.leadId,
+        unreadCount: result.unreadCount,
+        messages: result.messages,
+        userId: dbUser.id,
+      });
+    }
 
     const summary = await getDbUnreadSmsSummary(dbUser);
     return res.json({
@@ -209,6 +235,9 @@ router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Res
     if (!dbUser) {
       return res.status(403).json({ error: 'Forbidden: User account not registered' });
     }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
 
     const leadIdParam = String(req.params.leadId || '').trim();
     if (!leadIdParam || leadIdParam.length > 120) {
@@ -228,6 +257,7 @@ router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Res
       leadId: result.leadId,
       unreadCount: result.unreadCount,
       messages: result.messages,
+      userId: dbUser.id,
     });
   } catch (err: any) {
     console.error('GET /api/sms/unread/:leadId error:', err);
@@ -244,19 +274,29 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
     if (!dbUser) {
       return res.status(403).json({ error: 'Forbidden: User account not registered' });
     }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
 
-    const { leadId, messageIds } = req.body || {};
-    const leadIdStr = leadId !== undefined && leadId !== null ? String(leadId).trim() : '';
+    const body = req.body || {};
+    const rawLeadId = body.leadId ?? body.lead_id;
+    const leadIdStr = rawLeadId !== undefined && rawLeadId !== null ? String(rawLeadId).trim() : '';
     if (!leadIdStr || leadIdStr.length > 120) {
       return res.status(400).json({ error: 'A valid leadId is required' });
     }
 
+    const rawIsRead = body.isRead ?? body.read;
+    if (rawIsRead !== undefined && typeof rawIsRead !== 'boolean') {
+      return res.status(400).json({ error: 'isRead must be a boolean' });
+    }
+    const targetIsRead = rawIsRead !== undefined ? rawIsRead : true;
+
     let validatedMessageIds: number[] | undefined = undefined;
-    if (messageIds !== undefined) {
-      if (!Array.isArray(messageIds)) {
-        return res.status(400).json({ error: 'messageIds must be an array of positive integers' });
+    if (body.messageIds !== undefined) {
+      if (!Array.isArray(body.messageIds) || body.messageIds.length > 500) {
+        return res.status(400).json({ error: 'messageIds must be an array of at most 500 positive integers' });
       }
-      validatedMessageIds = messageIds.map((v: any) => Number(v));
+      validatedMessageIds = body.messageIds.map((v: any) => Number(v));
       if (validatedMessageIds.some((n) => !Number.isInteger(n) || n <= 0)) {
         return res.status(400).json({ error: 'All messageIds must be positive integers' });
       }
@@ -266,6 +306,7 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
       user: dbUser,
       leadIdentifier: leadIdStr,
       messageIds: validatedMessageIds,
+      isRead: targetIsRead,
     });
 
     if (result.status === 'not_found') {
@@ -279,12 +320,14 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
       success: true,
       leadDbId: result.leadDbId,
       leadId: result.leadId,
+      isRead: result.isRead,
       markedCount: result.markedCount,
       unreadCount: result.unreadCount,
+      userId: dbUser.id,
     });
   } catch (err: any) {
     console.error('POST /api/sms/read error:', err);
-    return res.status(500).json({ error: 'Failed to mark SMS messages as read' });
+    return res.status(500).json({ error: 'Failed to update SMS read status' });
   }
 });
 
@@ -595,6 +638,17 @@ router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
         }
     }
 
+    if (hasYelpUrlField(req.body)) {
+      const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(req.body));
+      if (!yelpCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          error: yelpCheck.error,
+        });
+      }
+      req.body.yelp_url = yelpCheck.normalized ?? null;
+    }
+
     const lead = await createDbLead(req.body, assignment);
     if (lead._dbSource === 'failed') {
       return res.status(500).json({
@@ -733,6 +787,14 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
     // Extract updates and handle assignment explicitly
     const { assigned_to_id, assigned_user, ...otherUpdates } = req.body;
     const updates: any = { ...otherUpdates };
+
+    if (hasYelpUrlField(updates)) {
+      const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(updates));
+      if (!yelpCheck.valid) {
+        return res.status(400).json({ error: yelpCheck.error });
+      }
+      updates.yelp_url = yelpCheck.normalized ?? null;
+    }
     
     // Handle assignment change
     if (assigned_to_id !== undefined || assigned_user !== undefined) {

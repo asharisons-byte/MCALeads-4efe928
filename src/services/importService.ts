@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from './scoringService.js';
+import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 
 export interface ColumnMapping {
   rawColumn: string;
@@ -51,6 +52,7 @@ const ALIASES: Partial<Record<keyof Lead, string[]>> = {
   contact_name: ['contact name', 'contactname', 'contact n', 'contact', 'owner', 'decision maker', 'full name', 'lead contact', 'principal'],
   phone: ['phone', 'gmb phone', 'gmbphone', 'telephone', 'mobile', 'cell', 'contact number', 'phone number', 'tel', 'phone_number'],
   email: ['email', 'email address', 'contact email', 'e-mail'],
+  yelp_url: ['yelp url', 'yelp_url', 'yelpurl', 'yelp'],
   website: ['website', 'website u', 'website url', 'gmb website', 'gmbwebsite', 'url', 'domain', 'web', 'site', 'homepage'],
   address: ['address', 'gmb address', 'gmbaddress', 'street address', 'street', 'location'],
   city: ['city', 'town', 'municipality'],
@@ -322,6 +324,10 @@ export function parseFileToRawData(file: File): Promise<{ headers: string[]; row
           if (v instanceof Date) return v;
           if (typeof v === 'object') {
             if (Array.isArray(v.richText)) return v.richText.map((t: any) => t.text).join('');
+            if (typeof v.hyperlink === 'string' && /^https?:\/\//i.test(v.hyperlink)) {
+              const label = v.text !== undefined ? String(cellToValue(v.text)).trim() : '';
+              return /^https?:\/\//i.test(label) ? label : v.hyperlink;
+            }
             if (v.text !== undefined) return typeof v.text === 'object' ? cellToValue(v.text) : v.text; // hyperlink
             if (v.result !== undefined) return cellToValue(v.result); // formula
             if (v.error) return '';
@@ -554,6 +560,21 @@ export function convertRowsToLeads(
     }
     const email = leadPartial.email || row['email'] || row['Email'] || 'Not provided';
     const website = leadPartial.website || row['gmbWebsite'] || row['website'] || row['Website'] || 'Not provided';
+    const isYelpIgnored = mappings.some(
+      (m) =>
+        m.mappedField === 'ignore' &&
+        ['yelp url', 'yelpurl', 'yelp'].includes(
+          m.rawColumn.trim().toLowerCase().replace(/[_\-\.:\/]+/g, ' ').replace(/\s+/g, ' ').trim()
+        )
+    );
+    const rawYelpVal =
+      leadPartial.yelp_url !== undefined
+        ? leadPartial.yelp_url
+        : isYelpIgnored
+        ? undefined
+        : resolveYelpUrlAlias(row);
+    const yelpCheck = validateYelpUrl(rawYelpVal);
+    const yelpUrl = yelpCheck.valid ? yelpCheck.normalized : undefined;
     const niche = leadPartial.niche || row['gmbCategory'] || row['endorsementText'] || row['licenseType'] || 'Local Business';
     const city = leadPartial.city || row['city'] || row['City'] || null;
     const state = leadPartial.state || row['state'] || row['State'] || null;
@@ -651,6 +672,7 @@ export function convertRowsToLeads(
       phone,
       email,
       website,
+      yelp_url: yelpUrl,
       address,
       city,
       state,
@@ -706,6 +728,7 @@ export async function downloadDatasetAsXlsx(leads: any[], filename: string = 'ex
     Phone: lead.phone || '',
     Email: lead.email || '',
     Website: lead.website || '',
+    'Yelp URL': lead.yelp_url || lead.yelpUrl || '',
     Address: lead.address || '',
     City: lead.city || '',
     State: lead.state || lead.stateRegion || '',

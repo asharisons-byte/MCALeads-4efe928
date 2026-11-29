@@ -483,6 +483,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       Phone: l.phone || '',
       Email: l.email || '',
       Website: l.website || '',
+      'Yelp URL': l.yelp_url || '',
       Address: l.address || '',
       City: l.city || '',
       State: l.state || '',
@@ -1214,6 +1215,22 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                               <div>
                                 <span className="text-slate-500 font-semibold">Website:</span>{' '}
                                 {lead.website || 'No Website'}
+                              </div>
+                              <div>
+                                <span className="text-slate-500 font-semibold">Yelp URL:</span>{' '}
+                                {lead.yelp_url ? (
+                                  <a
+                                    href={lead.yelp_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="text-indigo-400 hover:underline"
+                                  >
+                                    {lead.yelp_url}
+                                  </a>
+                                ) : (
+                                  'Not provided'
+                                )}
                               </div>
                               <div>
                                 <span className="text-slate-500 font-semibold">All Gaps:</span>{' '}

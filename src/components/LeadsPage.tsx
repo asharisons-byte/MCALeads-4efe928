@@ -11,7 +11,12 @@ import { BulkAssignModal } from './BulkAssignModal';
 import { bulkUpdateStage, getLeads } from '../services/leadService';
 import { BulkQueueController, BulkProgress } from '../services/bulkQueueService';
 import { Lead, ActivityEvent, PipelineStage, LeadSMSUnreadInfo } from '../types';
-import { sendOutboundSMS, generateSophiaSMS } from '../services/messagingService';
+import {
+  generateSophiaSMS,
+  sendOutboundSMS,
+  validateAndNormalizePhone,
+  checkSMSEligibility,
+} from '../services/messagingService';
 import { generateSophiaEmail, markEmailPrepared, saveEmailDraft, buildGmailComposeUrl } from '../services/emailService';
 import { checkAIBackend, runAICall, INTER_CALL_PAUSE_MS, bulkSleep } from '../services/bulkAICallService';
 import { updateLead, addActivity } from '../services/leadService';
@@ -44,7 +49,7 @@ interface LeadsPageProps {
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const OUTREACH_GAP_MS = 5 * 60 * 1000; // 5 minutes between each SMS or Email
+const OUTREACH_GAP_MS = 5 * 60 * 1000; // 5 minutes between each Email (SMS uses no gap — Telnyx handles compliance)
 
 const STAGE_ORDER: string[] = [
   'New Lead', 'Contacted', 'Audit Sent', 'Proposal Sent', 'Won', 'Retainer', 'Archived',
@@ -337,20 +342,35 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
 
     const controller = new BulkQueueController({
       opType: 'SMS',
-      gapMs: OUTREACH_GAP_MS,
+      gapMs: 0, // no gap, Telnyx handles SMS compliance
       onProgress,
       executor: async (item) => {
-        const lead = leadsRef.current.find((l) => l.lead_id === item.leadId || String(l.id) === item.leadId || (l as any).leadId === item.leadId);
+        const lead = leadsRef.current.find(
+          (l) =>
+            l.lead_id === item.leadId ||
+            String(l.id) === item.leadId ||
+            (l as any).leadId === item.leadId
+        );
         if (!lead) return { success: false, error: 'Lead not found' };
         if (!lead.phone) return { success: false, error: 'No phone number — skipped' };
 
+        const phoneVal = validateAndNormalizePhone(lead.phone);
+        const eligibility = checkSMSEligibility(lead, phoneVal);
+        if (!eligibility.canSend) {
+          return { success: false, error: eligibility.reason || 'Not eligible' };
+        }
+
         try {
-          const generated = await generateSophiaSMS(lead);
+          const generated = await generateSophiaSMS(lead, {
+            smsType: 'Confirm Contact',   // ← always Step 1
+            personalizationLevel: 'High',
+          });
           await sendOutboundSMS({
             lead,
             content: generated.content,
-            smsType: generated.sms_type,
+            smsType: 'Confirm Contact',
             personalizationLevel: generated.personalization_level,
+            recipientPhone: phoneVal.e164 || phoneVal.display,
           });
           return { success: true };
         } catch (err: any) {

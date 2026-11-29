@@ -3,6 +3,7 @@ import { COUNTRIES } from '../data/countries';
 import { X, Plus, Sparkles, Building, Phone, Mail, Globe, MapPin, ShieldCheck, DollarSign, Star, FileText } from 'lucide-react';
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from '../services/scoringService';
+import { validateYelpUrl, YELP_URL_PLACEHOLDER } from '../utils/yelpUrl';
 
 interface AddLeadModalProps {
   isOpen: boolean;
@@ -21,6 +22,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [website, setWebsite] = useState('');
+  const [yelpUrl, setYelpUrl] = useState('');
 
   // Classification & Licensing
   const [industry, setIndustry] = useState('Contractor');
@@ -55,6 +57,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [yelpUrlError, setYelpUrlError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -62,6 +65,15 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
     e.preventDefault();
     if (!businessName.trim() || isSubmitting) return;
 
+    const yelpCheck = validateYelpUrl(yelpUrl);
+    if (!yelpCheck.valid) {
+      const msg = yelpCheck.error || 'Please enter a valid HTTPS Yelp business URL.';
+      setYelpUrlError(msg);
+      setErrorMessage(msg);
+      return;
+    }
+
+    setYelpUrlError(null);
     setErrorMessage(null);
     setIsSubmitting(true);
 
@@ -114,6 +126,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
       phone_e164: phone.trim() || 'Not provided',
       email: email.trim() || 'Not provided',
       website: websiteStatus === 'No Website' ? 'No Website' : website.trim() || 'Not provided',
+      yelp_url: yelpCheck.normalized,
       industry,
       service_category: serviceCategory,
       niche,
@@ -161,6 +174,8 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
         County: county,
         Phone: phone.trim(),
         Email: email.trim(),
+        'Website URL': websiteStatus === 'No Website' ? 'No Website' : website.trim(),
+        'Yelp URL': yelpCheck.normalized || '',
         'CCB License': ccbLicenseNumber.trim(),
         Source: leadSource,
       },
@@ -293,6 +308,32 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   placeholder="e.g. https://cascaderoofing.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
                 />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-slate-300 font-semibold mb-1">
+                  Yelp URL <span className="text-slate-500 font-normal">(Optional)</span>
+                </label>
+                <input
+                  id="lead-input-yelp-url"
+                  type="text"
+                  value={yelpUrl}
+                  onChange={(e) => {
+                    setYelpUrl(e.target.value);
+                    if (yelpUrlError) setYelpUrlError(null);
+                  }}
+                  placeholder={YELP_URL_PLACEHOLDER}
+                  className={`w-full bg-slate-800 border rounded-lg p-2 text-white focus:outline-none text-xs ${
+                    yelpUrlError
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-slate-700 focus:border-indigo-500'
+                  }`}
+                />
+                {yelpUrlError && (
+                  <p id="lead-input-yelp-url-error" className="mt-1 text-[11px] text-rose-400">
+                    {yelpUrlError}
+                  </p>
+                )}
               </div>
             </div>
           </div>

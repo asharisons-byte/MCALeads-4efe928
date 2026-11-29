@@ -51,6 +51,7 @@ export const SUITE_DATABASE_FIELDS: {
   { field: 'phone', label: 'Direct Phone', required: false, type: 'Text', dbColumn: 'phone / phone_e164', description: 'Telephone or mobile number', sample: '(503) 555-0142' },
   { field: 'email', label: 'Email Address', required: false, type: 'Text', dbColumn: 'email', description: 'Primary business email', sample: 'info@cascadesummit.com' },
   { field: 'website', label: 'Website URL', required: false, type: 'URL', dbColumn: 'website', description: 'Company homepage or web domain', sample: 'https://cascadesummit.com' },
+  { field: 'yelp_url', label: 'Yelp URL', required: false, type: 'URL', dbColumn: 'yelp_url', description: 'Direct Yelp business profile URL', sample: 'https://www.yelp.com/biz/cascade-summit-roofing-portland' },
   { field: 'address', label: 'Street Address', required: false, type: 'Text', dbColumn: 'address', description: 'Physical street address', sample: '1420 SE Powell Blvd' },
   { field: 'city', label: 'City', required: false, type: 'Text', dbColumn: 'city', description: 'City or municipality', sample: 'Portland' },
   { field: 'state', label: 'State', required: false, type: 'Text', dbColumn: 'state_region', description: '2-letter state code or name', sample: 'OR' },
@@ -294,7 +295,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
               }`}
             >
               <Database className="w-3.5 h-3.5" />
-              <span>Database Column Specs (28 Fields)</span>
+              <span>Database Column Specs (29 Fields)</span>
             </button>
             <button
               id="converter-tab-drive"
@@ -596,7 +597,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                 <div>
                   <h3 className="text-xs font-bold text-white">Full Neon PostgreSQL Database & Leads Schema</h3>
                   <p className="text-[11px] text-slate-400">
-                    All 28 columns supported by the Suite. Paste into these columns in your Excel sheet for 100% automated mapping:
+                    All 29 columns supported by the Suite. Paste into these columns in your Excel sheet for 100% automated mapping:
                   </p>
                 </div>
 

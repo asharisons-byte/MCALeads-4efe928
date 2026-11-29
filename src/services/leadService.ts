@@ -12,6 +12,7 @@ import {
 import { calculateLeadScore } from './scoringService.js';
 import { calculateMultiDimensionalScores } from './leadIntelligenceService.js';
 import { TelephonyService } from './telephonyService.js';
+import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 
 // Centralized Event Emitter
 export const leadEvents = new EventEmitter();
@@ -158,6 +159,13 @@ async function bgApiCall(endpoint: string, method = 'GET', data?: any): Promise<
 
 export function mapDbLeadToModel(dbLead: any): Lead {
   const raw = dbLead.rawPayload || dbLead.original_data || {};
+  const resolvedYelpRaw =
+    dbLead && 'yelpUrl' in dbLead
+      ? dbLead.yelpUrl
+      : dbLead && 'yelp_url' in dbLead
+      ? dbLead.yelp_url
+      : resolveYelpUrlAlias(raw);
+  const yelpCheck = validateYelpUrl(resolvedYelpRaw);
   return {
     ...raw,
     id: dbLead.id,
@@ -168,6 +176,7 @@ export function mapDbLeadToModel(dbLead: any): Lead {
     phone_e164: dbLead.phoneE164 || dbLead.phone_e164 || raw.phone_e164 || dbLead.phone || raw.phone || '',
     email: dbLead.email || raw.email || 'Not provided',
     website: dbLead.website || raw.website || 'Not provided',
+    yelp_url: yelpCheck.valid ? yelpCheck.normalized : undefined,
     address: dbLead.address || raw.address || '',
     city: dbLead.city || raw.city || null,
     county: dbLead.county || raw.county || null,
@@ -387,6 +396,7 @@ export async function addLead(lead: Lead): Promise<Lead> {
       phone_e164: preparedLead.phone_e164 || preparedLead.phone,
       email: preparedLead.email,
       website: preparedLead.website,
+      yelp_url: preparedLead.yelp_url ?? null,
       industry: preparedLead.industry || 'Contractor',
       service_category: preparedLead.service_category || 'Construction',
       niche: preparedLead.niche,

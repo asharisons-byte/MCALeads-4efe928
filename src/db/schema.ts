@@ -94,6 +94,7 @@ export const leads = pgTable('leads', {
   phoneE164: text('phone_e164'),
   email: text('email'),
   website: text('website'),
+  yelpUrl: text('yelp_url'),
   industry: text('industry').default('Contractor'),
   serviceCategory: text('service_category'),
   niche: text('niche'),

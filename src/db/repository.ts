@@ -5,6 +5,7 @@ import { OREGON_CCB_LEADS } from '../data/ccbLeadsData.js';
 import { TeamMemberPerformance } from '../types.js';
 import { AppRole, ROLE_DISPLAY_TITLES } from '../constants.js';
 import { normalizeAppRole, formatOwnerDisplay, getDefaultLeadOwner } from '../utils/roleUtils.js';
+import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 
 // ==========================================
 // IN-MEMORY RESILIENT STATE STORAGE
@@ -40,6 +41,22 @@ let nextInMemorySmsId = 100001;
 let nextInMemorySmsReadStateId = 1;
 let smsReadInitPromise: Promise<void> | null = null;
 let cachedTrackingStartedAt: Date | null = null;
+let leadsYelpColumnInitPromise: Promise<void> | null = null;
+
+export async function ensureLeadsYelpUrlColumn(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!leadsYelpColumnInitPromise) {
+    leadsYelpColumnInitPromise = (async () => {
+      try {
+        await db.execute(sql.raw(`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "yelp_url" text;`));
+      } catch (err: any) {
+        console.warn('[Leads Schema] ensureLeadsYelpUrlColumn warning:', err?.message);
+        leadsYelpColumnInitPromise = null;
+      }
+    })();
+  }
+  await leadsYelpColumnInitPromise;
+}
 
 const RESTRICTED_SALES_ROLES = new Set(['SDR', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST']);
 
@@ -269,6 +286,8 @@ export async function initDatabaseDefaults() {
   }
 
   try {
+    await ensureLeadsYelpUrlColumn();
+
     // 1. Organization
     const existingOrg = await db.select().from(schema.organizations).limit(1);
     let orgId = existingOrg[0]?.id;
@@ -383,6 +402,8 @@ export async function getDbLeads(params: {
   // Try Cloud SQL if configured
   if (isDbConfigured) {
     try {
+      await ensureLeadsYelpUrlColumn();
+
       const conditions = [];
       conditions.push(sql`${schema.leads.deletedAt} IS NULL`);
 
@@ -396,7 +417,8 @@ export async function getDbLeads(params: {
             ilike(schema.leads.email, q),
             ilike(schema.leads.city, q),
             ilike(schema.leads.niche, q),
-            ilike(schema.leads.leadId, q)
+            ilike(schema.leads.leadId, q),
+            ilike(schema.leads.yelpUrl, q)
           )
         );
       }
@@ -458,7 +480,8 @@ export async function getDbLeads(params: {
         (l.email && l.email.toLowerCase().includes(q)) ||
         (l.city && l.city.toLowerCase().includes(q)) ||
         (l.niche && l.niche.toLowerCase().includes(q)) ||
-        (l.leadId && l.leadId.toLowerCase().includes(q))
+        (l.leadId && l.leadId.toLowerCase().includes(q)) ||
+        (l.yelpUrl && l.yelpUrl.toLowerCase().includes(q))
     );
   }
 
@@ -497,6 +520,8 @@ export async function getDbLeadById(leadIdentifier: string | number) {
 
   if (isDbConfigured) {
     try {
+      await ensureLeadsYelpUrlColumn();
+
       // Try by ID (numeric)
       const idNum = Number(leadIdentifier);
       const isNumeric = !isNaN(idNum) && String(idNum) === String(leadIdentifier);
@@ -670,6 +695,13 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
   const rawScore = Number(leadData.lead_score ?? leadData.leadScore ?? leadData.Score);
   const validatedScore = Number.isFinite(rawScore) ? Math.min(100, Math.max(0, Math.round(rawScore))) : 65;
 
+  const rawYelpInput = resolveYelpUrlAlias(leadData);
+  const yelpCheck = validateYelpUrl(rawYelpInput);
+  if (!yelpCheck.valid) {
+    throw new Error(yelpCheck.error || 'Invalid Yelp URL');
+  }
+  const normalizedYelpUrl = yelpCheck.normalized ?? null;
+
   const uniqueLeadId =
     leadData.lead_id ||
     leadData.leadId ||
@@ -686,6 +718,7 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
     phoneE164: leadData.phone_e164 || leadData.phoneE164 || rawPhone,
     email: rawEmail,
     website: leadData.website || leadData['Website'] || '',
+    yelpUrl: normalizedYelpUrl,
     industry: leadData.industry || 'Contractor',
     serviceCategory: leadData.service_category || leadData.serviceCategory || 'Construction',
     niche: rawNiche,
@@ -764,6 +797,8 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
   // If database is configured, attempt INSERT directly to Neon public.leads
   if (isDbConfigured) {
     try {
+      await ensureLeadsYelpUrlColumn();
+
       const [newLead] = await db
         .insert(schema.leads)
         .values({
@@ -774,6 +809,7 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
           phoneE164: inMemoryRecord.phoneE164,
           email: inMemoryRecord.email,
           website: inMemoryRecord.website,
+          yelpUrl: inMemoryRecord.yelpUrl,
           industry: inMemoryRecord.industry,
           serviceCategory: inMemoryRecord.serviceCategory,
           niche: inMemoryRecord.niche,
@@ -807,6 +843,7 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
             phoneE164: inMemoryRecord.phoneE164,
             email: inMemoryRecord.email,
             website: inMemoryRecord.website,
+            yelpUrl: inMemoryRecord.yelpUrl,
             address: inMemoryRecord.address,
             city: inMemoryRecord.city,
             stateRegion: inMemoryRecord.stateRegion,
@@ -862,6 +899,15 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     console.log('[DEBUG] updateDbLead: Target lead not found in memory for ID:', leadId);
   }
 
+  let validatedYelpUpdate: { provided: boolean; value: string | null } = { provided: false, value: null };
+  if (hasYelpUrlField(updates)) {
+    const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(updates));
+    if (!yelpCheck.valid) {
+      throw new Error(yelpCheck.error || 'Invalid Yelp URL');
+    }
+    validatedYelpUpdate = { provided: true, value: yelpCheck.normalized ?? null };
+  }
+
   if (target) {
     const prevStatus = target.leadStatus;
     if (updates.business_name !== undefined) target.businessName = updates.business_name;
@@ -872,6 +918,7 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     if (updates.phone_e164 !== undefined) target.phoneE164 = updates.phone_e164;
     if (updates.email !== undefined) target.email = updates.email;
     if (updates.website !== undefined) target.website = updates.website;
+    if (validatedYelpUpdate.provided) target.yelpUrl = validatedYelpUpdate.value;
     if (updates.niche !== undefined) target.niche = updates.niche;
     if (updates.city !== undefined) target.city = updates.city;
     if (updates.address !== undefined) target.address = updates.address;
@@ -939,6 +986,8 @@ export async function updateDbLead(leadId: string | number, updates: any) {
 
   if (isDbConfigured) {
     try {
+      await ensureLeadsYelpUrlColumn();
+
       const updateFields: any = { updatedAt: new Date() };
       if (updates.business_name !== undefined) updateFields.businessName = updates.business_name;
       if (updates.businessName !== undefined) updateFields.businessName = updates.businessName;
@@ -948,6 +997,7 @@ export async function updateDbLead(leadId: string | number, updates: any) {
       if (updates.phone_e164 !== undefined) updateFields.phoneE164 = updates.phone_e164;
       if (updates.email !== undefined) updateFields.email = updates.email;
       if (updates.website !== undefined) updateFields.website = updates.website;
+      if (validatedYelpUpdate.provided) updateFields.yelpUrl = validatedYelpUpdate.value;
       if (updates.niche !== undefined) updateFields.niche = updates.niche;
       if (updates.city !== undefined) updateFields.city = updates.city;
       if (updates.address !== undefined) updateFields.address = updates.address;
@@ -2150,6 +2200,10 @@ export async function batchImportDbLeads(
   const insertedLeads: any[] = [];
   const failedInserts: any[] = [];
 
+  if (isDbConfigured) {
+    await ensureLeadsYelpUrlColumn();
+  }
+
   // Get current lead count to determine starting index
   const existingCount = isDbConfigured 
     ? await db.select({ count: sql<number>`count(*)` }).from(schema.leads) 
@@ -2163,6 +2217,9 @@ export async function batchImportDbLeads(
     const phone = row.phone || row.Phone || '';
     const email = row.email || row.Email || '';
     const website = row.website || row.Website || '';
+    const rawYelp = resolveYelpUrlAlias(row);
+    const yelpValidation = validateYelpUrl(rawYelp);
+    const yelpUrl = yelpValidation.valid ? (yelpValidation.normalized ?? null) : null;
 
     // Marking as duplicate if found but not skipping, to allow UI review.
     // The UI should handle displaying these duplicates.
@@ -2199,6 +2256,7 @@ export async function batchImportDbLeads(
           phone_e164: row.phone_e164 || row.phoneE164 || phone,
           email,
           website,
+          yelp_url: yelpUrl,
           address: row.address || row.Address || '',
           city: row.city || row.City || null,
           state: row.state || row.State || row.stateRegion || null,
@@ -2556,6 +2614,7 @@ export async function findLeadByPhone(phone: string) {
 
   if (isDbConfigured && db) {
     try {
+      await ensureLeadsYelpUrlColumn();
       const candidates = await db
         .select()
         .from(schema.leads)
@@ -2591,6 +2650,7 @@ export async function findLeadByEmail(email: string) {
 
   if (isDbConfigured) {
     try {
+      await ensureLeadsYelpUrlColumn();
       const candidates = await db
         .select()
         .from(schema.leads)
@@ -2961,6 +3021,7 @@ export async function markDbSmsMessagesAsRead(params: {
   user: { id: number; role: string };
   leadIdentifier: string | number;
   messageIds?: number[];
+  isRead?: boolean;
 }) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const lead = await getDbLeadById(params.leadIdentifier);
@@ -2971,12 +3032,14 @@ export async function markDbSmsMessagesAsRead(params: {
     return { status: 'forbidden' as const };
   }
 
+  const targetIsRead = params.isRead !== undefined ? Boolean(params.isRead) : true;
   const messageIdFilter =
     Array.isArray(params.messageIds) && params.messageIds.length > 0
       ? params.messageIds.filter((id) => Number.isInteger(id) && id > 0)
       : undefined;
 
   const now = new Date();
+  const targetReadAt = targetIsRead ? now : null;
 
   if (isDbConfigured && db) {
     const result = await db.transaction(async (tx) => {
@@ -3001,16 +3064,16 @@ export async function markDbSmsMessagesAsRead(params: {
               smsMessageId: m.id,
               leadId: lead.id,
               userId: params.user.id,
-              isRead: true,
-              readAt: now,
+              isRead: targetIsRead,
+              readAt: targetReadAt,
               createdAt: now,
             }))
           )
           .onConflictDoUpdate({
             target: [schema.smsReadStates.smsMessageId, schema.smsReadStates.userId],
             set: {
-              isRead: true,
-              readAt: now,
+              isRead: targetIsRead,
+              readAt: targetReadAt,
             },
           });
       }
@@ -3052,6 +3115,7 @@ export async function markDbSmsMessagesAsRead(params: {
       status: 'ok' as const,
       leadDbId: lead.id,
       leadId: lead.leadId,
+      isRead: targetIsRead,
       markedCount: result.markedCount,
       unreadCount: result.unreadCount,
     };
@@ -3071,16 +3135,16 @@ export async function markDbSmsMessagesAsRead(params: {
       (rs) => rs.smsMessageId === m.id && rs.userId === params.user.id
     );
     if (existing) {
-      existing.isRead = true;
-      existing.readAt = now;
+      existing.isRead = targetIsRead;
+      existing.readAt = targetReadAt;
     } else {
       inMemorySmsReadStates.push({
         id: nextInMemorySmsReadStateId++,
         smsMessageId: m.id,
         leadId: lead.id,
         userId: params.user.id,
-        isRead: true,
-        readAt: now,
+        isRead: targetIsRead,
+        readAt: targetReadAt,
         createdAt: now,
       });
     }
@@ -3096,6 +3160,7 @@ export async function markDbSmsMessagesAsRead(params: {
     status: 'ok' as const,
     leadDbId: lead.id,
     leadId: lead.leadId,
+    isRead: targetIsRead,
     markedCount: targetMessages.length,
     unreadCount: remainingUnread,
   };

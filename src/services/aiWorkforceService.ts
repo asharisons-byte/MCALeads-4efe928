@@ -16,11 +16,17 @@ import {
   MultiAgentPipelineRun,
   AITaskOutput,
 } from '../types/aiWorkforce';
-import { Lead } from '../types';
+import { Lead, ScoreBreakdown, LeadIntelligence } from '../types';
 import { getLeads, addActivity, updateLead } from './leadService.js';
 import { getClients } from './conversionService.js';
 import { saveEmailDraft } from './emailService.js';
 import { saveSMSMessage } from './messagingService.js';
+import { calculateLeadScore } from './scoringService.js';
+import {
+  calculateMultiDimensionalScores,
+  saveStoredLeadIntelligence,
+  recordScoreChange,
+} from './leadIntelligenceService.js';
 
 // Storage Keys
 const AGENTS_KEY = 'mca_ai_agents_v1';
@@ -1665,6 +1671,262 @@ export async function generateDailyOperationsBriefing(): Promise<AIOperationsBri
   });
 
   return briefing;
+}
+
+// ============================================================================
+// 8B. AUTOMATIC LEAD SCORE RECALCULATION SERVICE
+// ============================================================================
+
+const SCORE_RELEVANT_LEAD_FIELDS: ReadonlyArray<keyof Lead> = [
+  'niche',
+  'gmb_status',
+  'gmb_url',
+  'gmb_review_count',
+  'gmb_rating',
+  'website_status',
+  'website',
+  'pagespeed_score',
+  'seo_status',
+  'google_ads_status',
+  'meta_pixel_status',
+  'phone',
+  'email',
+  'estimated_retainer',
+  'gaps',
+];
+
+const INTELLIGENCE_RELEVANT_LEAD_FIELDS: ReadonlyArray<keyof Lead> = [
+  ...SCORE_RELEVANT_LEAD_FIELDS,
+  'pipeline_stage',
+  'engagement_score',
+  'notes',
+  'google_maps_url',
+  'score_manual_override',
+  'lead_temperature',
+  'ai_enrichment',
+];
+
+export interface LeadScoreRecalculationResult {
+  lead_id: string;
+  previous_score: number;
+  new_score: number;
+  score_changed: boolean;
+  breakdown: ScoreBreakdown;
+  is_hot_target: boolean;
+  intelligence: LeadIntelligence;
+  updates_with_score: Partial<Lead>;
+  updated_lead: Lead;
+}
+
+function areBreakdownsEqual(a?: ScoreBreakdown, b?: ScoreBreakdown): boolean {
+  if (!a || !b) return false;
+  return (
+    a.business_fit === b.business_fit &&
+    a.gmb_opportunity === b.gmb_opportunity &&
+    a.website_opportunity === b.website_opportunity &&
+    a.seo_opportunity === b.seo_opportunity &&
+    a.google_ads_opportunity === b.google_ads_opportunity &&
+    a.meta_ads_opportunity === b.meta_ads_opportunity &&
+    a.reputation === b.reputation &&
+    a.contactability === b.contactability &&
+    a.revenue_potential === b.revenue_potential &&
+    a.total === b.total
+  );
+}
+
+/**
+ * Pure + telemetry helper that merges incoming lead updates, recalculates deterministic
+ * and multi-dimensional lead scores when relevant fields change, and produces an enriched
+ * updates payload ready for optimistic UI state and database persistence.
+ */
+export function prepareLeadScoreRecalculation(
+  currentLead: Lead,
+  updates: Partial<Lead> = {},
+  options?: {
+    force?: boolean;
+    triggerSource?: string;
+  }
+): LeadScoreRecalculationResult {
+  const hasExplicitScore = updates.lead_score !== undefined;
+  const hasExplicitBreakdown = updates.score_breakdown !== undefined;
+  const hasExplicitIntelligence = updates.intelligence !== undefined;
+
+  const hasScoreFieldChange =
+    Boolean(options?.force) ||
+    SCORE_RELEVANT_LEAD_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(updates, field));
+
+  const hasIntelligenceFieldChange =
+    Boolean(options?.force) ||
+    INTELLIGENCE_RELEVANT_LEAD_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(updates, field));
+
+  const mergedLead: Lead = {
+    ...currentLead,
+    ...updates,
+  };
+
+  const { score, breakdown, isHot } = calculateLeadScore(mergedLead);
+  const previousScore = typeof currentLead.lead_score === 'number' ? currentLead.lead_score : 0;
+
+  const updatesWithScore: Partial<Lead> = { ...updates };
+
+  if (!hasExplicitScore && hasScoreFieldChange) {
+    if (score !== previousScore || options?.force || currentLead.lead_score === undefined) {
+      updatesWithScore.lead_score = score;
+    }
+    if (!hasExplicitBreakdown && (!areBreakdownsEqual(currentLead.score_breakdown, breakdown) || options?.force)) {
+      updatesWithScore.score_breakdown = breakdown;
+    }
+    if (
+      updates.is_hot_target === undefined &&
+      (isHot !== currentLead.is_hot_target || options?.force || currentLead.is_hot_target === undefined)
+    ) {
+      updatesWithScore.is_hot_target = isHot;
+    }
+  } else if (hasExplicitScore && !hasExplicitBreakdown && hasScoreFieldChange) {
+    updatesWithScore.score_breakdown = {
+      ...breakdown,
+      total: updates.lead_score as number,
+    };
+  }
+
+  const leadForIntelligence: Lead = {
+    ...mergedLead,
+    ...updatesWithScore,
+  };
+
+  let intelligence: LeadIntelligence;
+  if (hasExplicitIntelligence && updates.intelligence) {
+    intelligence = updates.intelligence;
+    saveStoredLeadIntelligence(intelligence);
+  } else if (hasIntelligenceFieldChange) {
+    intelligence = calculateMultiDimensionalScores(leadForIntelligence);
+    saveStoredLeadIntelligence(intelligence);
+    updatesWithScore.intelligence = intelligence;
+    if (updates.overall_priority_score === undefined) {
+      updatesWithScore.overall_priority_score = intelligence.overall_priority_score;
+    }
+    if (updates.priority_tier === undefined) {
+      updatesWithScore.priority_tier = intelligence.priority_tier;
+    }
+    if (updates.opportunity_score === undefined) {
+      updatesWithScore.opportunity_score = intelligence.opportunity_score;
+    }
+    if (updates.service_match_score === undefined) {
+      updatesWithScore.service_match_score = intelligence.service_match_score;
+    }
+    if (updates.revenue_potential_score === undefined) {
+      updatesWithScore.revenue_potential_score = intelligence.revenue_potential_score;
+    }
+    if (updates.contactability_score === undefined) {
+      updatesWithScore.contactability_score = intelligence.contactability_score;
+    }
+    if (updates.buying_intent_score === undefined) {
+      updatesWithScore.buying_intent_score = intelligence.buying_intent_score;
+    }
+    if (updates.data_confidence_score === undefined) {
+      updatesWithScore.data_confidence_score = intelligence.data_confidence_score;
+    }
+  } else {
+    intelligence = currentLead.intelligence || calculateMultiDimensionalScores(leadForIntelligence);
+  }
+
+  const newScore =
+    updatesWithScore.lead_score !== undefined
+      ? updatesWithScore.lead_score
+      : typeof currentLead.lead_score === 'number'
+      ? currentLead.lead_score
+      : score;
+
+  const scoreChanged = newScore !== previousScore;
+  const triggerSource = options?.triggerSource || 'CRM Lead Update';
+
+  if (scoreChanged) {
+    recordScoreChange(
+      currentLead.lead_id,
+      'lead_score',
+      previousScore,
+      newScore,
+      `Automatic score recalculation after lead update (${triggerSource})`,
+      'Atlas (AI Workforce)'
+    );
+
+    logAIActivity({
+      agent_id: 'atlas',
+      activity_type: 'score_updated',
+      related_entity_id: currentLead.lead_id,
+      related_entity_name: leadForIntelligence.business_name,
+      summary: `Atlas recalculated lead score for ${leadForIntelligence.business_name}: ${previousScore} → ${newScore}/100`,
+      status: 'info',
+      metadata: {
+        previous_score: previousScore,
+        new_score: newScore,
+        trigger_source: triggerSource,
+      },
+    });
+  }
+
+  const updatedLead: Lead = {
+    ...currentLead,
+    ...updatesWithScore,
+    updated_at: new Date().toISOString(),
+  };
+
+  return {
+    lead_id: currentLead.lead_id,
+    previous_score: previousScore,
+    new_score: newScore,
+    score_changed: scoreChanged,
+    breakdown: updatesWithScore.score_breakdown || currentLead.score_breakdown || breakdown,
+    is_hot_target: updatesWithScore.is_hot_target ?? currentLead.is_hot_target ?? isHot,
+    intelligence,
+    updates_with_score: updatesWithScore,
+    updated_lead: updatedLead,
+  };
+}
+
+/**
+ * Automatically recalculates and updates lead scores whenever a lead record changes.
+ * Accepts either a Lead object or a lead_id string. When `persist` is true (default),
+ * persists the recalculated score fields via `updateLead`.
+ */
+export async function recalculateAndUpdateLeadScore(
+  leadOrId: Lead | string,
+  updates: Partial<Lead> = {},
+  options?: {
+    persist?: boolean;
+    force?: boolean;
+    triggerSource?: string;
+  }
+): Promise<LeadScoreRecalculationResult | null> {
+  let currentLead: Lead | undefined;
+
+  if (typeof leadOrId === 'string') {
+    const allLeads = await getLeads();
+    currentLead = allLeads.find(
+      (l) => l.lead_id === leadOrId || String(l.id) === String(leadOrId)
+    );
+  } else {
+    currentLead = leadOrId;
+  }
+
+  if (!currentLead) {
+    return null;
+  }
+
+  const result = prepareLeadScoreRecalculation(currentLead, updates, options);
+
+  if (options?.persist !== false) {
+    const persisted = await updateLead(
+      currentLead.lead_id,
+      result.updates_with_score,
+      currentLead
+    );
+    if (persisted) {
+      result.updated_lead = persisted;
+    }
+  }
+
+  return result;
 }
 
 // ============================================================================
