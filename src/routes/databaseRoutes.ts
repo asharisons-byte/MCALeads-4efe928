@@ -1,10 +1,10 @@
 import express, { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
 import { requireAuth, resolveOptionalAuthUser, AuthRequest } from '../middleware/auth.js';
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
+import { generateAiSmsReply, AiSmsReplyError } from '../utils/aiSmsReply.js';
 import {
   initDatabaseDefaults,
   getDbLeads,
@@ -43,29 +43,6 @@ import {
 
 const router = express.Router();
 
-let geminiClient: GoogleGenAI | null = null;
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey =
-    process.env.GEMINI_API ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GOOGLE_GENERATIVE_AI_KEY ||
-    process.env.AI_STUDIO_API_KEY ||
-    process.env.GEMINI_KEY;
-
-  if (!geminiClient && apiKey) {
-    geminiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return geminiClient;
-}
-
 // ── AI Routes (must be first to avoid wildcard conflicts) ──────────────
 router.get('/ai/env-check', async (req: Request, res: Response) => {
   return res.json({
@@ -82,96 +59,29 @@ router.get('/ai/env-check', async (req: Request, res: Response) => {
 
 router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
   try {
-    const { replyText, lead, conversationHistory } = req.body;
+    const { replyText, lead, conversationHistory } = req.body || {};
 
-    if (!replyText) {
+    if (!replyText || !String(replyText).trim()) {
       return res.status(400).json({ error: 'replyText is required' });
     }
 
-    const thread = Array.isArray(conversationHistory) && conversationHistory.length > 0
-      ? conversationHistory
-          .map((m: any) =>
-            `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : (lead?.business_name || 'Prospect')}: ${m.content}`
-          )
-          .join('\n')
-      : 'No prior messages.';
+    const result = await generateAiSmsReply({
+      replyText: String(replyText),
+      lead,
+      conversationHistory,
+    });
 
-    const prompt = `You are Sophia, a professional SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.
-
-BUSINESS WE ARE CONTACTING:
-- Name: ${lead?.business_name || 'Unknown'}
-- City: ${lead?.city || 'Unknown'}
-- Trade: ${lead?.niche || 'General Contractor'}
-- Service we offer them: ${lead?.recommended_service || 'Website Development'}
-
-CONVERSATION SO FAR:
-${thread}
-
-THEIR LATEST REPLY:
-"${replyText}"
-
-Write a short, natural, conversational SMS reply (under 160 characters if possible, max 320).
-Rules:
-- Sound human, warm, not salesy
-- If they confirmed identity → ask about their website / quote process
-- If skeptical or think it is a scam → briefly reassure, say you are Sophia from Marketing Charm Agency doing B2B outreach for local businesses, pivot naturally
-- If they already have a website → acknowledge it, pivot to improving visibility or getting more leads
-- If interested → push gently toward a quick call or the demo site you built for them
-- If they want to do business via text → go along, ask about their quoting process
-- If they said no website → YES signal, pivot immediately to the pitch
-- If hostile or not interested → acknowledge respectfully, offer to close conversation
-- Never mention you are AI
-- Sign as Sophia from Marketing Charm Agency only if not yet introduced
-- No hashtags, no emojis unless they used one
-- Output the SMS reply text ONLY — no labels, no preamble, no quotes around it`;
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(500).json({ error: 'Gemini API key not configured on server. Add GEMINI_API to Vercel environment variables.' });
-    }
-
-    let text = '';
-    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
-    let lastGeminiErr: any = null;
-
-    for (const model of candidateModels) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-        });
-        text = (response.text ?? '').trim().replace(/^["']|["']$/g, '').trim();
-        if (text) break;
-      } catch (geminiErr: any) {
-        lastGeminiErr = geminiErr;
-        const msg = String(geminiErr?.message || geminiErr || '');
-        const isModelNotFound = geminiErr?.status === 404 || msg.includes('NOT_FOUND') || msg.includes('404') || msg.includes('no longer available');
-        if (!isModelNotFound) {
-          console.error(`Gemini generateContent error (${model}):`, geminiErr);
-          return res.status(500).json({
-            error: 'Gemini API call failed',
-            details: geminiErr?.message || String(geminiErr),
-          });
-        }
-        console.warn(`Model ${model} unavailable, trying next model...`);
-      }
-    }
-
-    if (!text && lastGeminiErr) {
-      console.error('Gemini generateContent error:', lastGeminiErr);
-      return res.status(500).json({
-        error: 'Gemini API call failed',
-        details: lastGeminiErr?.message || String(lastGeminiErr),
+    return res.json({
+      suggested_response: result.suggested_response,
+      model: result.model,
+    });
+  } catch (err: any) {
+    if (err instanceof AiSmsReplyError) {
+      return res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
       });
     }
-
-    if (!text) {
-      return res.status(500).json({ error: 'Gemini returned empty response' });
-    }
-
-    return res.json({ suggested_response: text });
-
-  } catch (err: any) {
     console.error('analyze-sms-reply outer error:', err);
     return res.status(500).json({
       error: err?.message || 'Failed to generate reply',

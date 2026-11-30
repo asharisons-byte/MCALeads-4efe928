@@ -229,44 +229,122 @@ export async function generateSMSReply(options: {
   city?: string;
   niche?: string;
   recommendedService?: string;
-  conversationThread: string;
+  conversationThread?: string;
+  conversationHistory?: Array<{ direction: 'INBOUND' | 'OUTBOUND' | string; content: string }>;
   inboundMessage: string;
 }): Promise<string> {
-  const { businessName, city, niche, recommendedService, conversationThread, inboundMessage } = options;
+  const {
+    businessName,
+    city,
+    niche,
+    recommendedService,
+    conversationThread,
+    conversationHistory: explicitHistory,
+    inboundMessage,
+  } = options;
 
-  const conversationHistory = conversationThread
-    ? conversationThread.split('\n').map((line) => ({
-        direction: line.startsWith('Sophia (us):') ? 'OUTBOUND' : 'INBOUND',
-        content: line.replace(/^[^:]+:\s*/, ''),
-      }))
-    : [];
+  const trimmedInbound = String(inboundMessage || '').trim();
+  if (!trimmedInbound) {
+    throw new Error('Cannot generate a reply for an empty message.');
+  }
 
-  const res = await fetch('/api/ai/analyze-sms-reply', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      replyText: inboundMessage,
-      lead: {
-        business_name: businessName,
-        city,
-        niche,
-        recommended_service: recommendedService,
-      },
-      conversationHistory,
-    }),
+  const conversationHistory =
+    Array.isArray(explicitHistory) && explicitHistory.length > 0
+      ? explicitHistory
+          .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+          .slice(-12)
+          .map((m) => ({
+            direction: String(m.direction || '').toUpperCase() === 'OUTBOUND' ? 'OUTBOUND' : 'INBOUND',
+            content: m.content.trim(),
+          }))
+      : conversationThread
+      ? conversationThread
+          .split('\n')
+          .filter((line) => line.trim().length > 0)
+          .slice(-12)
+          .map((line) => ({
+            direction: line.startsWith('Sophia (us):') ? 'OUTBOUND' : 'INBOUND',
+            content: line.replace(/^[^:]+:\s*/, '').trim(),
+          }))
+      : [];
+
+  const payload = JSON.stringify({
+    replyText: trimmedInbound,
+    lead: {
+      business_name: businessName,
+      city,
+      niche,
+      recommended_service: recommendedService,
+    },
+    conversationHistory,
   });
 
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    const detailMsg = err.details ? `${err.error || 'Gemini API call failed'}: ${err.details}` : err.error;
-    throw new Error(detailMsg || `Server error ${res.status}`);
+  const maxClientAttempts = 2;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxClientAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+
+    try {
+      const res = await fetch('/api/ai/analyze-sms-reply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const rawText = await res.text().catch(() => '');
+        let parsedErr: any = {};
+        try {
+          parsedErr = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          parsedErr = {};
+        }
+
+        const serverMessage = parsedErr?.error || (rawText && rawText.length < 240 ? rawText : '') || `Server error ${res.status}`;
+        const err = new Error(serverMessage);
+        const isTransient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+
+        if (isTransient && attempt < maxClientAttempts) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        throw err;
+      }
+
+      const data = await res.json();
+      if (!data?.suggested_response || !String(data.suggested_response).trim()) {
+        throw new Error('AI returned an empty reply.');
+      }
+
+      return String(data.suggested_response).trim();
+    } catch (err: any) {
+      const normalizedErr =
+        err?.name === 'AbortError'
+          ? new Error('Request timed out while generating reply. Please try again.')
+          : err instanceof Error
+          ? err
+          : new Error(String(err || 'Failed to generate reply'));
+
+      lastError = normalizedErr;
+
+      const isNetworkOrAbort =
+        err?.name === 'AbortError' ||
+        normalizedErr.message.includes('Failed to fetch') ||
+        normalizedErr.message.includes('NetworkError');
+
+      if (isNetworkOrAbort && attempt < maxClientAttempts) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      throw normalizedErr;
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }
 
-  const data = await res.json();
-
-  if (!data?.suggested_response) {
-    throw new Error('Empty response from AI');
-  }
-
-  return String(data.suggested_response).trim();
+  throw lastError || new Error('Failed to generate reply.');
 }

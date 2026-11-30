@@ -134,24 +134,47 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   const [aiReplyLoading, setAiReplyLoading] = useState(false);
   const [aiReplyError, setAiReplyError] = useState<string | null>(null);
   const [aiReplyCopied, setAiReplyCopied] = useState(false);
+  const aiReplyRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    aiReplyRequestIdRef.current += 1;
+    setAiReplyTarget(null);
+    setAiReplyContent('');
+    setAiReplyError(null);
+    setAiReplyLoading(false);
+    setAiReplyCopied(false);
+  }, [lead.lead_id]);
 
   const phoneVal = validateAndNormalizePhone(lead.phone);
   const eligibility = checkSMSEligibility(lead, phoneVal);
 
   async function generateAIReply(inboundMsg: SMSMessage) {
+    const requestId = ++aiReplyRequestIdRef.current;
     setAiReplyTarget(inboundMsg);
     setAiReplyContent('');
     setAiReplyError(null);
     setAiReplyLoading(true);
 
-    const sourceMessages = propMessages && propMessages.length > 0 ? propMessages : messages;
-    const thread = sourceMessages
-      .filter((m) => m.lead_id === lead.lead_id)
+    // Merge local freshly-fetched lead messages with any parent propMessages to avoid stale or partial context
+    const combinedByKey = new Map<string, SMSMessage>();
+    const addMessages = (list?: SMSMessage[]) => {
+      if (!Array.isArray(list)) return;
+      for (const m of list) {
+        if (m.lead_id !== lead.lead_id) continue;
+        const key = m.sms_id || (m.db_id ? `db-${m.db_id}` : `${m.direction}-${m.created_at}-${m.content}`);
+        combinedByKey.set(key, m);
+      }
+    };
+    addMessages(propMessages);
+    addMessages(messages);
+    addMessages([inboundMsg]);
+
+    const structuredHistory = Array.from(combinedByKey.values())
       .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-      .map((m) =>
-        `${m.direction === 'OUTBOUND' ? 'Sophia (us)' : lead.business_name}: ${m.content}`
-      )
-      .join('\n');
+      .map((m) => ({
+        direction: m.direction,
+        content: m.content,
+      }));
 
     try {
       const reply = await generateSMSReply({
@@ -159,15 +182,24 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         city: lead.city,
         niche: lead.niche,
         recommendedService: lead.recommended_service,
-        conversationThread: thread,
+        conversationHistory: structuredHistory,
         inboundMessage: inboundMsg.content,
       });
+      if (aiReplyRequestIdRef.current !== requestId) return;
       setAiReplyContent(reply);
     } catch (err: any) {
+      if (aiReplyRequestIdRef.current !== requestId) return;
       console.error('AI reply error:', err);
-      setAiReplyError('Failed to generate reply. Try again.');
+      const errMsg = err?.message ? String(err.message) : '';
+      setAiReplyError(
+        errMsg && errMsg !== 'Failed to generate reply.'
+          ? errMsg
+          : 'Failed to generate reply. Try again.'
+      );
     } finally {
-      setAiReplyLoading(false);
+      if (aiReplyRequestIdRef.current === requestId) {
+        setAiReplyLoading(false);
+      }
     }
   }
 
@@ -575,8 +607,11 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
             </div>
             <button
               onClick={() => {
+                aiReplyRequestIdRef.current += 1;
                 setAiReplyTarget(null);
                 setAiReplyContent('');
+                setAiReplyError(null);
+                setAiReplyLoading(false);
               }}
               className="text-slate-500 hover:text-white text-xs"
             >
@@ -596,7 +631,16 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
               <span>Sophia is drafting a reply...</span>
             </div>
           ) : aiReplyError ? (
-            <div className="text-xs text-rose-400">{aiReplyError}</div>
+            <div className="flex items-center justify-between gap-3 py-1">
+              <div className="text-xs text-rose-400">{aiReplyError}</div>
+              <button
+                onClick={() => generateAIReply(aiReplyTarget)}
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Try Again
+              </button>
+            </div>
           ) : aiReplyContent ? (
             <>
               <textarea
