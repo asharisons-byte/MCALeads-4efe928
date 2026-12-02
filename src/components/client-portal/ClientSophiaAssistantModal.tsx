@@ -8,7 +8,6 @@ import {
   FileText,
   Calendar,
   Layers,
-  ArrowRight,
 } from 'lucide-react';
 import { ClientPerformanceReport } from '../../types/clientPortal';
 import { askSophiaAboutReport } from '../../services/clientPortalService';
@@ -18,6 +17,7 @@ interface ClientSophiaAssistantModalProps {
   onClose: () => void;
   businessName: string;
   activeReport?: ClientPerformanceReport | null;
+  servicesCount?: number;
   onNavigateTab: (tab: string) => void;
 }
 
@@ -26,12 +26,13 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
   onClose,
   businessName,
   activeReport,
+  servicesCount = 0,
   onNavigateTab,
 }) => {
   const [messages, setMessages] = useState<Array<{ sender: 'sophia' | 'client'; text: string; time: string }>>([
     {
       sender: 'sophia',
-      text: `Hello! I'm Sophia, your AI Client Concierge at Marketing Charm Agency. I can explain your monthly performance reports, walk you through active deliverable milestones, or help you submit a request to our operations team. What would you like to explore today?`,
+      text: `Hello! I'm Sophia, your AI Client Concierge at Marketing Charm Agency. I can explain your published performance reports, walk you through active deliverable milestones, or help you submit a request to our operations team. What would you like to explore today?`,
       time: 'Just now',
     },
   ]);
@@ -73,36 +74,34 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
           },
         ]);
       } else {
-        // Safe general answer
-        setTimeout(() => {
-          let genericAnswer = `Thank you for asking! For ${businessName}, our primary focus is expanding your local service area coverage and driving emergency estimate inquiries. You can view all our completed work under the Deliverables tab or review verified metrics in the Reports tab.`;
-          const lower = textToSend.toLowerCase();
-          if (lower.includes('milestone') || lower.includes('work') || lower.includes('service')) {
-            genericAnswer = `We have 3 active service streams running for ${businessName}: Website SEO & Technical Optimization, Google Local Services Ads, and our Automated Review Engine. You can inspect exact stage completion in the Services tab!`;
-          } else if (lower.includes('request') || lower.includes('change') || lower.includes('update')) {
-            genericAnswer = `You can submit any website change, campaign adjustment, or general question anytime in the Requests tab. Our operations team routes and reviews requests within 1 business day.`;
-          } else if (lower.includes('meeting') || lower.includes('call') || lower.includes('schedule')) {
-            genericAnswer = `You have an upcoming Monthly Strategy Review scheduled with your account team. You can check the agenda and Google Meet link in the Meetings tab!`;
-          }
+        const lower = textToSend.toLowerCase();
+        let genericAnswer = `For ${businessName}, no performance report has been published yet. Once your account manager publishes your first report, I can analyze all of your metrics and trends here.`;
+        if (lower.includes('milestone') || lower.includes('work') || lower.includes('service')) {
+          genericAnswer =
+            servicesCount > 0
+              ? `You currently have ${servicesCount} active growth service${servicesCount === 1 ? '' : 's'} running for ${businessName}. Open the Services tab to view exact stage progress and upcoming milestones.`
+              : `No active services are configured yet for ${businessName}. Contact your account manager to finalize service enrollment.`;
+        } else if (lower.includes('request') || lower.includes('change') || lower.includes('update')) {
+          genericAnswer = `You can submit any website change, campaign adjustment, or general question anytime in the Requests tab. Our operations team routes and reviews requests within 1 business day.`;
+        } else if (lower.includes('meeting') || lower.includes('call') || lower.includes('schedule')) {
+          genericAnswer = `You can review scheduled sessions and request a strategy call directly in the Meetings tab.`;
+        }
 
-          setMessages((prev) => [
-            ...prev,
-            {
-              sender: 'sophia',
-              text: genericAnswer,
-              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            },
-          ]);
-          setIsLoading(false);
-        }, 1000);
-        return;
+        setMessages((prev) => [
+          ...prev,
+          {
+            sender: 'sophia',
+            text: genericAnswer,
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+        ]);
       }
-    } catch (e) {
+    } catch {
       setMessages((prev) => [
         ...prev,
         {
           sender: 'sophia',
-          text: `I apologize, but I am currently unable to retrieve additional details. Your assigned account manager at Marketing Charm Agency is notified and will follow up with you directly.`,
+          text: `I am currently unable to retrieve additional details. Your assigned account manager at Marketing Charm Agency is available to follow up directly.`,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -114,7 +113,6 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-mca-card dark:bg-slate-900 border border-white/10 dark:border-slate-800 rounded-xl shadow-2xl w-full max-w-2xl flex flex-col h-[640px] overflow-hidden">
-        {/* Header */}
         <div className="px-6 py-4 bg-gradient-to-r from-indigo-950 via-slate-900 to-purple-950 border-b border-indigo-900/50 flex items-center justify-between text-white">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-purple-300 shadow-inner">
@@ -140,20 +138,18 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
           </button>
         </div>
 
-        {/* Notice Banner */}
-        <div className="bg-indigo-950/50 dark:bg-indigo-950/40 px-6 py-2 border-b border-indigo-900/40 dark:border-indigo-900/40 flex items-center justify-between text-[11px] text-indigo-300 dark:text-indigo-300">
+        <div className="bg-indigo-950/50 px-6 py-2 border-b border-indigo-900/40 flex items-center justify-between text-[11px] text-indigo-300">
           <span className="flex items-center gap-1.5">
-            <Bot className="w-3.5 h-3.5 text-indigo-500" />
+            <Bot className="w-3.5 h-3.5 text-indigo-400" />
             Sophia operates strictly on your verified reports and active agency milestones.
           </span>
           {activeReport && (
-            <span className="font-semibold bg-indigo-950 dark:bg-indigo-900/60 px-2 py-0.5 rounded text-[10px]">
+            <span className="font-semibold bg-indigo-950 px-2 py-0.5 rounded text-[10px]">
               Context: {activeReport.period}
             </span>
           )}
         </div>
 
-        {/* Message Stream */}
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
           {messages.map((m, i) => (
             <div
@@ -169,7 +165,7 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
                 className={`max-w-[80%] rounded-xl px-4 py-3 text-xs leading-relaxed ${
                   m.sender === 'client'
                     ? 'bg-blue-600 text-white rounded-tr-none'
-                    : 'bg-mca-hover dark:bg-slate-800 text-slate-100 dark:text-slate-200 rounded-tl-none border border-white/10 dark:border-slate-700/80'
+                    : 'bg-mca-hover dark:bg-slate-800 text-slate-100 rounded-tl-none border border-white/10'
                 }`}
               >
                 <div className="whitespace-pre-wrap">{m.text}</div>
@@ -194,8 +190,7 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
           )}
         </div>
 
-        {/* Quick Prompts */}
-        <div className="px-6 py-2 bg-mca-void/40 dark:bg-slate-800/40 border-t border-white/5 dark:border-slate-800 flex items-center gap-2 overflow-x-auto">
+        <div className="px-6 py-2 bg-mca-void/40 dark:bg-slate-800/40 border-t border-white/5 flex items-center gap-2 overflow-x-auto">
           <span className="text-[11px] font-semibold text-slate-400 shrink-0 flex items-center gap-1">
             <HelpCircle className="w-3 h-3" /> Quick questions:
           </span>
@@ -203,15 +198,14 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
             <button
               key={idx}
               onClick={() => handleSend(prompt)}
-              className="text-[11px] px-2.5 py-1 rounded-full bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-slate-200 dark:text-slate-300 hover:border-indigo-400 dark:hover:border-indigo-500 whitespace-nowrap transition-colors"
+              className="text-[11px] px-2.5 py-1 rounded-full bg-mca-card dark:bg-slate-800 border border-white/10 text-slate-200 hover:border-indigo-400 whitespace-nowrap transition-colors"
             >
               {prompt}
             </button>
           ))}
         </div>
 
-        {/* Input Bar */}
-        <div className="p-4 bg-mca-card dark:bg-slate-900 border-t border-white/10 dark:border-slate-800 flex items-center gap-2">
+        <div className="p-4 bg-mca-card dark:bg-slate-900 border-t border-white/10 flex items-center gap-2">
           <input
             type="text"
             value={inputQuery}
@@ -220,20 +214,19 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
               if (e.key === 'Enter') handleSend();
             }}
             placeholder="Ask Sophia about your reports, rankings, or next steps..."
-            className="flex-1 bg-mca-void/40 dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-white dark:text-slate-100 text-xs rounded-xl px-4 py-3 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+            className="flex-1 bg-mca-void/40 dark:bg-slate-800 border border-white/10 text-white text-xs rounded-xl px-4 py-3 focus:outline-none focus:border-indigo-500"
           />
           <button
             onClick={() => handleSend()}
             disabled={!inputQuery.trim() || isLoading}
-            className="px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm"
+            className="px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors"
           >
             <span>Send</span>
             <Send className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* Quick Navigation Footer */}
-        <div className="px-6 py-2.5 bg-mca-hover/70 dark:bg-slate-950 text-[11px] text-slate-500 flex items-center justify-between border-t border-white/10 dark:border-slate-800">
+        <div className="px-6 py-2.5 bg-mca-hover/70 dark:bg-slate-950 text-[11px] text-slate-400 flex items-center justify-between border-t border-white/10">
           <span>Need direct action?</span>
           <div className="flex items-center gap-3">
             <button
@@ -241,7 +234,7 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
                 onClose();
                 onNavigateTab('reports');
               }}
-              className="hover:text-indigo-600 dark:hover:text-indigo-400 font-medium flex items-center gap-1"
+              className="hover:text-indigo-400 font-medium flex items-center gap-1"
             >
               <FileText className="w-3 h-3" /> All Reports
             </button>
@@ -250,7 +243,7 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
                 onClose();
                 onNavigateTab('requests');
               }}
-              className="hover:text-indigo-600 dark:hover:text-indigo-400 font-medium flex items-center gap-1"
+              className="hover:text-indigo-400 font-medium flex items-center gap-1"
             >
               <Layers className="w-3 h-3" /> Submit Request
             </button>
@@ -259,7 +252,7 @@ export const ClientSophiaAssistantModal: React.FC<ClientSophiaAssistantModalProp
                 onClose();
                 onNavigateTab('meetings');
               }}
-              className="hover:text-indigo-600 dark:hover:text-indigo-400 font-medium flex items-center gap-1"
+              className="hover:text-indigo-400 font-medium flex items-center gap-1"
             >
               <Calendar className="w-3 h-3" /> View Meetings
             </button>

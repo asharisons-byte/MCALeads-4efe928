@@ -7,11 +7,9 @@ import {
   RotateCcw,
   MessageSquare,
   Eye,
-  AlertCircle,
-  Filter,
   Send,
   X,
-  Sparkles,
+  Package,
 } from 'lucide-react';
 import { ClientDeliverable, ClientPortalUser } from '../../types/clientPortal';
 import {
@@ -23,12 +21,14 @@ import {
 interface ClientDeliverablesViewProps {
   deliverables: ClientDeliverable[];
   currentUser: ClientPortalUser;
+  businessName?: string;
   onRefresh: () => void;
 }
 
 export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
   deliverables,
   currentUser,
+  businessName,
   onRefresh,
 }) => {
   const [filterStatus, setFilterStatus] = useState<string>('All');
@@ -37,6 +37,18 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
   const [revisionNotes, setRevisionNotes] = useState('');
   const [showRevisionModal, setShowRevisionModal] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+
+  if (deliverables.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 text-center">
+        <Package className="w-12 h-12 text-slate-600 mb-3" />
+        <h3 className="text-white font-semibold mb-1">No Deliverables Yet</h3>
+        <p className="text-slate-400 text-sm max-w-sm">
+          Your first deliverables will appear here once your account manager uploads them.
+        </p>
+      </div>
+    );
+  }
 
   const filteredDeliverables = deliverables.filter((d) => {
     if (filterStatus === 'All') return true;
@@ -104,31 +116,31 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
     switch (status) {
       case 'Approved':
         return (
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/50 dark:bg-emerald-950/40 text-emerald-300 dark:text-emerald-400 border border-emerald-800/50 dark:border-emerald-800 flex items-center gap-1">
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/50 text-emerald-300 border border-emerald-800/50 flex items-center gap-1">
             <CheckCircle className="w-3 h-3" /> Approved
           </span>
         );
       case 'Ready for Review':
         return (
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/50 dark:bg-amber-950/40 text-amber-300 dark:text-amber-400 border border-amber-800/50 dark:border-amber-800 flex items-center gap-1 animate-pulse">
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/50 text-amber-300 border border-amber-800/50 flex items-center gap-1 animate-pulse">
             <Clock className="w-3 h-3" /> Ready for Review
           </span>
         );
       case 'Revision Requested':
         return (
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-950/50 dark:bg-purple-950/40 text-purple-300 dark:text-purple-400 border border-purple-800/50 dark:border-purple-800 flex items-center gap-1">
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-950/50 text-purple-300 border border-purple-800/50 flex items-center gap-1">
             <RotateCcw className="w-3 h-3" /> Revision Requested
           </span>
         );
       case 'Delivered':
         return (
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-950/50 dark:bg-blue-950/40 text-blue-300 dark:text-blue-400 border border-blue-800/50 dark:border-blue-800 flex items-center gap-1">
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-950/50 text-blue-300 border border-blue-800/50 flex items-center gap-1">
             <CheckCircle className="w-3 h-3" /> Delivered
           </span>
         );
       default:
         return (
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-mca-hover dark:bg-slate-800 text-slate-200 dark:text-slate-300 border border-white/10 dark:border-slate-700 flex items-center gap-1">
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-mca-hover text-slate-200 border border-white/10 flex items-center gap-1">
             <Clock className="w-3 h-3" /> In Progress
           </span>
         );
@@ -140,11 +152,11 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
       {/* Top Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-mca-card dark:bg-slate-900 p-6 rounded-xl border border-white/10 dark:border-slate-800 shadow-sm">
         <div>
-          <h2 className="text-xl font-bold text-white dark:text-white">
+          <h2 className="text-xl font-bold text-white">
             Client Deliverables Center
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Review completed work, download official creative blueprints, and submit sign-offs or revision notes.
+          <p className="text-xs text-slate-400 mt-1">
+            Review completed work{businessName ? ` for ${businessName}` : ''}, download official creative blueprints, and submit sign-offs or revision notes.
           </p>
         </div>
 
@@ -157,7 +169,7 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                 filterStatus === status
                   ? 'bg-blue-600 text-white shadow-sm'
-                  : 'bg-mca-hover dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-700 dark:hover:bg-slate-700'
+                  : 'bg-mca-hover dark:bg-slate-800 text-slate-400 hover:bg-slate-700'
               }`}
             >
               {status}
@@ -167,12 +179,12 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
       </div>
 
       {downloadNotice && (
-        <div className="p-4 rounded-xl bg-emerald-950/50 dark:bg-emerald-950/40 border border-emerald-800/50 dark:border-emerald-800 text-emerald-300 dark:text-emerald-300 text-xs flex items-center justify-between shadow-sm animate-fadeIn">
+        <div className="p-4 rounded-xl bg-emerald-950/50 border border-emerald-800/50 text-emerald-300 text-xs flex items-center justify-between shadow-sm animate-fadeIn">
           <span className="flex items-center gap-2">
-            <CheckCircle className="w-4 h-4 text-emerald-600" />
+            <CheckCircle className="w-4 h-4 text-emerald-500" />
             {downloadNotice}
           </span>
-          <button onClick={() => setDownloadNotice(null)} className="text-emerald-600">
+          <button onClick={() => setDownloadNotice(null)} className="text-emerald-400">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -183,24 +195,24 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
         {filteredDeliverables.map((del) => (
           <div
             key={del.deliverable_id}
-            className="bg-mca-card dark:bg-slate-900 rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm hover:border-indigo-800/50 dark:hover:border-indigo-900/60 transition-all flex flex-col justify-between space-y-4"
+            className="bg-mca-card dark:bg-slate-900 rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm hover:border-indigo-800/50 transition-all flex flex-col justify-between space-y-4"
           >
             <div>
               <div className="flex items-start justify-between gap-3 mb-2">
-                <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">
+                <span className="text-[11px] font-semibold text-indigo-400 uppercase tracking-wider">
                   {del.service_name}
                 </span>
                 {getStatusBadge(del.status)}
               </div>
 
-              <h3 className="text-base font-bold text-white dark:text-white leading-snug">
+              <h3 className="text-base font-bold text-white leading-snug">
                 {del.title}
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 leading-relaxed">
+              <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                 {del.summary}
               </p>
 
-              <div className="flex items-center gap-3 text-[11px] text-slate-400 dark:text-slate-500 mt-3 pt-3 border-t border-white/5 dark:border-slate-800">
+              <div className="flex items-center gap-3 text-[11px] text-slate-400 mt-3 pt-3 border-t border-white/5 dark:border-slate-800">
                 <span className="flex items-center gap-1 font-mono">
                   <FileText className="w-3.5 h-3.5" />
                   {del.file_type} ({del.file_size})
@@ -210,7 +222,7 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
                 {del.comments.length > 0 && (
                   <>
                     <span>•</span>
-                    <span className="flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                    <span className="flex items-center gap-1 text-slate-300">
                       <MessageSquare className="w-3 h-3 text-indigo-500" />
                       {del.comments.length} comment{del.comments.length > 1 ? 's' : ''}
                     </span>
@@ -219,26 +231,24 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               </div>
             </div>
 
-            {/* Action Bar */}
             <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/5 dark:border-slate-800/80">
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setSelectedDeliverable(del)}
-                  className="px-3 py-1.5 rounded-lg bg-mca-hover dark:bg-slate-800 hover:bg-slate-700 dark:hover:bg-slate-700 text-slate-200 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                  className="px-3 py-1.5 rounded-lg bg-mca-hover dark:bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
                 >
-                  <Eye className="w-3.5 h-3.5 text-slate-500" />
+                  <Eye className="w-3.5 h-3.5 text-slate-400" />
                   <span>View Details</span>
                 </button>
                 <button
                   onClick={() => handleDownload(del)}
-                  className="px-3 py-1.5 rounded-lg border border-white/10 dark:border-slate-700 hover:bg-mca-void/40 dark:hover:bg-slate-800 text-slate-200 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                  className="px-3 py-1.5 rounded-lg border border-white/10 dark:border-slate-700 hover:bg-mca-void/40 dark:hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
                 >
                   <Download className="w-3.5 h-3.5 text-indigo-500" />
                   <span>Download</span>
                 </button>
               </div>
 
-              {/* Review actions if ready */}
               {del.status === 'Ready for Review' && (
                 <div className="flex items-center gap-2">
                   <button
@@ -246,7 +256,7 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
                       setSelectedDeliverable(del);
                       setShowRevisionModal(true);
                     }}
-                    className="px-3 py-1.5 rounded-lg border border-purple-800/50 dark:border-purple-800 text-purple-300 dark:text-purple-300 hover:bg-purple-950/50 dark:hover:bg-purple-950/40 text-xs font-semibold transition-colors"
+                    className="px-3 py-1.5 rounded-lg border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold transition-colors"
                   >
                     Request Revision
                   </button>
@@ -262,54 +272,56 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
             </div>
           </div>
         ))}
+
+        {filteredDeliverables.length === 0 && (
+          <div className="col-span-full bg-mca-card dark:bg-slate-900 rounded-xl p-10 text-center border border-white/10 text-slate-400 text-xs">
+            No deliverables match the "{filterStatus}" filter.
+          </div>
+        )}
       </div>
 
       {/* Deliverable Details Modal */}
       {selectedDeliverable && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-mca-card dark:bg-slate-900 border border-white/10 dark:border-slate-800 rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
-            {/* Modal Header */}
             <div className="px-6 py-4 border-b border-white/10 dark:border-slate-800 flex items-start justify-between bg-mca-void/40 dark:bg-slate-800/50">
               <div>
                 <div className="flex items-center gap-2 mb-1">
-                  <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                  <span className="text-xs font-semibold text-indigo-400">
                     {selectedDeliverable.service_name}
                   </span>
                   <span>•</span>
                   {getStatusBadge(selectedDeliverable.status)}
                 </div>
-                <h3 className="text-base font-bold text-white dark:text-white">
+                <h3 className="text-base font-bold text-white">
                   {selectedDeliverable.title}
                 </h3>
               </div>
               <button
                 onClick={() => setSelectedDeliverable(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-200"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Modal Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-6">
-              {/* Summary */}
               <div>
                 <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">
                   Deliverable Summary
                 </h4>
-                <p className="text-xs text-slate-200 dark:text-slate-300 leading-relaxed bg-mca-void/40 dark:bg-slate-800/40 p-3.5 rounded-xl border border-white/10 dark:border-slate-700/60">
+                <p className="text-xs text-slate-200 leading-relaxed bg-mca-void/40 dark:bg-slate-800/40 p-3.5 rounded-xl border border-white/10 dark:border-slate-700/60">
                   {selectedDeliverable.summary}
                 </p>
               </div>
 
-              {/* File Specs & Download */}
               <div className="flex items-center justify-between p-4 rounded-xl border border-white/10 dark:border-slate-800 bg-mca-void/50 dark:bg-slate-800/30">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-indigo-950/50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-xl bg-indigo-950/50 text-indigo-400 flex items-center justify-center">
                     <FileText className="w-5 h-5" />
                   </div>
                   <div>
-                    <div className="text-xs font-bold text-white dark:text-white">
+                    <div className="text-xs font-bold text-white">
                       {selectedDeliverable.file_type}
                     </div>
                     <div className="text-[11px] text-slate-400">
@@ -326,7 +338,6 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
                 </button>
               </div>
 
-              {/* Comments Thread */}
               <div>
                 <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-1.5">
                   <MessageSquare className="w-3.5 h-3.5 text-indigo-500" />
@@ -339,19 +350,19 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
                       key={comment.id}
                       className={`p-3.5 rounded-xl text-xs ${
                         comment.author_role === 'Client'
-                          ? 'bg-indigo-950/50 dark:bg-indigo-950/30 border border-indigo-900/40 dark:border-indigo-900/40 ml-4'
-                          : 'bg-mca-hover dark:bg-slate-800/80 border border-white/10 dark:border-slate-700 mr-4'
+                          ? 'bg-indigo-950/50 border border-indigo-900/40 ml-4'
+                          : 'bg-mca-hover dark:bg-slate-800/80 border border-white/10 mr-4'
                       }`}
                     >
                       <div className="flex items-center justify-between mb-1">
-                        <span className="font-bold text-white dark:text-slate-100">
+                        <span className="font-bold text-white">
                           {comment.author_name} ({comment.author_role})
                         </span>
                         <span className="text-[10px] text-slate-400 font-mono">
                           {new Date(comment.timestamp).toLocaleDateString()}
                         </span>
                       </div>
-                      <p className="text-slate-200 dark:text-slate-300 leading-relaxed">
+                      <p className="text-slate-200 leading-relaxed">
                         {comment.message}
                       </p>
                     </div>
@@ -363,7 +374,6 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
                   )}
                 </div>
 
-                {/* Add Comment Input */}
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -387,12 +397,11 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               </div>
             </div>
 
-            {/* Modal Footer Review Controls */}
             {selectedDeliverable.status === 'Ready for Review' && (
-              <div className="p-4 border-t border-white/10 dark:border-slate-800 bg-mca-void/40 dark:bg-slate-800/40 flex items-center justify-end gap-3">
+              <div className="p-4 border-t border-white/10 dark:border-slate-800 bg-mca-void/40 flex items-center justify-end gap-3">
                 <button
                   onClick={() => setShowRevisionModal(true)}
-                  className="px-4 py-2 rounded-xl border border-purple-800/50 dark:border-purple-800 text-purple-300 dark:text-purple-300 hover:bg-purple-950/50 text-xs font-semibold"
+                  className="px-4 py-2 rounded-xl border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold"
                 >
                   Request Revision
                 </button>
@@ -413,11 +422,11 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
       {showRevisionModal && selectedDeliverable && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-mca-card dark:bg-slate-900 border border-white/10 dark:border-slate-800 rounded-xl shadow-2xl w-full max-w-lg p-6 space-y-4">
-            <h3 className="text-base font-bold text-white dark:text-white flex items-center gap-2">
-              <RotateCcw className="w-4 h-4 text-purple-600" />
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-purple-500" />
               Request Revision on Deliverable
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-400">
               Please specify the revisions or changes you would like our team to make on "
               {selectedDeliverable.title}".
             </p>
@@ -426,14 +435,14 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               rows={4}
               value={revisionNotes}
               onChange={(e) => setRevisionNotes(e.target.value)}
-              placeholder="Detail the adjustments required (e.g., update phone number, add Beaverton zip codes, refine headline copy)..."
+              placeholder="Detail the adjustments required (e.g., update contact number, refine headline copy, adjust section layout)..."
               className="w-full bg-mca-void/40 dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs rounded-xl p-3 focus:outline-none focus:border-indigo-500"
             />
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 onClick={() => setShowRevisionModal(false)}
-                className="px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-200"
+                className="px-3 py-2 text-xs font-semibold text-slate-400 hover:text-slate-200"
               >
                 Cancel
               </button>

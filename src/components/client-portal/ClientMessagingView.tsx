@@ -1,18 +1,13 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   MessageSquare,
   Send,
-  Paperclip,
-  Clock,
   ShieldCheck,
   CheckCheck,
-  Sparkles,
-  Filter,
-  User,
-  AlertTriangle,
+  CheckCircle,
 } from 'lucide-react';
 import { ClientMessage, ClientPortalUser, MessageCategory } from '../../types/clientPortal';
-import { sendClientMessage } from '../../services/clientPortalService';
+import { sendClientMessage, StoredClientMessage } from '../../services/clientPortalService';
 
 interface ClientMessagingViewProps {
   messages: ClientMessage[];
@@ -32,6 +27,12 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
   const [messageContent, setMessageContent] = useState('');
   const [messageSubject, setMessageSubject] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [sentNotice, setSentNotice] = useState(false);
+  const [localMessages, setLocalMessages] = useState<StoredClientMessage[]>(messages);
+
+  useEffect(() => {
+    setLocalMessages(messages);
+  }, [messages]);
 
   const categories: MessageCategory[] = [
     'General',
@@ -42,28 +43,26 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
     'Urgent',
   ];
 
-  const filteredMessages = messages.filter((m) => {
+  const filteredMessages = localMessages.filter((m) => {
     if (selectedCategory === 'All') return true;
     return m.category === selectedCategory;
   });
 
   const handleSend = () => {
-    if (!messageContent.trim()) return;
+    if (!messageContent.trim() || isSending) return;
 
     setIsSending(true);
-    sendClientMessage(
-      currentUser.client_id,
-      currentUser,
-      {
-        category: composerCategory,
-        subject: messageSubject || `${composerCategory} Inquiry`,
-        content: messageContent,
-      }
-    );
+    const created = sendClientMessage(currentUser.client_id, currentUser, {
+      category: composerCategory,
+      subject: messageSubject.trim() || `${composerCategory} Inquiry`,
+      content: messageContent.trim(),
+    });
 
+    setLocalMessages((prev) => [...prev, created]);
     setMessageContent('');
     setMessageSubject('');
     setIsSending(false);
+    setSentNotice(true);
     onRefresh();
   };
 
@@ -71,25 +70,25 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
     switch (cat) {
       case 'Urgent':
         return (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-950/50 dark:bg-rose-950/40 text-rose-300 dark:text-rose-400 border border-rose-800/50 dark:border-rose-800">
+          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-950/50 text-rose-300 border border-rose-800/50">
             Urgent
           </span>
         );
       case 'Strategy':
         return (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-950/50 dark:bg-purple-950/40 text-purple-300 dark:text-purple-400 border border-purple-800/50 dark:border-purple-800">
+          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-950/50 text-purple-300 border border-purple-800/50">
             Strategy
           </span>
         );
       case 'Billing':
         return (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/50 dark:bg-amber-950/40 text-amber-300 dark:text-amber-400 border border-amber-800/50 dark:border-amber-800">
+          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/50 text-amber-300 border border-amber-800/50">
             Billing
           </span>
         );
       default:
         return (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-950/50 dark:bg-indigo-950/40 text-indigo-300 dark:text-indigo-400 border border-indigo-800/50 dark:border-indigo-800">
+          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-950/50 text-indigo-300 border border-indigo-800/50">
             {cat}
           </span>
         );
@@ -102,15 +101,15 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-mca-card dark:bg-slate-900 p-6 rounded-xl border border-white/10 dark:border-slate-800 shadow-sm">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/50 dark:bg-emerald-950/40 text-emerald-300 dark:text-emerald-400 border border-emerald-800/50 dark:border-emerald-800 flex items-center gap-1.5">
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-950/50 text-emerald-300 border border-emerald-800/50 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5" />
               Direct Client Channel
             </span>
           </div>
-          <h2 className="text-xl font-bold text-white dark:text-white">
+          <h2 className="text-xl font-bold text-white">
             Client Communication Center
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          <p className="text-xs text-slate-400 mt-1">
             Direct communication between {businessName} and the Marketing Charm Agency account team.
           </p>
         </div>
@@ -122,7 +121,7 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
               selectedCategory === 'All'
                 ? 'bg-blue-600 text-white shadow-sm'
-                : 'bg-mca-hover dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-700'
+                : 'bg-mca-hover dark:bg-slate-800 text-slate-400 hover:bg-slate-700'
             }`}
           >
             All
@@ -134,7 +133,7 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                 selectedCategory === cat
                   ? 'bg-blue-600 text-white shadow-sm'
-                  : 'bg-mca-hover dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-700'
+                  : 'bg-mca-hover dark:bg-slate-800 text-slate-400 hover:bg-slate-700'
               }`}
             >
               {cat}
@@ -142,6 +141,15 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
           ))}
         </div>
       </div>
+
+      {sentNotice && (
+        <div className="p-4 rounded-xl bg-emerald-950/50 border border-emerald-800/60 text-emerald-200 text-xs flex items-center gap-2.5">
+          <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>
+            Your message has been sent. Your account manager typically responds within 1 business day.
+          </span>
+        </div>
+      )}
 
       {/* Messages Thread Container */}
       <div className="bg-mca-card dark:bg-slate-900 rounded-xl border border-white/10 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col h-[520px]">
@@ -164,7 +172,7 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
                   className={`max-w-[78%] rounded-xl p-4 text-xs space-y-2 leading-relaxed ${
                     isClient
                       ? 'bg-blue-600 text-white rounded-tr-none shadow-sm'
-                      : 'bg-mca-hover dark:bg-slate-800 text-slate-100 dark:text-slate-200 rounded-tl-none border border-white/10 dark:border-slate-700/60'
+                      : 'bg-mca-hover dark:bg-slate-800 text-slate-100 rounded-tl-none border border-white/10'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-3 border-b border-black/10 dark:border-white/10 pb-1.5">
@@ -173,7 +181,7 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
                     </span>
                     <div className="flex items-center gap-2">
                       {getCategoryBadge(msg.category)}
-                      <span className="text-[10px] opacity-75 font-mono">
+                      <span className="text-[10px] opacity-80 font-mono">
                         {new Date(msg.created_at).toLocaleTimeString([], {
                           hour: '2-digit',
                           minute: '2-digit',
@@ -189,10 +197,17 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
                   )}
 
                   <p className="whitespace-pre-wrap">{msg.content}</p>
+
+                  {isClient && (
+                    <div className="flex items-center justify-end gap-1 text-[10px] text-blue-100/90 pt-1">
+                      <CheckCheck className="w-3 h-3" />
+                      <span>Sent</span>
+                    </div>
+                  )}
                 </div>
 
                 {isClient && (
-                  <div className="w-8 h-8 rounded-full bg-slate-700 dark:bg-slate-700 flex items-center justify-center text-slate-200 dark:text-slate-200 text-xs font-bold shrink-0 mt-1">
+                  <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center text-slate-200 text-xs font-bold shrink-0 mt-1">
                     {currentUser.name.charAt(0)}
                   </div>
                 )}
@@ -201,9 +216,12 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
           })}
 
           {filteredMessages.length === 0 && (
-            <div className="text-center py-12 text-slate-400">
-              <MessageSquare className="w-10 h-10 mx-auto mb-2 opacity-50" />
-              <p className="text-xs">No messages found in this category.</p>
+            <div className="flex flex-col items-center justify-center h-full text-center text-slate-400">
+              <MessageSquare className="w-10 h-10 mb-2 opacity-50" />
+              <p className="text-sm font-semibold text-slate-200">No messages yet</p>
+              <p className="text-xs text-slate-400 mt-1 max-w-xs">
+                Send a message below to start a direct conversation with your Marketing Charm Agency account manager.
+              </p>
             </div>
           )}
         </div>
@@ -211,12 +229,12 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
         {/* Message Composer */}
         <div className="p-4 bg-mca-void/40 dark:bg-slate-850 border-t border-white/10 dark:border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-slate-500">
+            <div className="flex items-center gap-1.5 text-xs text-slate-400">
               <span className="font-semibold">Category:</span>
               <select
                 value={composerCategory}
                 onChange={(e) => setComposerCategory(e.target.value as MessageCategory)}
-                className="bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs font-semibold rounded-lg px-2.5 py-1 text-slate-100 dark:text-slate-200 focus:outline-none"
+                className="bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs font-semibold rounded-lg px-2.5 py-1 text-slate-100 focus:outline-none"
               >
                 {categories.map((c) => (
                   <option key={c} value={c}>
@@ -231,7 +249,7 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
               value={messageSubject}
               onChange={(e) => setMessageSubject(e.target.value)}
               placeholder="Subject (optional)..."
-              className="flex-1 bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs rounded-lg px-3 py-1 focus:outline-none"
+              className="flex-1 bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs rounded-lg px-3 py-1 text-white focus:outline-none"
             />
           </div>
 
@@ -245,8 +263,8 @@ export const ClientMessagingView: React.FC<ClientMessagingViewProps> = ({
                   handleSend();
                 }
               }}
-              placeholder={`Write your message to the agency account team... (Ctrl+Enter to send)`}
-              className="flex-1 bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs rounded-xl p-3 focus:outline-none focus:border-indigo-500 leading-relaxed"
+              placeholder="Write your message to the agency account team... (Ctrl+Enter to send)"
+              className="flex-1 bg-mca-card dark:bg-slate-800 border border-white/10 dark:border-slate-700 text-xs rounded-xl p-3 text-white focus:outline-none focus:border-indigo-500 leading-relaxed"
             />
 
             <button

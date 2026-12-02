@@ -1,21 +1,16 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
-  Lock,
   Mail,
   ArrowRight,
-  Sparkles,
-  Building2,
+  Lock,
   CheckCircle,
-  HelpCircle,
-  Key,
+  AlertCircle,
 } from 'lucide-react';
-import { ClientPortalSession, ClientPortalUser } from '../../types/clientPortal';
+import { ClientPortalUser } from '../../types/clientPortal';
 import {
-  getClientUsers,
-  seedClientPortalData,
-  createClientPortalSession,
-  isClientPortalAccessDisabled,
+  loginClientPortal,
+  consumeInviteTokenLogin,
 } from '../../services/clientPortalService';
 
 interface ClientLoginViewProps {
@@ -27,93 +22,65 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
   onLoginSuccess,
   onExitToAgencySuite,
 }) => {
-  const [email, setEmail] = useState('dave@westcoastplumbing.com');
-  const [demoClient, setDemoClient] = useState('west_coast_plumbing');
+  const [email, setEmail] = useState('');
+  const [pin, setPin] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [tokenStatus, setTokenStatus] = useState<string | null>(null);
 
-  const demoAccounts = [
-    {
-      id: 'west_coast_plumbing',
-      name: 'Dave Miller',
-      businessName: 'West Coast Plumbing Experts',
-      email: 'dave@westcoastplumbing.com',
-      role: 'Client Owner',
-      desc: 'Owner access • Full approval & team management privileges',
-    },
-    {
-      id: 'apex_roofing',
-      name: 'Sarah Jenkins',
-      businessName: 'Apex Roofing & Restoration',
-      email: 'sarah@apexroofing.com',
-      role: 'Client Admin',
-      desc: 'Admin access • Campaign review & deliverables sign-off',
-    },
-    {
-      id: 'cascade_hvac',
-      name: 'Michael Chang',
-      businessName: 'Cascade Heating & Air',
-      email: 'michael@cascadehvac.com',
-      role: 'Client Member',
-      desc: 'Team member access • Read reports & submit requests',
-    },
-  ];
+  // Check URL params for ?token= on mount and auto-authenticate matching invite record
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const inviteToken = params.get('token');
+    if (!inviteToken) return;
 
-  const handleLogin = (selectedEmail?: string, selectedClientId?: string) => {
     setIsLoading(true);
+    setTokenStatus('Verifying your secure invitation link...');
     setErrorMessage(null);
 
-    const targetEmail = (selectedEmail || email).trim().toLowerCase();
-    const targetClientId = selectedClientId || demoClient;
+    const result = consumeInviteTokenLogin(inviteToken);
+    // Clean token query param from URL without reloading
+    try {
+      const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+    } catch {
+      // Ignore history errors in restricted frames
+    }
 
-    // Check if client portal access has been disabled by agency operations
-    if (isClientPortalAccessDisabled(targetClientId)) {
-      setIsLoading(false);
+    if (result.success && result.user) {
+      onLoginSuccess(result.user);
+    } else {
+      setTokenStatus(null);
       setErrorMessage(
-        'Portal access for this organization has been temporarily suspended by Marketing Charm Agency Operations. Please contact your dedicated account lead.'
+        result.error ||
+          'This invite link is invalid or expired. Contact Marketing Charm Agency for a new link.'
       );
+      setIsLoading(false);
+    }
+  }, [onLoginSuccess]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail) {
+      setErrorMessage('Please enter your authorized email address.');
       return;
     }
 
-    setTimeout(() => {
-      // Ensure data is seeded
-      seedClientPortalData();
+    setIsLoading(true);
+    setErrorMessage(null);
 
-      const users = getClientUsers(targetClientId);
-      let matchedUser = users.find((u) => u.email.toLowerCase() === targetEmail);
-
-      // If logging in with demo account, fall back to owner or create user
-      if (!matchedUser && users.length > 0) {
-        matchedUser = users[0];
-      }
-
-      if (matchedUser) {
-        createClientPortalSession(matchedUser);
-        onLoginSuccess(matchedUser);
-      } else {
-        // Fallback demo user
-        const fallbackUser: ClientPortalUser = {
-          user_id: 'usr_demo',
-          client_id: targetClientId,
-          email: targetEmail,
-          name: 'Dave Miller',
-          role: 'Client Owner',
-          title: 'Managing Principal',
-          status: 'Active',
-          created_at: new Date().toISOString(),
-          notification_preferences: {
-            email_notifications: true,
-            portal_notifications: true,
-            report_notifications: true,
-            approval_notifications: true,
-            service_updates: true,
-          },
-        };
-        createClientPortalSession(fallbackUser);
-        onLoginSuccess(fallbackUser);
-      }
+    const result = loginClientPortal(trimmedEmail, pin);
+    if (result.success && result.session) {
+      onLoginSuccess(result.session.user);
+    } else {
+      setErrorMessage(
+        result.error ||
+          "Your account isn't set up yet. Contact Marketing Charm Agency to request access."
+      );
       setIsLoading(false);
-    }, 600);
+    }
   };
 
   return (
@@ -155,67 +122,25 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
             </div>
             <h2 className="text-xl font-bold text-white">Client Portal Sign-In</h2>
             <p className="text-xs text-slate-400 max-w-xs mx-auto">
-              Secure, isolated client access for campaign tracking, approvals, and monthly reports.
+              Enter your authorized work email to access campaign reports, deliverables, approvals, and agency messaging.
             </p>
           </div>
 
-          {errorMessage && (
-            <div className="p-3 bg-rose-950/40 border border-rose-800/80 rounded-xl text-rose-300 text-xs">
-              {errorMessage}
+          {tokenStatus && (
+            <div className="p-3 bg-indigo-950/50 border border-indigo-700/60 rounded-xl text-indigo-200 text-xs flex items-center gap-2">
+              <CheckCircle className="w-4 h-4 text-indigo-400 shrink-0" />
+              <span>{tokenStatus}</span>
             </div>
           )}
 
-          {/* Quick 1-Click Demo Profiles */}
-          <div className="space-y-2">
-            <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-              Select Client Organization (1-Click Demo):
-            </label>
-            <div className="space-y-2">
-              {demoAccounts.map((acc) => (
-                <button
-                  key={acc.id}
-                  onClick={() => {
-                    setEmail(acc.email);
-                    setDemoClient(acc.id);
-                    handleLogin(acc.email, acc.id);
-                  }}
-                  className={`w-full p-3.5 rounded-xl border text-left transition-all flex items-start justify-between group ${
-                    demoClient === acc.id
-                      ? 'bg-indigo-950/40 border-indigo-500/60'
-                      : 'bg-slate-850/60 border-slate-800 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-white group-hover:text-indigo-300 transition-colors">
-                        {acc.businessName}
-                      </span>
-                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-indigo-300 font-mono">
-                        {acc.role}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-400">{acc.desc}</p>
-                  </div>
-                  <ArrowRight className="w-4 h-4 text-slate-500 group-hover:text-indigo-400 group-hover:translate-x-0.5 transition-all mt-1" />
-                </button>
-              ))}
+          {errorMessage && (
+            <div className="p-3.5 bg-rose-950/40 border border-rose-800/80 rounded-xl text-rose-200 text-xs flex items-start gap-2.5 leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{errorMessage}</span>
             </div>
-          </div>
+          )}
 
-          <div className="relative flex items-center justify-center my-4">
-            <div className="border-t border-slate-800 w-full"></div>
-            <span className="bg-slate-900 px-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider absolute">
-              Or Sign In With Email
-            </span>
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleLogin();
-            }}
-            className="space-y-4"
-          >
+          <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                 Authorized Client Email
@@ -233,16 +158,32 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
               </div>
             </div>
 
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                Access PIN / Password <span className="text-slate-500 font-normal">(if set for your account)</span>
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="password"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  placeholder="Optional unless PIN is enabled"
+                  className="w-full pl-10 pr-4 py-2.5 bg-slate-800/80 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || !email.trim()}
               className="w-full py-3 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-indigo-600/20 transition-all flex items-center justify-center gap-2"
             >
               {isLoading ? (
                 <span>Authenticating Secure Session...</span>
               ) : (
                 <>
-                  <span>Enter Client Portal</span>
+                  <span>Request Access</span>
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}
@@ -264,7 +205,7 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
 
       {/* Footer */}
       <footer className="w-full max-w-5xl mx-auto text-center py-4 text-[11px] text-slate-500">
-        Marketing Charm Agency White-Label Client Experience Platform • Powered by Google Gemini AI
+        Marketing Charm Agency Client Experience Platform
       </footer>
     </div>
   );

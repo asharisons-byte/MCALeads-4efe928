@@ -20,11 +20,13 @@ import {
   ApprovalHistoryEntry,
   DeliverableComment,
 } from '../types/clientPortal';
+import { Client } from '../types';
 import { getClients, saveClients } from './conversionService.js';
 import { addActivity } from './leadService.js';
 
 // Storage Keys
 const USERS_KEY = 'mca_client_portal_users_v1';
+const ORGS_KEY = 'mca_client_portal_orgs_v1';
 const REQUESTS_KEY = 'mca_client_portal_requests_v1';
 const APPROVALS_KEY = 'mca_client_portal_approvals_v1';
 const DOCUMENTS_KEY = 'mca_client_portal_documents_v1';
@@ -40,960 +42,524 @@ const BILLING_KEY = 'mca_client_portal_billing_v1';
 const INVITATIONS_KEY = 'mca_client_portal_invitations_v1';
 const NOTIFICATIONS_KEY = 'mca_client_portal_notifications_v1';
 const SESSION_KEY = 'mca_client_portal_session_v1';
+const CURRENT_SESSION_KEY = 'mca_client_portal_current_session_v1';
+const ACCESS_DISABLED_KEY = 'mca_client_portal_disabled_clients_v1';
+const PROD_MIGRATION_KEY = 'mca_client_portal_prod_clean_v1';
+
+const SESSION_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// Extended local interfaces keeping src/types/clientPortal.ts strictly untouched
+export interface PortalOrganizationRecord {
+  client_id: string;
+  business_name: string;
+  owner_name: string;
+  owner_email: string;
+  phone?: string;
+  address?: string;
+  website?: string;
+  industry?: string;
+  services: string[];
+  monthly_retainer: number;
+  status: 'Active' | 'Onboarding' | 'Suspended';
+  created_at: string;
+}
+
+export type StoredPortalUser = ClientPortalUser & {
+  invite_token?: string | null;
+  pin_hash?: string;
+};
+
+export type StoredPortalSession = ClientPortalSession & {
+  expires_at?: string;
+  user: StoredPortalUser;
+};
+
+export type StoredClientMessage = ClientMessage & {
+  thread_id?: string;
+  is_read?: boolean;
+};
 
 // Helper storage functions
 function getStored<T>(key: string, fallback: T): T {
   try {
+    if (typeof localStorage === 'undefined') return fallback;
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
     return JSON.parse(raw);
-  } catch (e) {
+  } catch {
     return fallback;
   }
 }
 
 function setStored<T>(key: string, data: T): void {
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(key, JSON.stringify(data));
   } catch (e) {
     console.error(`Failed to store ${key}:`, e);
   }
 }
 
+function removeStored(key: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(key);
+  } catch (e) {
+    console.error(`Failed to remove ${key}:`, e);
+  }
+}
+
+// One-time non-destructive removal of legacy hardcoded prototype demo seed records
+const LEGACY_DEMO_CLIENT_IDS = new Set([
+  'cli_west_coast',
+  'west_coast_plumbing',
+  'cli_apex_roofing',
+  'apex_roofing',
+  'cli_cascade_hvac',
+  'cascade_hvac',
+]);
+
+const LEGACY_DEMO_USER_IDS = new Set(['usr_dave_01', 'usr_sarah_02', 'usr_demo']);
+const LEGACY_DEMO_USER_EMAILS = new Set([
+  'dave@westcoastplumbing.com',
+  'sarah@westcoastplumbing.com',
+  'sarah@apexroofing.com',
+  'michael@cascadehvac.com',
+]);
+
+function purgeLegacyPrototypeSeeds(): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  if (localStorage.getItem(PROD_MIGRATION_KEY)) return;
+
+  try {
+    const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+    if (users.length > 0) {
+      setStored(
+        USERS_KEY,
+        users.filter(
+          (u) =>
+            !LEGACY_DEMO_USER_IDS.has(u.user_id) &&
+            !LEGACY_DEMO_USER_EMAILS.has((u.email || '').toLowerCase()) &&
+            !LEGACY_DEMO_CLIENT_IDS.has(u.client_id)
+        )
+      );
+    }
+
+    const filterByClient = <T extends { client_id?: string }>(key: string) => {
+      const list = getStored<T[]>(key, []);
+      if (list.length > 0) {
+        setStored(
+          key,
+          list.filter((item) => !item.client_id || !LEGACY_DEMO_CLIENT_IDS.has(item.client_id))
+        );
+      }
+    };
+
+    filterByClient(SERVICES_KEY);
+    filterByClient(DELIVERABLES_KEY);
+    filterByClient(REPORTS_KEY);
+    filterByClient(APPROVALS_KEY);
+    filterByClient(REQUESTS_KEY);
+    filterByClient(DOCUMENTS_KEY);
+    filterByClient(MESSAGES_KEY);
+    filterByClient(ONBOARDING_KEY);
+    filterByClient(ACCESS_KEY);
+    filterByClient(MEETINGS_KEY);
+    filterByClient(BILLING_KEY);
+    filterByClient(ACTIVITIES_KEY);
+    filterByClient(NOTIFICATIONS_KEY);
+    filterByClient(INVITATIONS_KEY);
+
+    const activeSess = getStored<StoredPortalSession | null>(SESSION_KEY, null);
+    if (
+      activeSess &&
+      (LEGACY_DEMO_CLIENT_IDS.has(activeSess.user?.client_id) ||
+        LEGACY_DEMO_USER_IDS.has(activeSess.user?.user_id))
+    ) {
+      removeStored(SESSION_KEY);
+      removeStored(CURRENT_SESSION_KEY);
+    }
+
+    localStorage.setItem(PROD_MIGRATION_KEY, new Date().toISOString());
+  } catch (e) {
+    console.warn('Legacy demo cleanup skipped:', e);
+  }
+}
+
+if (typeof window !== 'undefined') {
+  purgeLegacyPrototypeSeeds();
+}
+
 // ==========================================================
-// 1. DATA SEEDING & INITIALIZATION
+// 1. PIN ENCODING & ORGANIZATION REGISTRY
 // ==========================================================
 
+export function encodeClientPin(pin: string): string {
+  const trimmed = pin.trim();
+  if (!trimmed) return '';
+  try {
+    return btoa(unescape(encodeURIComponent(trimmed)));
+  } catch {
+    return btoa(trimmed);
+  }
+}
+
+export function verifyClientPin(pin: string, pinHash?: string): boolean {
+  if (!pinHash) return true;
+  if (!pin.trim()) return false;
+  return encodeClientPin(pin) === pinHash;
+}
+
+export function getPortalOrganizations(): PortalOrganizationRecord[] {
+  const storedOrgs = getStored<PortalOrganizationRecord[]>(ORGS_KEY, []);
+  const crmClients = getClients();
+
+  const merged = new Map<string, PortalOrganizationRecord>();
+
+  crmClients.forEach((c) => {
+    if (LEGACY_DEMO_CLIENT_IDS.has(c.client_id)) return;
+    merged.set(c.client_id, {
+      client_id: c.client_id,
+      business_name: c.business_name,
+      owner_name: c.primary_contact?.name || 'Client Owner',
+      owner_email: c.primary_contact?.email || '',
+      phone: c.primary_contact?.phone || '',
+      services: Array.isArray(c.services) ? c.services : [],
+      monthly_retainer: Number(c.actual_mrr) || 0,
+      status: c.status === 'Onboarding' ? 'Onboarding' : 'Active',
+      created_at: c.created_at || new Date().toISOString(),
+    });
+  });
+
+  storedOrgs.forEach((org) => {
+    if (LEGACY_DEMO_CLIENT_IDS.has(org.client_id)) return;
+    const existing = merged.get(org.client_id);
+    merged.set(org.client_id, {
+      ...(existing || {}),
+      ...org,
+    });
+  });
+
+  return Array.from(merged.values());
+}
+
+export function getClientOrganizationDetails(clientId: string): PortalOrganizationRecord | null {
+  const orgs = getPortalOrganizations();
+  return orgs.find((o) => o.client_id === clientId) || null;
+}
+
 export function getClientOrganizationName(clientId: string): string {
-  const clients = getClients();
-  const found = clients.find((c) => c.client_id === clientId);
-  if (found) return found.business_name;
-  if (clientId === 'cli_west_coast' || clientId === 'west_coast_plumbing') return 'West Coast Plumbing & Rooter';
-  if (clientId === 'cli_apex_roofing' || clientId === 'apex_roofing') return 'Apex Roofing & Restoration';
-  if (clientId === 'cli_cascade_hvac' || clientId === 'cascade_hvac') return 'Cascade Heating & Air';
-  return 'West Coast Plumbing & Rooter';
+  const org = getClientOrganizationDetails(clientId);
+  if (org?.business_name) return org.business_name;
+
+  const invs = getStored<ClientInvitation[]>(INVITATIONS_KEY, []);
+  const inv = invs.find((i) => i.client_id === clientId);
+  if (inv?.client_business_name) return inv.client_business_name;
+
+  return 'Client Portal';
+}
+
+// Retained as non-seeding no-op so existing callers stay compatible without injecting demo data
+export function initClientPortalData(): void {
+  purgeLegacyPrototypeSeeds();
 }
 
 export const seedClientPortalData = initClientPortalData;
 
-export function initClientPortalData(): void {
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
-  if (users.length > 0) return; // already initialized
+export function createPortalClientAccount(input: {
+  business_name: string;
+  owner_name: string;
+  owner_email: string;
+  phone?: string;
+  address?: string;
+  website?: string;
+  industry?: string;
+  services: string[];
+  monthly_retainer: number;
+  pin?: string;
+}): {
+  client: PortalOrganizationRecord;
+  user: StoredPortalUser;
+  invite_token: string;
+  invite_url: string;
+} {
+  const cleanBiz = input.business_name.trim();
+  const cleanOwner = input.owner_name.trim();
+  const cleanEmail = input.owner_email.trim().toLowerCase();
+  const cleanServices = (input.services || []).filter(Boolean);
+  const retainer = Number(input.monthly_retainer) || 0;
+  const nowIso = new Date().toISOString();
 
-  // Synchronize with existing clients or create defaults
-  const existingClients = getClients();
-  const primaryClientId = existingClients[0]?.client_id || 'cli_west_coast';
-  const primaryBizName = existingClients[0]?.business_name || 'West Coast Plumbing & Rooter';
+  const clientId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const inviteToken =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-  // Seed Users
-  const defaultUsers: ClientPortalUser[] = [
-    {
-      user_id: 'usr_dave_01',
-      client_id: primaryClientId,
-      name: 'Dave Martinez',
-      email: 'dave@westcoastplumbing.com',
-      role: 'Client Owner',
-      status: 'Active',
-      title: 'President & Founder',
-      phone: '(503) 555-0149',
-      last_login: new Date(Date.now() - 3600000).toISOString(),
-      created_at: new Date(Date.now() - 60 * 86400000).toISOString(),
-      notification_preferences: {
-        email_notifications: true,
-        portal_notifications: true,
-        report_notifications: true,
-        approval_notifications: true,
-        service_updates: true,
-      },
-    },
-    {
-      user_id: 'usr_sarah_02',
-      client_id: primaryClientId,
-      name: 'Sarah Jenkins',
-      email: 'sarah@westcoastplumbing.com',
-      role: 'Client Admin',
-      status: 'Active',
-      title: 'Operations Director',
-      phone: '(503) 555-0150',
-      last_login: new Date(Date.now() - 86400000).toISOString(),
-      created_at: new Date(Date.now() - 45 * 86400000).toISOString(),
-      notification_preferences: {
-        email_notifications: true,
-        portal_notifications: true,
-        report_notifications: true,
-        approval_notifications: true,
-        service_updates: false,
-      },
-    },
-    {
-      user_id: 'usr_mike_03',
-      client_id: primaryClientId,
-      name: 'Mike Ross',
-      email: 'operations@westcoastplumbing.com',
-      role: 'Client Member',
-      status: 'Active',
-      title: 'Dispatch Lead',
-      phone: '(503) 555-0151',
-      last_login: new Date(Date.now() - 3 * 86400000).toISOString(),
-      created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
-      notification_preferences: {
-        email_notifications: false,
-        portal_notifications: true,
-        report_notifications: false,
-        approval_notifications: false,
-        service_updates: false,
-      },
-    },
-    // Second organization user
-    {
-      user_id: 'usr_robert_04',
-      client_id: 'cli_apex_roofing',
-      name: 'Robert Vance',
-      email: 'robert@apexroofingsolar.com',
-      role: 'Client Owner',
-      status: 'Active',
-      title: 'Managing Partner',
-      phone: '(503) 555-0199',
-      last_login: new Date(Date.now() - 2 * 86400000).toISOString(),
-      created_at: new Date(Date.now() - 20 * 86400000).toISOString(),
-      notification_preferences: {
-        email_notifications: true,
-        portal_notifications: true,
-        report_notifications: true,
-        approval_notifications: true,
-        service_updates: true,
-      },
-    },
-  ];
-  setStored(USERS_KEY, defaultUsers);
-
-  // Seed Active Services Progress (Client-Friendly only)
-  const defaultServices: ClientServiceProgress[] = [
-    {
-      service_id: 'srv_prog_01',
-      client_id: primaryClientId,
-      service_name: 'Website SEO & Technical Optimization',
-      category: 'Organic Search & Speed',
-      status: 'Active',
-      current_stage: 'Local Keyword Dominance & Schema Expansion',
-      progress_pct: 75,
-      completed_milestones: [
-        {
-          title: 'Technical Infrastructure Audit & Speed Remediation',
-          completed: true,
-          date: '2026-07-28',
-          description: 'Resolved mobile latency and achieved green Core Web Vitals on high-intent service landing pages.',
-        },
-        {
-          title: 'Google Business Profile Optimization & Citation Sync',
-          completed: true,
-          date: '2026-08-10',
-          description: 'Updated primary categories, uploaded verified geo-tagged work photos, and synchronized 40+ local business directories.',
-        },
-      ],
-      upcoming_milestones: [
-        {
-          title: 'Sub-Service Landing Pages Launch (Beaverton & Hillsboro)',
-          completed: false,
-          date: '2026-09-18',
-          description: 'Publishing dedicated localized pages for emergency water line repair and trenchless piping.',
-        },
-        {
-          title: 'Quarterly Search Engine Authority & Backlink Review',
-          completed: false,
-          date: '2026-09-30',
-          description: 'Auditing high-authority trade associations and regional contractor directories.',
-        },
-      ],
-      latest_update: 'Organic search inquiries increased +34% month-over-month. Top 3 Google Map Pack achieved for emergency plumbing queries.',
-      agency_notes_for_client: 'All primary technical blockers are resolved. Our focus this month is expanding localized coverage to capture evening and weekend calls.',
-      updated_at: new Date().toISOString(),
-    },
-    {
-      service_id: 'srv_prog_02',
-      client_id: primaryClientId,
-      service_name: 'Google Local Services Ads (LSA) & Paid Search',
-      category: 'Paid Acquisition',
-      status: 'Active',
-      current_stage: 'High-Ticket Job Bidding & Negative Keyword Filtering',
-      progress_pct: 85,
-      completed_milestones: [
-        {
-          title: 'Google Guaranteed Verification & License Review',
-          completed: true,
-          date: '2026-08-02',
-          description: 'Verified active CCB contractor license and background verification for Google Guaranteed badge.',
-        },
-        {
-          title: 'Negative Keyword Shielding',
-          completed: true,
-          date: '2026-08-15',
-          description: 'Filtered low-intent and DIY search queries to preserve ad budget strictly for emergency repiping and water heaters.',
-        },
-      ],
-      upcoming_milestones: [
-        {
-          title: 'Call Tracking & Dispute Optimization',
-          completed: false,
-          date: '2026-09-22',
-          description: 'Auditing recorded inbound calls to dispute unqualified inquiries with Google support for credit.',
-        },
-      ],
-      latest_update: 'Delivered 38 direct inbound estimate calls in August at an average cost per qualified lead of $48.20.',
-      agency_notes_for_client: 'Ad spend is pacing efficiently. The emergency callout extension is capturing prime evening conversions.',
-      updated_at: new Date().toISOString(),
-    },
-    {
-      service_id: 'srv_prog_03',
-      client_id: primaryClientId,
-      service_name: 'Reputation & Automated Review Acquisition',
-      category: 'Reputation & Trust',
-      status: 'Active',
-      current_stage: 'Automated Post-Job SMS Review Sequences',
-      progress_pct: 90,
-      completed_milestones: [
-        {
-          title: 'Instant Post-Service Review Request SMS Engine',
-          completed: true,
-          date: '2026-08-05',
-          description: 'Integrated direct 5-star review link sending triggered when technicians complete job estimates.',
-        },
-        {
-          title: 'Negative Feedback Intercept Mechanism',
-          completed: true,
-          date: '2026-08-18',
-          description: 'Routes any feedback below 4 stars directly to management before public posting.',
-        },
-      ],
-      upcoming_milestones: [
-        {
-          title: 'Review Showcase Widget on Website Homepage',
-          completed: false,
-          date: '2026-09-25',
-          description: 'Embedding verified live Google Reviews directly on the quote request page.',
-        },
-      ],
-      latest_update: 'Acquired 19 new 5-star Google Reviews this month, bringing overall business rating to 4.9 stars across 142 reviews.',
-      agency_notes_for_client: 'Your review momentum is outperforming 3 nearest competitors, which directly reinforces Google Map Pack rankings.',
-      updated_at: new Date().toISOString(),
-    },
-  ];
-  setStored(SERVICES_KEY, defaultServices);
-
-  // Seed Deliverables
-  const defaultDeliverables: ClientDeliverable[] = [
-    {
-      deliverable_id: 'del_01',
-      client_id: primaryClientId,
-      title: 'Q3 Technical SEO Audit & Core Web Vitals Report',
-      service_name: 'Website SEO',
-      status: 'Approved',
-      date: '2026-08-12',
-      file_type: 'PDF Document',
-      file_size: '3.8 MB',
-      file_url: '#',
-      summary: 'Detailed performance breakdown highlighting speed improvements and schema markup enhancements applied to your site.',
-      comments: [
-        {
-          id: 'c1',
-          author_name: 'Sophia (Marketing Charm Agency)',
-          author_role: 'Agency',
-          message: 'All mobile speed fixes have been confirmed live in Google Search Console.',
-          timestamp: '2026-08-12T14:30:00Z',
-        },
-        {
-          id: 'c2',
-          author_name: 'Dave Martinez',
-          author_role: 'Client',
-          message: 'Page speed is noticeably faster on mobile phones. Approved.',
-          timestamp: '2026-08-13T09:15:00Z',
-        },
-      ],
-    },
-    {
-      deliverable_id: 'del_02',
-      client_id: primaryClientId,
-      title: 'Localized Landing Pages Blueprint & Conversion Wireframes',
-      service_name: 'Website SEO',
-      status: 'Ready for Review',
-      date: '2026-09-04',
-      file_type: 'Design Blueprint',
-      file_size: '5.2 MB',
-      file_url: '#',
-      summary: 'Wireframes and copy drafts for dedicated service area pages targeting Beaverton, Hillsboro, and Lake Oswego.',
-      comments: [
-        {
-          id: 'c3',
-          author_name: 'Account Lead (Marketing Charm Agency)',
-          author_role: 'Agency',
-          message: 'Please review the proposed copy and confirm the list of local emergency zip codes we should feature.',
-          timestamp: '2026-09-04T16:00:00Z',
-        },
-      ],
-    },
-    {
-      deliverable_id: 'del_03',
-      client_id: primaryClientId,
-      title: 'Google Map Pack Geogrid Baseline Ranking Report',
-      service_name: 'Local Search & GMB',
-      status: 'Delivered',
-      date: '2026-08-20',
-      file_type: 'Interactive Map PDF',
-      file_size: '4.1 MB',
-      file_url: '#',
-      summary: 'Heatmap visualization showing your Google Maps rankings for "emergency plumber" across a 15-mile service radius.',
-      comments: [],
-    },
-    {
-      deliverable_id: 'del_04',
-      client_id: primaryClientId,
-      title: 'Autumn Emergency Freeze Prevention Ad Creatives',
-      service_name: 'Google Ads & Meta',
-      status: 'In Progress',
-      date: '2026-09-15',
-      file_type: 'Creative Assets Bundle',
-      file_size: '12.4 MB',
-      file_url: '#',
-      summary: 'Ad copy and banner variations prepared for seasonal pipe burst and winter prep campaigns.',
-      comments: [],
-    },
-  ];
-  setStored(DELIVERABLES_KEY, defaultDeliverables);
-
-  // Seed Performance Reports
-  const defaultReports: ClientPerformanceReport[] = [
-    {
-      report_id: 'rep_august_2026',
-      client_id: primaryClientId,
-      title: 'August 2026 Comprehensive Digital Growth Report',
-      report_type: 'Monthly Report',
-      period: 'August 2026',
-      created_at: '2026-09-01T08:00:00Z',
-      status: 'Published',
-      executive_summary:
-        'August was a standout month for West Coast Plumbing & Rooter. Organic Google Maps visibility expanded by +26.5%, driving a 42.3% surge in qualified inbound estimate inquiries. Technical PageSpeed remediation resolved mobile drop-offs, cutting bounce rates by nearly half.',
-      highlights: [
-        'Total Inbound Calls Generated: 112 direct telephone estimates (up from 81 in July)',
-        'Captured Rank #2 on Google Maps for "emergency plumber near me" in core service radius',
-        'Acquired 19 verified 5-star Google Reviews with zero negative escalations',
-        'Website mobile loading speed improved from 4.8s down to 1.4s',
-      ],
-      work_completed: [
-        'Implemented custom LocalBusiness Schema markup across all service pages',
-        'Optimized Google Business Profile categories, service radius, and photo assets',
-        'Launched automated SMS review collection sequences for completed service calls',
-        'Refined Google Local Services Ads bid strategy and negative keyword filters',
-      ],
-      metrics: {
-        impressions: { value: 42850, change_pct: 28.4 },
-        website_traffic: { value: 3420, change_pct: 34.1 },
-        qualified_inquiries: { value: 148, change_pct: 42.3 },
-        calls_generated: { value: 112, change_pct: 38.2 },
-        google_maps_views: { value: 18900, change_pct: 26.5 },
-        avg_search_position: { value: 3.2, change_pct: -1.8 },
-      },
-      insights: [
-        'Evening searches (between 5 PM and 9 PM) generated 32% of all emergency inquiries, validating the need for extended 24/7 call forwarding.',
-        'Sewer line replacement and trenchless repiping showed the highest inquiry-to-closed estimate ratio ($4,200 avg ticket).',
-      ],
-      challenges: [
-        'Competition in neighboring Hillsboro increased ad cost per click by 6% on broad keywords, which we mitigated using exact-match emergency terms.',
-      ],
-      recommendations: [
-        'Launch dedicated service area landing pages for Beaverton and Hillsboro to increase organic lead volume without raising paid ad spend.',
-        'Implement an on-site financing calculator for high-ticket repiping and sewer replacements.',
-      ],
-      next_month_plan: [
-        'Publish Beaverton & Hillsboro localized landing pages',
-        'Deploy review showcase widget on website header',
-        'Launch Autumn pipe freeze campaign creatives ahead of cold weather',
-      ],
-    },
-    {
-      report_id: 'rep_july_2026',
-      client_id: primaryClientId,
-      title: 'July 2026 Performance & Foundation Review',
-      report_type: 'Monthly Report',
-      period: 'July 2026',
-      created_at: '2026-08-01T08:00:00Z',
-      status: 'Published',
-      executive_summary:
-        'July established the digital foundation for West Coast Plumbing & Rooter. We initiated technical optimization, claimed local citation profiles, and restructured Google Ads campaigns for maximum local relevancy.',
-      highlights: [
-        'Initial technical audit completed and mobile latency bottlenecks resolved',
-        '81 direct estimate phone calls tracked across channels',
-        'Google Guaranteed LSA badge approved and activated',
-      ],
-      work_completed: [
-        'Core Web Vitals remediation',
-        'Directory citation cleanup and address synchronization',
-        'Google LSA setup and license verification',
-      ],
-      metrics: {
-        impressions: { value: 33370, change_pct: 15.2 },
-        website_traffic: { value: 2550, change_pct: 18.0 },
-        qualified_inquiries: { value: 104, change_pct: 21.0 },
-        calls_generated: { value: 81, change_pct: 19.5 },
-        google_maps_views: { value: 14920, change_pct: 14.8 },
-        avg_search_position: { value: 5.0, change_pct: -0.6 },
-      },
-      insights: ['Mobile searchers represent 78% of all emergency repair inquiries.'],
-      challenges: ['Previous agency left fragmented directory listings under duplicate addresses.'],
-      recommendations: ['Accelerate review collection to match top 3 local competitors.'],
-      next_month_plan: ['Launch automated post-job review request system.'],
-    },
-  ];
-  setStored(REPORTS_KEY, defaultReports);
-
-  // Seed Approvals
-  const defaultApprovals: ClientApproval[] = [
-    {
-      approval_id: 'appr_01',
-      client_id: primaryClientId,
-      title: 'Approve Localized Landing Pages Blueprint & Beaverton Service Radius',
-      category: 'Website Changes',
-      description:
-        'We have designed high-converting service area landing pages targeting Beaverton and Hillsboro homeowners. These pages highlight emergency water line repairs and trenchless sewer replacements.',
-      supporting_info: 'Deliverable Blueprint #DEL-02 attached. Estimated turnaround upon approval: 4 business days.',
-      status: 'Pending',
-      requested_at: new Date(Date.now() - 86400000).toISOString(),
-      history: [
-        {
-          action: 'Requested',
-          timestamp: new Date(Date.now() - 86400000).toISOString(),
-          user_name: 'Sophia (Marketing Charm Agency)',
-          user_role: 'Agency Lead',
-          note: 'Submitted for client review following technical wireframe completion.',
-        },
-      ],
-    },
-    {
-      approval_id: 'appr_02',
-      client_id: primaryClientId,
-      title: 'Seasonal Budget Allocation Adjustment for Autumn Freeze Campaign',
-      category: 'Budget Recommendations',
-      description:
-        'Recommendation to shift $300 of monthly ad spend from general drain cleaning into emergency freeze prevention and pipe insulation ahead of temperature drops.',
-      supporting_info: 'Total monthly retainer and overall advertising spend remains unchanged; this optimizes keyword allocation only.',
-      status: 'Pending',
-      requested_at: new Date(Date.now() - 2 * 86400000).toISOString(),
-      history: [
-        {
-          action: 'Requested',
-          timestamp: new Date(Date.now() - 2 * 86400000).toISOString(),
-          user_name: 'Aria (Paid Ads Specialist)',
-          user_role: 'Agency Strategist',
-          note: 'Seasonal optimization recommendation submitted.',
-        },
-      ],
-    },
-    {
-      approval_id: 'appr_03',
-      client_id: primaryClientId,
-      title: 'Deploy Automated Post-Service SMS Review Request Funnel',
-      category: 'Marketing Strategy',
-      description:
-        'Automation that dispatches a polite 5-star Google Review invite via text message 30 minutes after dispatch marks an estimate complete.',
-      supporting_info: 'Includes 1-click Google Maps review link with automatic negative feedback intercept.',
-      status: 'Approved',
-      requested_at: '2026-08-03T10:00:00Z',
-      responded_at: '2026-08-04T11:20:00Z',
-      responded_by: {
-        user_id: 'usr_dave_01',
-        name: 'Dave Martinez',
-        email: 'dave@westcoastplumbing.com',
-      },
-      client_feedback: 'Looks good. Let us roll this out to all field technicians.',
-      history: [
-        {
-          action: 'Requested',
-          timestamp: '2026-08-03T10:00:00Z',
-          user_name: 'Sophia (Marketing Charm Agency)',
-          user_role: 'Agency Lead',
-        },
-        {
-          action: 'Viewed',
-          timestamp: '2026-08-04T09:12:00Z',
-          user_name: 'Dave Martinez',
-          user_role: 'Client Owner',
-        },
-        {
-          action: 'Approved',
-          timestamp: '2026-08-04T11:20:00Z',
-          user_name: 'Dave Martinez',
-          user_role: 'Client Owner',
-          note: 'Approved for field deployment.',
-        },
-      ],
-    },
-  ];
-  setStored(APPROVALS_KEY, defaultApprovals);
-
-  // Seed Client Requests
-  const defaultRequests: ClientRequest[] = [
-    {
-      request_id: 'req_01',
-      client_id: primaryClientId,
-      submitted_by: {
-        user_id: 'usr_sarah_02',
-        name: 'Sarah Jenkins',
-        email: 'sarah@westcoastplumbing.com',
-        role: 'Operations Director',
-      },
-      category: 'Website Change',
-      subject: 'Update Weekend Emergency Callout Phone Number',
-      description:
-        'We have shifted our weekend emergency call routing to a dedicated answering service line at (503) 555-0199. Please update the click-to-call buttons across the website.',
-      priority: 'High',
-      status: 'In Progress',
-      internal_task_id: 'task_op_081',
-      agency_response: 'Update is currently staged on staging server. Testing click-to-call tracking before pushing live today.',
-      response_date: new Date(Date.now() - 12 * 3600000).toISOString(),
-      created_at: new Date(Date.now() - 36 * 3600000).toISOString(),
-      updated_at: new Date(Date.now() - 12 * 3600000).toISOString(),
-    },
-    {
-      request_id: 'req_02',
-      client_id: primaryClientId,
-      submitted_by: {
-        user_id: 'usr_dave_01',
-        name: 'Dave Martinez',
-        email: 'dave@westcoastplumbing.com',
-        role: 'Client Owner',
-      },
-      category: 'Marketing Request',
-      subject: 'Request Water Heater Financing Banner on Homepage',
-      description:
-        'We partnered with Synchrony for 0% 12-month financing on tankless water heater installations. Can we feature this prominently on the home page hero?',
-      priority: 'Medium',
-      status: 'Under Review',
-      internal_task_id: 'task_op_082',
-      agency_response: 'Wireframing a modern badge and banner for the homepage hero section that matches your brand colors.',
-      response_date: new Date(Date.now() - 4 * 3600000).toISOString(),
-      created_at: new Date(Date.now() - 18 * 3600000).toISOString(),
-      updated_at: new Date(Date.now() - 4 * 3600000).toISOString(),
-    },
-  ];
-  setStored(REQUESTS_KEY, defaultRequests);
-
-  // Seed Shared Documents
-  const defaultDocuments: SharedDocument[] = [
-    {
-      document_id: 'doc_01',
-      client_id: primaryClientId,
-      title: 'August 2026 Executive Performance Report.pdf',
-      category: 'Reports',
-      visibility: 'Share with Client',
-      file_type: 'pdf',
-      file_size: '2.6 MB',
-      file_url: '#',
-      description: 'Official monthly performance digest with Google Maps and organic rank audit.',
-      shared_at: '2026-09-01T09:00:00Z',
-      shared_by: 'Sophia (AI Sales & Client Rep)',
-      download_count: 3,
-      last_viewed_at: new Date(Date.now() - 86400000).toISOString(),
-    },
-    {
-      document_id: 'doc_02',
-      client_id: primaryClientId,
-      title: 'Technical Infrastructure & Schema Architecture Audit.pdf',
-      category: 'Audit Documents',
-      visibility: 'Share with Client',
-      file_type: 'pdf',
-      file_size: '4.1 MB',
-      file_url: '#',
-      description: 'Full technical diagnostic documenting Core Web Vitals remediation and schema validation.',
-      shared_at: '2026-07-30T14:00:00Z',
-      shared_by: 'MCA Technical Operations',
-      download_count: 5,
-      last_viewed_at: '2026-08-15T11:00:00Z',
-    },
-    {
-      document_id: 'doc_03',
-      client_id: primaryClientId,
-      title: 'Marketing Charm Agency Client Retainer Agreement.pdf',
-      category: 'Contracts',
-      visibility: 'Share with Client',
-      file_type: 'pdf',
-      file_size: '1.2 MB',
-      file_url: '#',
-      description: 'Signed digital growth agreement and service level terms.',
-      shared_at: '2026-07-15T10:00:00Z',
-      shared_by: 'Marketing Charm Agency Legal',
-      download_count: 2,
-    },
-    {
-      document_id: 'doc_04',
-      client_id: primaryClientId,
-      title: 'Q4 Local Domination & Multi-Channel Strategy Blueprint.pdf',
-      category: 'Strategy Documents',
-      visibility: 'Share with Client',
-      file_type: 'pdf',
-      file_size: '5.8 MB',
-      file_url: '#',
-      description: 'Strategic roadmap for service area expansion and winter emergency campaign rollout.',
-      shared_at: '2026-08-25T16:00:00Z',
-      shared_by: 'Sophia (AI Strategy Director)',
-      download_count: 4,
-      last_viewed_at: new Date(Date.now() - 2 * 86400000).toISOString(),
-    },
-  ];
-  setStored(DOCUMENTS_KEY, defaultDocuments);
-
-  // Seed Client Messages (Strictly separate from internal notes!)
-  const defaultMessages: ClientMessage[] = [
-    {
-      message_id: 'msg_01',
-      client_id: primaryClientId,
-      sender_type: 'agency',
-      sender_name: 'Sophia (Marketing Charm Agency)',
-      sender_email: 'sophia@marketingcharmagency.com',
-      sender_role: 'AI Client Concierge & Acquisition Lead',
-      category: 'General',
-      subject: 'Welcome to your MCA Client Portal!',
-      content:
-        'Hi Dave and Sarah, welcome to your dedicated Marketing Charm Agency Client Portal! Here you can monitor live service milestones, download monthly performance reports, submit change requests, and review pending creative approvals.',
-      read_by_client: true,
-      read_by_agency: true,
-      created_at: new Date(Date.now() - 14 * 86400000).toISOString(),
-    },
-    {
-      message_id: 'msg_02',
-      client_id: primaryClientId,
-      sender_type: 'client',
-      sender_name: 'Dave Martinez',
-      sender_email: 'dave@westcoastplumbing.com',
-      sender_role: 'Client Owner',
-      category: 'Service Question',
-      subject: 'Question on call volume spike',
-      content:
-        'Hey Sophia, we noticed a sharp increase in emergency water heater inquiries over the weekend. Are those coming primarily from the Google Maps listing or the new Local Services Ads?',
-      read_by_client: true,
-      read_by_agency: true,
-      created_at: new Date(Date.now() - 3 * 86400000).toISOString(),
-    },
-    {
-      message_id: 'msg_03',
-      client_id: primaryClientId,
-      sender_type: 'agency',
-      sender_name: 'Sophia (Marketing Charm Agency)',
-      sender_email: 'sophia@marketingcharmagency.com',
-      sender_role: 'AI Client Concierge & Acquisition Lead',
-      category: 'Service Question',
-      subject: 'Re: Question on call volume spike',
-      content:
-        'Great observation Dave! 68% of the weekend calls were driven directly by your Google Business Profile, which ranked #2 for "emergency water heater repair Portland". The remaining 32% came through your Google Guaranteed LSA placement. Both channels are converting at peak efficiency.',
-      read_by_client: true,
-      read_by_agency: true,
-      created_at: new Date(Date.now() - 2 * 86400000).toISOString(),
-    },
-  ];
-  setStored(MESSAGES_KEY, defaultMessages);
-
-  // Seed Onboarding Progress
-  const defaultOnboarding: ClientOnboardingProgress = {
-    client_id: primaryClientId,
-    current_step: 4,
-    total_steps: 6,
-    steps: [
-      {
-        id: 'onb_01',
-        title: 'Complete Business Information',
-        description: 'Verify primary business address, licensing details, and operating hours.',
-        completed: true,
-        action_label: 'Verified',
-        category: 'Business Profile',
-      },
-      {
-        id: 'onb_02',
-        title: 'Confirm Primary Communication Contacts',
-        description: 'Establish dispatch and billing notification recipients.',
-        completed: true,
-        action_label: 'Confirmed',
-        category: 'Contacts',
-      },
-      {
-        id: 'onb_03',
-        title: 'Provide Brand Assets & High-Res Work Photos',
-        description: 'Upload logo files, truck wrap photos, and team imagery for local ads.',
-        completed: true,
-        action_label: 'Assets Received',
-        category: 'Brand',
-      },
-      {
-        id: 'onb_04',
-        title: 'Review Service Details & Priority Offerings',
-        description: 'Target margin analysis for water heaters, trenchless sewer, and repiping.',
-        completed: true,
-        action_label: 'Target Scope Confirmed',
-        category: 'Strategy',
-      },
-      {
-        id: 'onb_05',
-        title: 'Review Access Requirements (GBP, Analytics, Ads)',
-        description: 'Grant delegated manager access following safe access instructions (no password sharing).',
-        completed: false,
-        action_label: 'Access In Progress',
-        category: 'Technical Access',
-      },
-      {
-        id: 'onb_06',
-        title: 'Schedule Official Strategy Kickoff Call',
-        description: 'Join your 30-minute growth kickoff with your dedicated account lead.',
-        completed: false,
-        action_label: 'Schedule Session',
-        category: 'Kickoff',
-      },
-    ],
+  const orgRecord: PortalOrganizationRecord = {
+    client_id: clientId,
+    business_name: cleanBiz,
+    owner_name: cleanOwner,
+    owner_email: cleanEmail,
+    phone: input.phone?.trim() || '',
+    address: input.address?.trim() || '',
+    website: input.website?.trim() || '',
+    industry: input.industry?.trim() || '',
+    services: cleanServices,
+    monthly_retainer: retainer,
+    status: 'Active',
+    created_at: nowIso,
   };
-  setStored(ONBOARDING_KEY, defaultOnboarding);
 
-  // Seed Access Requests (Never asks for client passwords!)
-  const defaultAccess: ClientAccessRequest[] = [
-    {
-      access_id: 'acc_01',
-      client_id: primaryClientId,
-      platform: 'Google Business Profile',
-      required: true,
-      why_needed: 'Enables our team to update service hours, upload verified work photos, and optimize local map categories.',
-      instructions: [
-        'Open business.google.com and sign in with your primary Google account.',
-        'Navigate to "Business Profile Settings" → "Managers" → "Add Manager".',
-        'Enter our agency delegate email: access@marketingcharmagency.com.',
-        'Select the role: "Manager" (You remain the Primary Owner). Click Invite.',
-      ],
-      status: 'Granted & Verified',
-      verified_at: '2026-07-26T15:00:00Z',
-    },
-    {
-      access_id: 'acc_02',
-      client_id: primaryClientId,
-      platform: 'Google Search Console',
-      required: true,
-      why_needed: 'Allows monitoring of organic search impressions, keyword queries, and technical crawl health.',
-      instructions: [
-        'Open search.google.com/search-console.',
-        'Select your domain property.',
-        'Go to "Settings" → "Users and Permissions" → "Add User".',
-        'Enter: access@marketingcharmagency.com and set permission to "Full".',
-      ],
-      status: 'Granted & Verified',
-      verified_at: '2026-07-27T11:00:00Z',
-    },
-    {
-      access_id: 'acc_03',
-      client_id: primaryClientId,
-      platform: 'Google Analytics',
-      required: true,
-      why_needed: 'Required to measure website traffic, conversion funnels, and phone call attribution.',
-      instructions: [
-        'Open analytics.google.com and go to Admin (bottom left gear icon).',
-        'Click "Property Access Management" → "+" → "Add Users".',
-        'Add: access@marketingcharmagency.com with "Editor" permissions.',
-      ],
-      status: 'Granted & Verified',
-      verified_at: '2026-07-27T11:30:00Z',
-    },
-    {
-      access_id: 'acc_04',
-      client_id: primaryClientId,
-      platform: 'Website CMS',
-      required: true,
-      why_needed: 'Necessary to publish localized landing pages, optimize page load speed, and add schema tags.',
-      instructions: [
-        'Log in to your WordPress or Webflow administration dashboard.',
-        'Go to "Users" → "Add New".',
-        'Create a dedicated account for webmaster@marketingcharmagency.com with "Administrator" role.',
-        'Do NOT email us your personal password; use the automated invite generator.',
-      ],
-      status: 'Pending Client Access',
-    },
-    {
-      access_id: 'acc_05',
-      client_id: primaryClientId,
-      platform: 'Google Ads',
-      required: true,
-      why_needed: 'Allows us to link your account to our Agency Manager (MCC) for Local Services Ads.',
-      instructions: [
-        'Provide your 10-digit Google Ads Customer ID (shown in top right of ads.google.com).',
-        'Our team will send a link request from Marketing Charm Agency MCC.',
-        'Accept the link request under "Tools & Settings" → "Access and Security" → "Managers".',
-      ],
-      status: 'Granted & Verified',
-      verified_at: '2026-08-01T09:00:00Z',
-    },
-  ];
-  setStored(ACCESS_KEY, defaultAccess);
+  const existingOrgs = getStored<PortalOrganizationRecord[]>(ORGS_KEY, []);
+  existingOrgs.unshift(orgRecord);
+  setStored(ORGS_KEY, existingOrgs);
 
-  // Seed Meetings
-  const defaultMeetings: ClientMeeting[] = [
-    {
-      meeting_id: 'meet_01',
-      client_id: primaryClientId,
-      title: 'September Digital Growth Review & Campaign Strategy',
-      meeting_type: 'Monthly Strategy Review',
-      scheduled_for: new Date(Date.now() + 24 * 3600000).toISOString(),
-      duration_minutes: 30,
-      status: 'Upcoming',
-      host_name: 'Sophia & Agency Account Lead',
-      attendees: ['Dave Martinez', 'Sarah Jenkins', 'Sophia (AI Rep)', 'Marcus Vance (Senior Strategist)'],
-      meeting_link: 'https://meet.google.com/mca-growth-westcoast',
-      meeting_notes: 'Agenda: 1. August Performance Review. 2. Beaverton & Hillsboro landing pages approval. 3. Autumn emergency pipe burst campaign preparation.',
-      action_items: [
-        'Review localized landing page blueprints prior to call',
-        'Confirm weekend emergency call forwarding number',
-      ],
+  // Sync with conversion CRM clients list so Hub, Billing, and Services agree
+  const crmClients = getClients();
+  const newCrmClient: Client = {
+    client_id: clientId,
+    original_lead_id: '',
+    business_name: cleanBiz,
+    primary_contact: {
+      name: cleanOwner,
+      phone: input.phone?.trim() || '',
+      email: cleanEmail,
+      role: 'Client Owner',
     },
-    {
-      meeting_id: 'meet_02',
-      client_id: primaryClientId,
-      title: 'Official Client Onboarding & Technical Scoping',
-      meeting_type: 'Kickoff Session',
-      scheduled_for: '2026-07-25T17:00:00Z',
-      duration_minutes: 45,
-      status: 'Completed',
-      host_name: 'Agency Account Lead',
-      attendees: ['Dave Martinez', 'Sarah Jenkins'],
-      meeting_notes: 'Kickoff confirmed. Target focus established on high-ticket sewer and water heater jobs.',
-      action_items: ['Complete access delegation for Google Business Profile', 'Deliver brand logo assets'],
+    services: cleanServices,
+    actual_mrr: retainer,
+    setup_fee: 0,
+    contract_start_date: nowIso.slice(0, 10),
+    contract_length: 'Month-to-Month',
+    status: 'Active',
+    created_at: nowIso,
+    handoff_brief: {
+      business_information: cleanBiz,
+      primary_contacts: `${cleanOwner} (${cleanEmail})`,
+      services_purchased: cleanServices,
+      pain_points: [],
+      audit_summary: '',
+      sales_conversation_summary: '',
+      promises_made: [],
+      objections_resolved: [],
+      pricing: {
+        actual_mrr: retainer,
+        setup_fee: 0,
+        contract: 'Month-to-Month',
+      },
+      contract_information: `Active monthly retainer of $${retainer.toLocaleString()}/mo`,
+      recommended_onboarding_steps: [],
     },
-  ];
-  setStored(MEETINGS_KEY, defaultMeetings);
+    onboarding_checklist: [],
+  };
+  saveClients([newCrmClient, ...crmClients]);
 
-  // Seed Billing Info (Client-Safe: No internal profit margins!)
-  const defaultBilling: ClientBillingInfo = {
-    client_id: primaryClientId,
-    current_plan: 'Full-Funnel Local Domination Retainer',
-    monthly_retainer: 2400,
+  // Create primary Client Owner user with invite_token & optional btoa PIN hash
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  const newUser: StoredPortalUser = {
+    user_id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    client_id: clientId,
+    name: cleanOwner,
+    email: cleanEmail,
+    role: 'Client Owner',
+    status: 'Active',
+    title: 'Owner / Primary Contact',
+    phone: input.phone?.trim() || undefined,
+    created_at: nowIso,
+    invite_token: inviteToken,
+    ...(input.pin?.trim() ? { pin_hash: encodeClientPin(input.pin) } : {}),
+    notification_preferences: {
+      email_notifications: true,
+      portal_notifications: true,
+      report_notifications: true,
+      approval_notifications: true,
+      service_updates: true,
+    },
+  };
+  users.push(newUser);
+  setStored(USERS_KEY, users);
+
+  // Initialize selected retainer services cleanly
+  if (cleanServices.length > 0) {
+    const allServices = getStored<ClientServiceProgress[]>(SERVICES_KEY, []);
+    const createdServices: ClientServiceProgress[] = cleanServices.map((srvName, idx) => ({
+      service_id: `srv_${clientId}_${idx}_${Date.now()}`,
+      client_id: clientId,
+      service_name: srvName,
+      category: 'Agency Retainer Service',
+      status: 'Active',
+      current_stage: 'Active Implementation',
+      progress_pct: 15,
+      completed_milestones: [
+        {
+          title: 'Portal Account Provisioned',
+          completed: true,
+          date: nowIso.slice(0, 10),
+          description: `Activated ${srvName} workspace for ${cleanBiz}.`,
+        },
+      ],
+      upcoming_milestones: [
+        {
+          title: 'Baseline Performance Benchmark',
+          completed: false,
+          date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+          description: 'Establish initial KPI benchmarks and campaign deliverables.',
+        },
+      ],
+      latest_update: `${srvName} has been provisioned and assigned to your Marketing Charm Agency account team.`,
+      agency_notes_for_client: 'Account onboarding and initial campaign preparation underway.',
+      updated_at: nowIso,
+    }));
+    setStored(SERVICES_KEY, [...createdServices, ...allServices]);
+  }
+
+  // Initialize Billing Info cleanly without fake paid invoices
+  const allBilling = getStored<ClientBillingInfo[]>(BILLING_KEY, []);
+  const newBilling: ClientBillingInfo = {
+    client_id: clientId,
+    current_plan:
+      cleanServices.length > 0 ? `${cleanServices.length} Active Retainer Services` : 'Custom Agency Plan',
+    monthly_retainer: retainer,
     payment_status: 'Current - In Good Standing',
-    next_billing_date: '2026-10-01',
-    invoices: [
-      {
-        invoice_number: 'INV-2026-0822',
-        date: '2026-09-01',
-        amount: 2400,
-        status: 'Paid',
-        service_period: 'September 1, 2026 - September 30, 2026',
-        download_label: 'Download Invoice PDF',
-      },
-      {
-        invoice_number: 'INV-2026-0711',
-        date: '2026-08-01',
-        amount: 2400,
-        status: 'Paid',
-        service_period: 'August 1, 2026 - August 31, 2026',
-        download_label: 'Download Invoice PDF',
-      },
-      {
-        invoice_number: 'INV-2026-0601',
-        date: '2026-07-15',
-        amount: 2900, // Retainer + Setup
-        status: 'Paid',
-        service_period: 'July 15, 2026 - August 14, 2026 (Includes Onboarding Setup)',
-        download_label: 'Download Invoice PDF',
-      },
-    ],
+    next_billing_date: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+    invoices: [],
   };
-  setStored(BILLING_KEY, defaultBilling);
+  setStored(BILLING_KEY, [newBilling, ...allBilling.filter((b) => b.client_id !== clientId)]);
 
-  // Seed Notifications
-  const defaultNotifications: ClientPortalNotification[] = [
-    {
-      notification_id: 'notif_01',
-      client_id: primaryClientId,
-      title: 'August Growth Report Ready',
-      message: 'Your August 2026 performance report is published. Inbound inquiries increased +42.3%!',
-      type: 'report',
-      read: false,
-      created_at: new Date(Date.now() - 3600000).toISOString(),
-      link_tab: 'reports',
-    },
-    {
-      notification_id: 'notif_02',
-      client_id: primaryClientId,
-      title: 'Approval Required: Landing Pages Blueprint',
-      message: 'New localized Beaverton & Hillsboro landing pages require client approval before deployment.',
-      type: 'approval',
-      read: false,
-      created_at: new Date(Date.now() - 18 * 3600000).toISOString(),
-      link_tab: 'approvals',
-    },
-    {
-      notification_id: 'notif_03',
-      client_id: primaryClientId,
-      title: 'Upcoming Strategy Review Tomorrow',
-      message: 'Monthly Strategy Review with Sophia and account team scheduled for tomorrow at 2:00 PM.',
-      type: 'meeting',
-      read: true,
-      created_at: new Date(Date.now() - 24 * 3600000).toISOString(),
-      link_tab: 'meetings',
-    },
-  ];
-  setStored(NOTIFICATIONS_KEY, defaultNotifications);
+  // Record onboarding initialization
+  logClientPortalActivity({
+    client_id: clientId,
+    user_id: 'agency_admin',
+    user_name: 'Marketing Charm Agency',
+    activity_type: 'Approval Submitted',
+    resource_type: 'auth',
+    resource_id: newUser.user_id,
+    details: `Provisioned portal access for ${cleanBiz} (${cleanEmail})`,
+  });
 
-  // Seed initial invitations
-  const defaultInvitations: ClientInvitation[] = [
-    {
-      invitation_id: 'inv_01',
-      client_id: primaryClientId,
-      client_business_name: primaryBizName,
-      email: 'accounting@westcoastplumbing.com',
-      name: 'Jessica Vance',
-      role: 'Client Admin',
-      token: 'tok_mca_inv_782910',
-      status: 'Pending',
-      created_at: new Date(Date.now() - 2 * 86400000).toISOString(),
-      expires_at: new Date(Date.now() + 5 * 86400000).toISOString(),
-    },
-  ];
-  setStored(INVITATIONS_KEY, defaultInvitations);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const inviteUrl = `${origin}/client-portal?token=${inviteToken}`;
+
+  return {
+    client: orgRecord,
+    user: newUser,
+    invite_token: inviteToken,
+    invite_url: inviteUrl,
+  };
 }
 
-// Automatically ensure seed data exists on load
-if (typeof window !== 'undefined') {
-  initClientPortalData();
+export function regenerateClientInviteToken(userId: string): string | null {
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  const user = users.find((u) => u.user_id === userId);
+  if (!user) return null;
+
+  const newToken =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+  user.invite_token = newToken;
+  setStored(USERS_KEY, users);
+  return newToken;
+}
+
+export function getInviteUrlForToken(token?: string | null): string | null {
+  if (!token) return null;
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/client-portal?token=${token}`;
 }
 
 // ==========================================================
-// 2. AUTHENTICATION & SESSION MANAGEMENT
+// 2. AUTHENTICATION & SESSION MANAGEMENT (WITH EXPIRY)
 // ==========================================================
 
-export function getClientPortalSession(): ClientPortalSession | null {
-  return getStored<ClientPortalSession | null>(SESSION_KEY, null);
+export function clearClientPortalSession(): void {
+  removeStored(SESSION_KEY);
+  removeStored(CURRENT_SESSION_KEY);
 }
 
-export function setClientPortalSession(session: ClientPortalSession | null): void {
-  setStored(SESSION_KEY, session);
+export const clearCurrentClientPortalSession = clearClientPortalSession;
+
+export function logoutClientPortal(): void {
+  clearClientPortalSession();
+}
+
+function isSessionExpired(session: StoredPortalSession | null): boolean {
+  if (!session) return true;
+  if (!session.expires_at) return false;
+  return new Date(session.expires_at).getTime() < Date.now();
+}
+
+export function getClientPortalSession(): StoredPortalSession | null {
+  const primary = getStored<StoredPortalSession | null>(SESSION_KEY, null);
+  const secondary = getStored<StoredPortalSession | null>(CURRENT_SESSION_KEY, null);
+  const session = primary || secondary;
+
+  if (!session) return null;
+  if (isSessionExpired(session)) {
+    clearClientPortalSession();
+    return null;
+  }
+  return session;
+}
+
+export function getCurrentClientPortalSession(): StoredPortalSession | null {
+  return getClientPortalSession();
+}
+
+export function setClientPortalSession(session: StoredPortalSession | null): void {
+  if (!session) {
+    clearClientPortalSession();
+    return;
+  }
+  const withExpiry: StoredPortalSession = {
+    ...session,
+    expires_at: session.expires_at || new Date(Date.now() + SESSION_DURATION_MS).toISOString(),
+  };
+  setStored(SESSION_KEY, withExpiry);
+  setStored(CURRENT_SESSION_KEY, withExpiry);
 }
 
 export function loginClientPortal(
   email: string,
-  _password?: string
-): { success: boolean; session?: ClientPortalSession; error?: string } {
-  initClientPortalData();
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
+  passwordOrPin?: string
+): { success: boolean; session?: StoredPortalSession; error?: string } {
+  purgeLegacyPrototypeSeeds();
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
   const cleanEmail = email.trim().toLowerCase();
 
   const user = users.find((u) => u.email.toLowerCase() === cleanEmail);
   if (!user) {
     return {
       success: false,
-      error: 'No client portal account found with this email address. Please check your credentials or request an invitation.',
+      error: "Your account isn't set up yet. Contact Marketing Charm Agency to request access.",
     };
   }
 
-  if (user.status === 'Suspended') {
+  if (user.status === 'Suspended' || isClientPortalAccessDisabled(user.client_id)) {
     return {
       success: false,
-      error: 'This client account access has been suspended. Please contact Marketing Charm Agency support.',
+      error:
+        'Portal access for this account has been temporarily suspended. Please contact Marketing Charm Agency support.',
     };
   }
 
-  // Update last login
+  if (user.pin_hash && !verifyClientPin(passwordOrPin || '', user.pin_hash)) {
+    return {
+      success: false,
+      error: 'Incorrect PIN or password. Please check your credentials and try again.',
+    };
+  }
+
+  // Update last login (and optionally set PIN if client provided one on first sign-in without a hash)
   user.last_login = new Date().toISOString();
+  user.status = 'Active';
+  if (!user.pin_hash && passwordOrPin && passwordOrPin.trim()) {
+    user.pin_hash = encodeClientPin(passwordOrPin);
+  }
   setStored(USERS_KEY, users);
 
-  // Log activity
   logClientPortalActivity({
     client_id: user.client_id,
     user_id: user.user_id,
@@ -1001,40 +567,135 @@ export function loginClientPortal(
     activity_type: 'Login',
     resource_type: 'auth',
     resource_id: user.user_id,
-    details: `Signed in to MCA Client Portal from web browser.`,
+    details: 'Signed in to MCA Client Portal.',
   });
 
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === user.client_id);
-  const clientBizName = client?.business_name || 'West Coast Plumbing & Rooter';
+  const clientBizName = getClientOrganizationName(user.client_id);
 
-  const session: ClientPortalSession = {
+  const session: StoredPortalSession = {
     token: `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
     user,
     client_business_name: clientBizName,
     is_agency_preview: false,
+    expires_at: new Date(Date.now() + SESSION_DURATION_MS).toISOString(),
   };
 
   setClientPortalSession(session);
   return { success: true, session };
 }
 
-export function loginAsAgencyPreview(clientId: string): ClientPortalSession {
-  initClientPortalData();
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
-  let user = users.find((u) => u.client_id === clientId && u.role === 'Client Owner');
+export function consumeInviteTokenLogin(
+  token: string
+): { success: boolean; session?: StoredPortalSession; user?: StoredPortalUser; error?: string } {
+  purgeLegacyPrototypeSeeds();
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    return { success: false, error: 'Invalid invite link token.' };
+  }
 
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === clientId);
-  const clientBizName = client?.business_name || 'Client Business';
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  let matchedUser = users.find((u) => u.invite_token === cleanToken);
+
+  if (!matchedUser) {
+    // Check invitations registry in case a team member was invited via ClientInvitation
+    const invitations = getStored<ClientInvitation[]>(INVITATIONS_KEY, []);
+    const matchedInvite = invitations.find(
+      (i) => i.token === cleanToken && i.status !== 'Revoked' && i.status !== 'Expired'
+    );
+
+    if (matchedInvite) {
+      if (new Date(matchedInvite.expires_at).getTime() < Date.now()) {
+        matchedInvite.status = 'Expired';
+        setStored(INVITATIONS_KEY, invitations);
+        return { success: false, error: 'This invitation link has expired. Contact Marketing Charm Agency.' };
+      }
+
+      matchedUser = users.find(
+        (u) => u.client_id === matchedInvite.client_id && u.email.toLowerCase() === matchedInvite.email.toLowerCase()
+      );
+
+      if (!matchedUser) {
+        matchedUser = {
+          user_id: `usr_${Date.now()}`,
+          client_id: matchedInvite.client_id,
+          name: matchedInvite.name,
+          email: matchedInvite.email,
+          role: matchedInvite.role,
+          status: 'Active',
+          created_at: new Date().toISOString(),
+          notification_preferences: {
+            email_notifications: true,
+            portal_notifications: true,
+            report_notifications: true,
+            approval_notifications: true,
+            service_updates: true,
+          },
+        };
+        users.push(matchedUser);
+      }
+
+      matchedInvite.status = 'Accepted';
+      setStored(INVITATIONS_KEY, invitations);
+    }
+  }
+
+  if (!matchedUser) {
+    return {
+      success: false,
+      error: 'This invite link is invalid or has already been used. Contact Marketing Charm Agency for assistance.',
+    };
+  }
+
+  if (matchedUser.status === 'Suspended' || isClientPortalAccessDisabled(matchedUser.client_id)) {
+    return {
+      success: false,
+      error: 'Portal access for this organization has been suspended by Marketing Charm Agency.',
+    };
+  }
+
+  matchedUser.last_login = new Date().toISOString();
+  matchedUser.status = 'Active';
+  matchedUser.invite_token = null;
+  setStored(USERS_KEY, users);
+
+  const clientBizName = getClientOrganizationName(matchedUser.client_id);
+
+  const session: StoredPortalSession = {
+    token: `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+    user: matchedUser,
+    client_business_name: clientBizName,
+    is_agency_preview: false,
+    expires_at: new Date(Date.now() + SESSION_DURATION_MS).toISOString(),
+  };
+
+  setClientPortalSession(session);
+
+  logClientPortalActivity({
+    client_id: matchedUser.client_id,
+    user_id: matchedUser.user_id,
+    user_name: matchedUser.name,
+    activity_type: 'Login',
+    resource_type: 'auth',
+    resource_id: matchedUser.user_id,
+    details: 'Authenticated cleanly via secure invite link.',
+  });
+
+  return { success: true, session, user: matchedUser };
+}
+
+export function loginAsAgencyPreview(clientId: string): StoredPortalSession {
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  let user = users.find((u) => u.client_id === clientId && u.role === 'Client Owner') || users.find((u) => u.client_id === clientId);
+
+  const org = getClientOrganizationDetails(clientId);
+  const clientBizName = org?.business_name || getClientOrganizationName(clientId);
 
   if (!user) {
-    // Generate simulated owner session
     user = {
       user_id: `usr_preview_${clientId}`,
       client_id: clientId,
-      name: client?.primary_contact?.name || 'Client Executive',
-      email: client?.primary_contact?.email || 'owner@clientdomain.com',
+      name: org?.owner_name || 'Client Owner',
+      email: org?.owner_email || '',
       role: 'Client Owner',
       status: 'Active',
       title: 'Authorized Executive',
@@ -1050,27 +711,60 @@ export function loginAsAgencyPreview(clientId: string): ClientPortalSession {
     };
   }
 
-  const session: ClientPortalSession = {
+  const session: StoredPortalSession = {
     token: `preview_${Date.now()}`,
     user,
     client_business_name: clientBizName,
     is_agency_preview: true,
+    expires_at: new Date(Date.now() + SESSION_DURATION_MS).toISOString(),
   };
 
   setClientPortalSession(session);
   return session;
 }
 
-export function logoutClientPortal(): void {
-  setClientPortalSession(null);
+export function createClientPortalSession(
+  user: ClientPortalUser,
+  isAgencyPreview: boolean = false
+): StoredPortalSession {
+  const bizName = getClientOrganizationName(user.client_id);
+  const session: StoredPortalSession = {
+    token: `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+    user,
+    client_business_name: bizName,
+    is_agency_preview: isAgencyPreview,
+    expires_at: new Date(Date.now() + SESSION_DURATION_MS).toISOString(),
+  };
+  setClientPortalSession(session);
+
+  if (!isAgencyPreview) {
+    const allUsers = getStored<StoredPortalUser[]>(USERS_KEY, []);
+    const u = allUsers.find((item) => item.user_id === user.user_id);
+    if (u) {
+      u.last_login = new Date().toISOString();
+      setStored(USERS_KEY, allUsers);
+    }
+  }
+
+  logClientPortalActivity({
+    client_id: user.client_id,
+    user_id: user.user_id,
+    user_name: user.name,
+    activity_type: 'Login',
+    resource_type: 'auth',
+    resource_id: session.token,
+    details: `${user.name} entered Client Experience Portal (${isAgencyPreview ? 'Agency Preview Mode' : 'Direct Client Access'})`,
+  });
+
+  return session;
 }
 
 // ==========================================================
 // 3. ORGANIZATION DATA ISOLATION QUERIES
 // ==========================================================
 
-export function getClientUsers(clientId: string): ClientPortalUser[] {
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
+export function getClientUsers(clientId: string): StoredPortalUser[] {
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
   return users.filter((u) => u.client_id === clientId);
 }
 
@@ -1079,37 +773,35 @@ export function getClientServices(clientId: string): ClientServiceProgress[] {
   const filtered = services.filter((s) => s.client_id === clientId);
   if (filtered.length > 0) return filtered;
 
-  // Fallback to active services derived from Client record
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === clientId);
-  if (client) {
-    return client.services.map((name, i) => ({
+  const org = getClientOrganizationDetails(clientId);
+  if (org && org.services.length > 0) {
+    return org.services.map((name, i) => ({
       service_id: `srv_${clientId}_${i}`,
       client_id: clientId,
       service_name: name,
       category: 'Agency Retainer Service',
       status: 'Active',
       current_stage: 'Active Execution & Quality Assurance',
-      progress_pct: 70 + (i * 5) % 25,
+      progress_pct: 20,
       completed_milestones: [
         {
-          title: 'Initial Scoping & Strategy Blueprint',
+          title: 'Service Enrolled',
           completed: true,
-          date: client.contract_start_date || '2026-08-01',
-          description: 'Confirmed primary target inquiries and established baseline metrics.',
+          date: org.created_at.slice(0, 10),
+          description: `Confirmed scope for ${name}.`,
         },
       ],
       upcoming_milestones: [
         {
-          title: 'Monthly Performance Review & Optimization Sweep',
+          title: 'Performance Benchmark Review',
           completed: false,
-          date: '2026-09-30',
-          description: 'Quarterly review of conversion metrics and local authority rankings.',
+          date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+          description: 'Review initial optimization metrics and campaign progress.',
         },
       ],
-      latest_update: `Service actively generating measurable inquiries. Performance pacing on target.`,
-      agency_notes_for_client: 'Everything running smoothly with dedicated agency oversight.',
-      updated_at: new Date().toISOString(),
+      latest_update: `${name} is actively managed by your Marketing Charm Agency account team.`,
+      agency_notes_for_client: 'Dedicated agency oversight active.',
+      updated_at: org.created_at || new Date().toISOString(),
     }));
   }
   return [];
@@ -1137,7 +829,6 @@ export function getClientRequests(clientId: string): ClientRequest[] {
 
 export function getClientDocuments(clientId: string): SharedDocument[] {
   const items = getStored<SharedDocument[]>(DOCUMENTS_KEY, []);
-  // Only show documents explicitly marked as 'Share with Client' or 'Shared with Specific Client User'
   return items.filter((d) => d.client_id === clientId && d.visibility !== 'Internal Only');
 }
 
@@ -1146,34 +837,83 @@ export function getAllClientDocumentsForAgency(clientId: string): SharedDocument
   return items.filter((d) => d.client_id === clientId);
 }
 
-export function getClientMessages(clientId: string): ClientMessage[] {
-  const items = getStored<ClientMessage[]>(MESSAGES_KEY, []);
+export function getClientMessages(clientId: string): StoredClientMessage[] {
+  const items = getStored<StoredClientMessage[]>(MESSAGES_KEY, []);
   return items.filter((m) => m.client_id === clientId);
+}
+
+export function saveClientMessages(clientId: string, clientMessages: StoredClientMessage[]): void {
+  const allMessages = getStored<StoredClientMessage[]>(MESSAGES_KEY, []);
+  const otherMessages = allMessages.filter((m) => m.client_id !== clientId);
+  setStored(MESSAGES_KEY, [...otherMessages, ...clientMessages]);
 }
 
 export function getClientOnboarding(clientId: string): ClientOnboardingProgress {
   const progressList = getStored<ClientOnboardingProgress[]>(ONBOARDING_KEY, []);
   const found = progressList.find((o) => o.client_id === clientId);
-  if (found) return found;
 
-  // Derive from existing client if not present
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === clientId);
-  const steps = (client?.onboarding_checklist || []).map((t, idx) => ({
-    id: t.id || `onb_${idx}`,
-    title: t.title,
-    description: t.description,
-    completed: t.completed,
-    action_label: t.completed ? 'Completed' : 'Pending',
-    category: t.category,
-    due_date: t.due_date,
-  }));
+  const users = getClientUsers(clientId);
+  const reports = getClientReports(clientId);
+  const deliverables = getClientDeliverables(clientId);
+
+  const defaultSteps = [
+    {
+      id: 'onb_account_created',
+      title: 'Account Created',
+      description: 'Client portal account provisioned and authenticated by authorized contact.',
+      completed: users.length > 0,
+      action_label: users.length > 0 ? 'Completed' : 'Pending',
+      category: 'Setup',
+    },
+    {
+      id: 'onb_first_report',
+      title: 'First Report Published',
+      description: 'First monthly performance digest published to your portal.',
+      completed: reports.length > 0,
+      action_label: reports.length > 0 ? 'Completed' : 'Pending',
+      category: 'Reporting',
+    },
+    {
+      id: 'onb_first_deliverable',
+      title: 'First Deliverable Approved',
+      description: 'Review and approve your first agency deliverable in the Deliverables tab.',
+      completed: deliverables.some((d) => d.status === 'Approved'),
+      action_label: deliverables.some((d) => d.status === 'Approved') ? 'Completed' : 'Pending',
+      category: 'Deliverables',
+    },
+    {
+      id: 'onb_team_member',
+      title: 'Team Member Added',
+      description: 'Invite a colleague or partner to collaborate inside your organization workspace.',
+      completed: users.length > 1,
+      action_label: users.length > 1 ? 'Completed' : 'Pending',
+      category: 'Team Access',
+    },
+  ];
+
+  const baseSteps = found && found.steps.length > 0 ? found.steps : defaultSteps;
+
+  const syncedSteps = baseSteps.map((s) => {
+    const titleLower = s.title.toLowerCase();
+    let completed = s.completed;
+    if (titleLower.includes('account created')) completed = true;
+    else if (titleLower.includes('first report published')) completed = reports.length > 0;
+    else if (titleLower.includes('first deliverable approved'))
+      completed = deliverables.some((d) => d.status === 'Approved');
+    else if (titleLower.includes('team member added')) completed = users.length > 1;
+
+    return {
+      ...s,
+      completed,
+      action_label: completed ? 'Completed' : 'Pending',
+    };
+  });
 
   return {
     client_id: clientId,
-    current_step: steps.filter((s) => s.completed).length,
-    total_steps: steps.length || 6,
-    steps: steps.length > 0 ? steps : [],
+    current_step: syncedSteps.filter((s) => s.completed).length,
+    total_steps: syncedSteps.length,
+    steps: syncedSteps,
   };
 }
 
@@ -1192,26 +932,18 @@ export function getClientBilling(clientId: string): ClientBillingInfo {
   const found = items.find((b) => b.client_id === clientId);
   if (found) return found;
 
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === clientId);
-  const mrr = client?.actual_mrr || 2400;
+  const org = getClientOrganizationDetails(clientId);
+  const mrr = org?.monthly_retainer || 0;
+  const serviceCount = org?.services?.length || 0;
 
   return {
     client_id: clientId,
-    current_plan: 'Full-Funnel Local Growth Package',
+    current_plan:
+      serviceCount > 0 ? `${serviceCount} Active Retainer Services` : 'Custom Agency Retainer',
     monthly_retainer: mrr,
     payment_status: 'Current - In Good Standing',
-    next_billing_date: '2026-10-01',
-    invoices: [
-      {
-        invoice_number: `INV-${Date.now().toString().slice(-4)}`,
-        date: new Date().toISOString().slice(0, 10),
-        amount: mrr,
-        status: 'Paid',
-        service_period: 'Current Monthly Retainer Cycle',
-        download_label: 'Download Invoice PDF',
-      },
-    ],
+    next_billing_date: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+    invoices: [],
   };
 }
 
@@ -1261,7 +993,6 @@ export function submitClientRequest(
   allRequests.unshift(newReq);
   setStored(REQUESTS_KEY, allRequests);
 
-  // AUTOMATIC ROUTING: Create Internal Activity / Operational Task
   const clients = getClients();
   const client = clients.find((c) => c.client_id === clientId);
   if (client?.original_lead_id) {
@@ -1278,7 +1009,6 @@ export function submitClientRequest(
     });
   }
 
-  // Log activity
   logClientPortalActivity({
     client_id: clientId,
     user_id: user.user_id,
@@ -1289,7 +1019,6 @@ export function submitClientRequest(
     details: `Submitted ${data.category}: "${data.subject}"`,
   });
 
-  // Create notification
   createPortalNotification({
     client_id: clientId,
     title: 'Request Submitted to Agency',
@@ -1343,7 +1072,6 @@ export function respondToClientApproval(
   allApprovals[index] = updated;
   setStored(APPROVALS_KEY, allApprovals);
 
-  // Log activity
   logClientPortalActivity({
     client_id: current.client_id,
     user_id: user.user_id,
@@ -1354,7 +1082,6 @@ export function respondToClientApproval(
     details: `${action}d: "${current.title}". Note: ${feedbackNote || 'None'}`,
   });
 
-  // Notify agency in Lead timeline
   const clients = getClients();
   const client = clients.find((c) => c.client_id === current.client_id);
   if (client?.original_lead_id) {
@@ -1381,28 +1108,29 @@ export function sendClientMessage(
     category: ClientMessage['category'];
     content: string;
     subject?: string;
+    thread_id?: string;
   }
-): ClientMessage {
-  const allMessages = getStored<ClientMessage[]>(MESSAGES_KEY, []);
-  const newMsg: ClientMessage = {
-    message_id: `msg_${Date.now()}`,
+): StoredClientMessage {
+  const clientMessages = getClientMessages(clientId);
+  const newMsg: StoredClientMessage = {
+    message_id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     client_id: clientId,
+    thread_id: data.thread_id || `thread_${clientId}`,
     sender_type: 'client',
     sender_name: user.name,
     sender_email: user.email,
     sender_role: user.role,
     category: data.category,
     subject: data.subject || 'Message from Client',
-    content: data.content,
+    content: data.content.trim(),
     read_by_client: true,
     read_by_agency: false,
+    is_read: false,
     created_at: new Date().toISOString(),
   };
 
-  allMessages.push(newMsg);
-  setStored(MESSAGES_KEY, allMessages);
+  saveClientMessages(clientId, [...clientMessages, newMsg]);
 
-  // Log activity
   logClientPortalActivity({
     client_id: clientId,
     user_id: user.user_id,
@@ -1410,38 +1138,79 @@ export function sendClientMessage(
     activity_type: 'Message Sent',
     resource_type: 'message',
     resource_id: newMsg.message_id,
-    details: `Sent ${data.category} message: "${data.content.slice(0, 80)}..."`,
+    details: `Sent ${data.category} message: "${data.content.slice(0, 80)}"`,
   });
 
-  // Simulate automated friendly Sophia receipt if during normal hours
-  setTimeout(() => {
-    const freshMessages = getStored<ClientMessage[]>(MESSAGES_KEY, []);
-    freshMessages.push({
-      message_id: `msg_rep_${Date.now()}`,
-      client_id: clientId,
-      sender_type: 'agency',
-      sender_name: 'Sophia (Marketing Charm Agency)',
-      sender_email: 'sophia@marketingcharmagency.com',
-      sender_role: 'AI Client Concierge',
-      category: data.category,
-      subject: `Re: ${data.subject || 'Your message'}`,
-      content: `Hi ${user.name}, thank you for your message regarding ${data.category.toLowerCase()}. I have logged this with our account and operations team. We are actively reviewing it and will follow up shortly!`,
-      read_by_client: false,
-      read_by_agency: true,
-      created_at: new Date().toISOString(),
-    });
-    setStored(MESSAGES_KEY, freshMessages);
+  return newMsg;
+}
 
-    createPortalNotification({
-      client_id: clientId,
-      title: 'New Agency Reply from Sophia',
-      message: `Sophia replied to your ${data.category.toLowerCase()} inquiry.`,
-      type: 'message',
-      link_tab: 'messages',
-    });
-  }, 2500);
+export function sendAgencyMessage(
+  clientId: string,
+  data: {
+    sender_name?: string;
+    sender_email?: string;
+    sender_role?: string;
+    category: ClientMessage['category'];
+    subject?: string;
+    content: string;
+    thread_id?: string;
+  }
+): StoredClientMessage {
+  const clientMessages = getClientMessages(clientId);
+  const newMsg: StoredClientMessage = {
+    message_id: `msg_agency_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    client_id: clientId,
+    thread_id: data.thread_id || `thread_${clientId}`,
+    sender_type: 'agency',
+    sender_name: data.sender_name || 'Marketing Charm Agency',
+    sender_email: data.sender_email || 'support@marketingcharmagency.com',
+    sender_role: data.sender_role || 'Account Manager',
+    category: data.category,
+    subject: data.subject || 'Account Update',
+    content: data.content.trim(),
+    read_by_client: false,
+    read_by_agency: true,
+    is_read: false,
+    created_at: new Date().toISOString(),
+  };
+
+  saveClientMessages(clientId, [...clientMessages, newMsg]);
+
+  createPortalNotification({
+    client_id: clientId,
+    title: 'New Message from Your Account Manager',
+    message: data.content.trim().slice(0, 100),
+    type: 'message',
+    link_tab: 'messages',
+  });
+
+  logClientPortalActivity({
+    client_id: clientId,
+    user_id: 'agency_admin',
+    user_name: newMsg.sender_name,
+    activity_type: 'Message Sent',
+    resource_type: 'message',
+    resource_id: newMsg.message_id,
+    details: `Agency sent reply in ${data.category}: "${data.content.slice(0, 80)}"`,
+  });
 
   return newMsg;
+}
+
+export function markClientMessagesRead(clientId: string, reader: 'client' | 'agency'): void {
+  const clientMessages = getClientMessages(clientId);
+  if (clientMessages.length === 0) return;
+
+  const updated = clientMessages.map((m) => {
+    if (reader === 'client' && m.sender_type === 'agency') {
+      return { ...m, read_by_client: true, is_read: true };
+    }
+    if (reader === 'agency' && m.sender_type === 'client') {
+      return { ...m, read_by_agency: true, is_read: true };
+    }
+    return m;
+  });
+  saveClientMessages(clientId, updated);
 }
 
 export function addDeliverableComment(
@@ -1513,7 +1282,9 @@ export function toggleOnboardingStep(
   return prog;
 }
 
-export function logClientPortalActivity(activity: Omit<ClientPortalActivity, 'activity_id' | 'created_at'>): void {
+export function logClientPortalActivity(
+  activity: Omit<ClientPortalActivity, 'activity_id' | 'created_at'>
+): void {
   const activities = getStored<ClientPortalActivity[]>(ACTIVITIES_KEY, []);
   const newActivity: ClientPortalActivity = {
     ...activity,
@@ -1521,7 +1292,6 @@ export function logClientPortalActivity(activity: Omit<ClientPortalActivity, 'ac
     created_at: new Date().toISOString(),
   };
   activities.unshift(newActivity);
-  // Keep last 300 activities
   if (activities.length > 300) activities.length = 300;
   setStored(ACTIVITIES_KEY, activities);
 }
@@ -1532,7 +1302,9 @@ export function getClientPortalActivities(clientId?: string): ClientPortalActivi
   return activities.filter((a) => a.client_id === clientId);
 }
 
-export function createPortalNotification(notification: Omit<ClientPortalNotification, 'notification_id' | 'read' | 'created_at'>): void {
+export function createPortalNotification(
+  notification: Omit<ClientPortalNotification, 'notification_id' | 'read' | 'created_at'>
+): void {
   const notifications = getStored<ClientPortalNotification[]>(NOTIFICATIONS_KEY, []);
   const newNotif: ClientPortalNotification = {
     ...notification,
@@ -1561,6 +1333,31 @@ export function markAllNotificationsRead(clientId: string): void {
   setStored(NOTIFICATIONS_KEY, notifications);
 }
 
+export function updateClientUserPreferences(
+  userId: string,
+  preferences: ClientPortalUser['notification_preferences']
+): StoredPortalUser | undefined {
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  const idx = users.findIndex((u) => u.user_id === userId);
+  if (idx < 0) return undefined;
+
+  users[idx] = {
+    ...users[idx],
+    notification_preferences: preferences,
+  };
+  setStored(USERS_KEY, users);
+
+  const session = getClientPortalSession();
+  if (session && session.user.user_id === userId) {
+    setClientPortalSession({
+      ...session,
+      user: users[idx],
+    });
+  }
+
+  return users[idx];
+}
+
 // ==========================================================
 // 5. INVITATIONS & TEAM MANAGEMENT
 // ==========================================================
@@ -1573,7 +1370,11 @@ export function createClientInvitation(
   role: ClientUserRole
 ): ClientInvitation {
   const invitations = getStored<ClientInvitation[]>(INVITATIONS_KEY, []);
-  const token = `inv_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+  const token =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `inv_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+
   const newInv: ClientInvitation = {
     invitation_id: `inv_${Date.now()}`,
     client_id: clientId,
@@ -1589,6 +1390,17 @@ export function createClientInvitation(
 
   invitations.unshift(newInv);
   setStored(INVITATIONS_KEY, invitations);
+
+  // Attach token to matching user record if present
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  const matchedUser = users.find(
+    (u) => u.client_id === clientId && u.email.toLowerCase() === newInv.email
+  );
+  if (matchedUser && !matchedUser.invite_token) {
+    matchedUser.invite_token = token;
+    setStored(USERS_KEY, users);
+  }
+
   return newInv;
 }
 
@@ -1606,12 +1418,22 @@ export function revokeInvitation(invitationId: string): void {
   }
 }
 
-export function addClientUser(user: Omit<ClientPortalUser, 'user_id' | 'created_at'>): ClientPortalUser {
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
-  const newUser: ClientPortalUser = {
+export function addClientUser(
+  user: Omit<StoredPortalUser, 'user_id' | 'created_at'>
+): StoredPortalUser {
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
+  const inviteToken =
+    user.invite_token !== undefined
+      ? user.invite_token
+      : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `inv_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+
+  const newUser: StoredPortalUser = {
     ...user,
-    user_id: `usr_${Date.now()}`,
+    user_id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     created_at: new Date().toISOString(),
+    invite_token: inviteToken,
   };
   users.push(newUser);
   setStored(USERS_KEY, users);
@@ -1619,13 +1441,13 @@ export function addClientUser(user: Omit<ClientPortalUser, 'user_id' | 'created_
 }
 
 export function removeClientUser(userId: string): void {
-  const users = getStored<ClientPortalUser[]>(USERS_KEY, []);
+  const users = getStored<StoredPortalUser[]>(USERS_KEY, []);
   const filtered = users.filter((u) => u.user_id !== userId);
   setStored(USERS_KEY, filtered);
 }
 
 // ==========================================================
-// 6. CONTENT SHARING CONTROL (INTERNAL vs CLIENT)
+// 6. CONTENT SHARING, REPORTS & DELIVERABLES MANAGEMENT
 // ==========================================================
 
 export function updateDocumentSharing(
@@ -1641,7 +1463,9 @@ export function updateDocumentSharing(
   return doc;
 }
 
-export function addSharedDocument(doc: Omit<SharedDocument, 'document_id' | 'download_count' | 'shared_at'>): SharedDocument {
+export function addSharedDocument(
+  doc: Omit<SharedDocument, 'document_id' | 'download_count' | 'shared_at'>
+): SharedDocument {
   const docs = getStored<SharedDocument[]>(DOCUMENTS_KEY, []);
   const newDoc: SharedDocument = {
     ...doc,
@@ -1654,13 +1478,155 @@ export function addSharedDocument(doc: Omit<SharedDocument, 'document_id' | 'dow
   return newDoc;
 }
 
+export function publishClientReport(
+  clientId: string,
+  data: {
+    title: string;
+    period: string;
+    report_type?: ClientPerformanceReport['report_type'];
+    executive_summary: string;
+    calls_generated: number;
+    calls_change_pct?: number;
+    qualified_inquiries: number;
+    inquiries_change_pct?: number;
+    website_traffic: number;
+    traffic_change_pct?: number;
+    impressions: number;
+    impressions_change_pct?: number;
+    google_maps_views?: number;
+    maps_change_pct?: number;
+    avg_search_position?: number;
+    highlights?: string[];
+    work_completed?: string[];
+    next_month_plan?: string[];
+  }
+): ClientPerformanceReport {
+  const reports = getStored<ClientPerformanceReport[]>(REPORTS_KEY, []);
+  const newReport: ClientPerformanceReport = {
+    report_id: `rep_${Date.now()}`,
+    client_id: clientId,
+    title: data.title.trim(),
+    report_type: data.report_type || 'Monthly Report',
+    period: data.period.trim(),
+    created_at: new Date().toISOString(),
+    status: 'Published',
+    executive_summary: data.executive_summary.trim(),
+    highlights:
+      data.highlights && data.highlights.length > 0
+        ? data.highlights
+        : [
+            `Generated ${data.calls_generated} direct phone calls and ${data.qualified_inquiries} qualified inquiries`,
+          ],
+    work_completed:
+      data.work_completed && data.work_completed.length > 0
+        ? data.work_completed
+        : ['Completed scheduled monthly campaign optimization and local search updates'],
+    metrics: {
+      impressions: {
+        value: Number(data.impressions) || 0,
+        change_pct: Number(data.impressions_change_pct) || 0,
+      },
+      website_traffic: {
+        value: Number(data.website_traffic) || 0,
+        change_pct: Number(data.traffic_change_pct) || 0,
+      },
+      qualified_inquiries: {
+        value: Number(data.qualified_inquiries) || 0,
+        change_pct: Number(data.inquiries_change_pct) || 0,
+      },
+      calls_generated: {
+        value: Number(data.calls_generated) || 0,
+        change_pct: Number(data.calls_change_pct) || 0,
+      },
+      google_maps_views: {
+        value: Number(data.google_maps_views) || 0,
+        change_pct: Number(data.maps_change_pct) || 0,
+      },
+      avg_search_position: {
+        value: Number(data.avg_search_position) || 3,
+        change_pct: 0,
+      },
+    },
+    insights: ['Performance metrics synced and verified by your Marketing Charm Agency team.'],
+    challenges: [],
+    recommendations: [],
+    next_month_plan:
+      data.next_month_plan && data.next_month_plan.length > 0
+        ? data.next_month_plan
+        : ['Continue local keyword expansion and conversion optimization'],
+  };
+
+  reports.unshift(newReport);
+  setStored(REPORTS_KEY, reports);
+
+  createPortalNotification({
+    client_id: clientId,
+    title: `New Performance Report: ${newReport.period}`,
+    message: `Your ${newReport.period} performance report has been published.`,
+    type: 'report',
+    link_tab: 'reports',
+  });
+
+  logClientPortalActivity({
+    client_id: clientId,
+    user_id: 'agency_admin',
+    user_name: 'Agency Operations Lead',
+    activity_type: 'Report Viewed',
+    resource_type: 'report',
+    resource_id: newReport.report_id,
+    details: `Published performance report "${newReport.title}" (${newReport.period})`,
+  });
+
+  return newReport;
+}
+
+export function createClientDeliverable(
+  clientId: string,
+  data: {
+    title: string;
+    service_name: string;
+    summary: string;
+    status?: ClientDeliverable['status'];
+    file_type?: string;
+    file_size?: string;
+    file_url?: string;
+  }
+): ClientDeliverable {
+  const deliverables = getStored<ClientDeliverable[]>(DELIVERABLES_KEY, []);
+  const newDeliverable: ClientDeliverable = {
+    deliverable_id: `del_${Date.now()}`,
+    client_id: clientId,
+    title: data.title.trim(),
+    service_name: data.service_name.trim() || 'Agency Retainer Service',
+    status: data.status || 'Ready for Review',
+    date: new Date().toISOString().slice(0, 10),
+    file_url: data.file_url?.trim() || undefined,
+    file_type: data.file_type?.trim() || 'PDF',
+    file_size: data.file_size?.trim() || '1.8 MB',
+    summary: data.summary.trim(),
+    comments: [],
+  };
+
+  deliverables.unshift(newDeliverable);
+  setStored(DELIVERABLES_KEY, deliverables);
+
+  createPortalNotification({
+    client_id: clientId,
+    title: `New Deliverable Ready: ${newDeliverable.title}`,
+    message: `A new deliverable under ${newDeliverable.service_name} has been uploaded.`,
+    type: 'deliverable',
+    link_tab: 'deliverables',
+  });
+
+  return newDeliverable;
+}
+
 // ==========================================================
 // 7. CLIENT PORTAL ANALYTICS FOR INTERNAL AGENCY
 // ==========================================================
 
 export function getClientPortalAnalytics(clientId: string): ClientPortalAnalytics {
-  const clients = getClients();
-  const client = clients.find((c) => c.client_id === clientId);
+  const org = getClientOrganizationDetails(clientId);
   const activities = getClientPortalActivities(clientId);
   const users = getClientUsers(clientId);
   const requests = getClientRequests(clientId);
@@ -1668,7 +1634,9 @@ export function getClientPortalAnalytics(clientId: string): ClientPortalAnalytic
 
   const totalLogins = activities.filter((a) => a.activity_type === 'Login').length;
   const reportsViewed = activities.filter((a) => a.activity_type === 'Report Viewed').length;
-  const docsDownloaded = activities.filter((a) => a.activity_type === 'File Downloaded' || a.activity_type === 'Document Viewed').length;
+  const docsDownloaded = activities.filter(
+    (a) => a.activity_type === 'File Downloaded' || a.activity_type === 'Document Viewed'
+  ).length;
   const openRequests = requests.filter((r) => r.status !== 'Completed' && r.status !== 'Closed').length;
   const pendingApprovals = approvals.filter((a) => a.status === 'Pending').length;
 
@@ -1684,7 +1652,7 @@ export function getClientPortalAnalytics(clientId: string): ClientPortalAnalytic
 
   return {
     client_id: clientId,
-    business_name: client?.business_name || 'Client',
+    business_name: org?.business_name || getClientOrganizationName(clientId),
     total_logins: totalLogins,
     last_login_at: lastLogin,
     reports_viewed_count: reportsViewed,
@@ -1726,33 +1694,32 @@ export async function askSophiaAboutReport(
         return data.explanation;
       }
     }
-  } catch (e) {
-    console.warn('Backend Sophia explanation endpoint unavailable, using high-fidelity client-safe fallback.');
+  } catch {
+    console.warn('Backend Sophia explanation endpoint unavailable, using deterministic report summary.');
   }
 
-  // Client-Safe Deterministic Heuristic Fallback (Strictly No Internal Leaks!)
   const q = question.toLowerCase();
-  if (q.includes('improve') || q.includes('better') || q.includes('grow')) {
-    return `In ${report.period}, qualified inbound inquiries grew by +${report.metrics.qualified_inquiries.change_pct}%, with direct phone calls increasing to ${report.metrics.calls_generated.value}. This improvement was primarily driven by ranking advancements on Google Maps and our technical speed optimization, which reduced mobile loading latency.`;
+  if (q.includes('improve') || q.includes('better') || q.includes('grow') || q.includes('inquir')) {
+    return `In ${report.period}, qualified inbound inquiries changed by ${report.metrics.qualified_inquiries.change_pct >= 0 ? '+' : ''}${report.metrics.qualified_inquiries.change_pct}%, with direct phone calls reaching ${report.metrics.calls_generated.value.toLocaleString()}. This reflects active local search optimization and campaign refinements for ${businessName}.`;
   }
   if (q.includes('traffic') || q.includes('visitors') || q.includes('click')) {
-    return `Website traffic reached ${report.metrics.website_traffic.value.toLocaleString()} visitors (+${report.metrics.website_traffic.change_pct}% increase). The highest volume came from mobile users searching for emergency plumbing services in your primary service radius.`;
+    return `Website traffic reached ${report.metrics.website_traffic.value.toLocaleString()} visitors (${report.metrics.website_traffic.change_pct >= 0 ? '+' : ''}${report.metrics.website_traffic.change_pct}%) from prospective customers searching for ${businessName}'s core services.`;
   }
   if (q.includes('next') || q.includes('working on') || q.includes('future') || q.includes('plan')) {
-    return `Our priority for next month includes: ${report.next_month_plan.join('; ')}. This will expand your coverage across neighboring zip codes while maintaining high Google Maps visibility.`;
+    return `Our priority for the upcoming cycle includes: ${report.next_month_plan.join('; ') || 'continuing local visibility and conversion improvements'}.`;
   }
   if (q.includes('challenge') || q.includes('issue') || q.includes('drop')) {
-    return `The main challenge noted for ${report.period} was: "${report.challenges[0] || 'Increased competitor bidding on broad terms'}". We responded by tightening search term filters to focus your investment strictly on high-intent, emergency calls.`;
+    return report.challenges.length > 0
+      ? `The key challenge addressed for ${report.period} was: "${report.challenges[0]}".`
+      : `No critical campaign blockers were recorded during ${report.period}.`;
   }
 
-  return `Based on your ${report.period} report, your digital presence generated ${report.metrics.calls_generated.value} direct inquiries with overall impressions rising +${report.metrics.impressions.change_pct}%. Our ongoing plan is focused on ${report.next_month_plan[0] || 'expanding local service pages'}. If you need any adjustments or deeper analysis, your account manager is available for your upcoming strategy session!`;
+  return `Based on ${businessName}'s ${report.period} report, your campaigns generated ${report.metrics.calls_generated.value.toLocaleString()} direct telephone calls and ${report.metrics.impressions.value.toLocaleString()} total impressions. Contact your account manager if you would like a detailed walkthrough.`;
 }
 
 // ==========================================================
 // 9. INTERNAL AGENCY PORTAL ADMINISTRATION CONTROLS
 // ==========================================================
-
-const ACCESS_DISABLED_KEY = 'mca_client_portal_disabled_clients_v1';
 
 export function isClientPortalAccessDisabled(clientId: string): boolean {
   const disabledList = getStored<string[]>(ACCESS_DISABLED_KEY, []);
@@ -1761,12 +1728,10 @@ export function isClientPortalAccessDisabled(clientId: string): boolean {
 
 export function toggleClientPortalAccess(clientId: string, disabled: boolean): boolean {
   const disabledList = getStored<string[]>(ACCESS_DISABLED_KEY, []);
-  let updatedList: string[];
-  if (disabled) {
-    updatedList = Array.from(new Set([...disabledList, clientId]));
-  } else {
-    updatedList = disabledList.filter((id) => id !== clientId);
-  }
+  const updatedList = disabled
+    ? Array.from(new Set([...disabledList, clientId]))
+    : disabledList.filter((id) => id !== clientId);
+
   setStored(ACCESS_DISABLED_KEY, updatedList);
 
   logClientPortalActivity({
@@ -1776,7 +1741,9 @@ export function toggleClientPortalAccess(clientId: string, disabled: boolean): b
     activity_type: 'Approval Submitted',
     resource_type: 'auth',
     resource_id: clientId,
-    details: disabled ? 'Portal access was disabled by agency operations' : 'Portal access was enabled by agency operations',
+    details: disabled
+      ? 'Portal access was disabled by agency operations'
+      : 'Portal access was enabled by agency operations',
   });
 
   return disabled;
@@ -1851,7 +1818,9 @@ export function createAgencyClientApproval(
         timestamp: new Date().toISOString(),
         user_name: 'Marketing Charm Agency Operations',
         user_role: 'Agency Project Lead',
-        note: 'Submitted item for client review and sign-off.',
+        note: data.deadline
+          ? `Submitted item for client review and sign-off (target: ${data.deadline}).`
+          : 'Submitted item for client review and sign-off.',
       },
     ],
   };
@@ -1891,57 +1860,3 @@ export function getAllClientApprovals(): ClientApproval[] {
 export function getAllPortalActivities(): ClientPortalActivity[] {
   return getStored<ClientPortalActivity[]>(ACTIVITIES_KEY, []);
 }
-
-// ==========================================================
-// 10. CLIENT PORTAL SESSION MANAGEMENT
-// ==========================================================
-
-const CURRENT_SESSION_KEY = 'mca_client_portal_current_session_v1';
-
-export function createClientPortalSession(
-  user: ClientPortalUser,
-  isAgencyPreview: boolean = false
-): ClientPortalSession {
-  const bizName = getClientOrganizationName(user.client_id);
-  const session: ClientPortalSession = {
-    token: `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
-    user,
-    client_business_name: bizName,
-    is_agency_preview: isAgencyPreview,
-  };
-  setStored(CURRENT_SESSION_KEY, session);
-
-  // Update user last login
-  const allUsers = getStored<ClientPortalUser[]>(USERS_KEY, []);
-  const u = allUsers.find((item) => item.user_id === user.user_id);
-  if (u) {
-    u.last_login = new Date().toISOString();
-    setStored(USERS_KEY, allUsers);
-  }
-
-  // Record login activity
-  logClientPortalActivity({
-    client_id: user.client_id,
-    user_id: user.user_id,
-    user_name: user.name,
-    activity_type: 'Login',
-    resource_type: 'auth',
-    resource_id: session.token,
-    details: `${user.name} logged into Client Experience Portal (${isAgencyPreview ? 'Agency Preview Mode' : 'Direct Client Access'})`,
-  });
-
-  return session;
-}
-
-export function getCurrentClientPortalSession(): ClientPortalSession | null {
-  return getStored<ClientPortalSession | null>(CURRENT_SESSION_KEY, null);
-}
-
-export function clearCurrentClientPortalSession(): void {
-  try {
-    localStorage.removeItem(CURRENT_SESSION_KEY);
-  } catch (e) {
-    console.error('Failed to clear portal session:', e);
-  }
-}
-

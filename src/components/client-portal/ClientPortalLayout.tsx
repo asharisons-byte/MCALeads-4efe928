@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   LayoutDashboard,
   Layers,
@@ -16,9 +16,7 @@ import {
   LogOut,
   Moon,
   Sun,
-  ShieldCheck,
   Building2,
-  ChevronDown,
   Menu,
   X,
   ExternalLink,
@@ -38,7 +36,6 @@ import {
   ClientBillingInfo,
 } from '../../types/clientPortal';
 import {
-  seedClientPortalData,
   getClientServices,
   getClientDeliverables,
   getClientReports,
@@ -50,8 +47,11 @@ import {
   getClientAccessRequests,
   getClientMeetings,
   getClientBilling,
+  getClientUsers,
   getClientOrganizationName,
-  getCurrentClientPortalSession,
+  getClientPortalSession,
+  clearClientPortalSession,
+  markClientMessagesRead,
 } from '../../services/clientPortalService';
 
 // Sub-components
@@ -84,11 +84,18 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
   const [isSophiaOpen, setIsSophiaOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [requestModalOpen, setRequestModalOpen] = useState(false);
 
-  // Client Data States
-  const clientId = currentUser.client_id;
-  const businessName = getClientOrganizationName(clientId);
+  // Session expiry & user guard
+  useEffect(() => {
+    const session = getClientPortalSession();
+    if (!currentUser || !session || !session.expires_at || new Date(session.expires_at) < new Date()) {
+      clearClientPortalSession();
+      onLogout();
+    }
+  }, [currentUser, onLogout]);
+
+  const clientId = currentUser?.client_id || '';
+  const businessName = clientId ? getClientOrganizationName(clientId) : 'Client Portal';
 
   const [services, setServices] = useState<ClientServiceProgress[]>([]);
   const [deliverables, setDeliverables] = useState<ClientDeliverable[]>([]);
@@ -101,9 +108,10 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
   const [accessRequests, setAccessRequests] = useState<ClientAccessRequest[]>([]);
   const [meetings, setMeetings] = useState<ClientMeeting[]>([]);
   const [billing, setBilling] = useState<ClientBillingInfo | null>(null);
+  const [users, setUsers] = useState<ClientPortalUser[]>([]);
 
-  const refreshData = () => {
-    seedClientPortalData();
+  const refreshData = useCallback(() => {
+    if (!clientId) return;
     setServices(getClientServices(clientId));
     setDeliverables(getClientDeliverables(clientId));
     setReports(getClientReports(clientId));
@@ -115,11 +123,20 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
     setAccessRequests(getClientAccessRequests(clientId));
     setMeetings(getClientMeetings(clientId));
     setBilling(getClientBilling(clientId));
-  };
+    setUsers(getClientUsers(clientId));
+  }, [clientId]);
 
   useEffect(() => {
     refreshData();
-  }, [clientId]);
+  }, [refreshData]);
+
+  // Mark agency messages read when viewing Communication tab
+  useEffect(() => {
+    if (activeTab === 'messages' && clientId) {
+      markClientMessagesRead(clientId, 'client');
+      setMessages(getClientMessages(clientId));
+    }
+  }, [activeTab, clientId]);
 
   // Apply dark mode class to html/container
   useEffect(() => {
@@ -130,10 +147,16 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
     }
   }, [isDarkMode]);
 
-  const pendingApprovalsCount = approvals.filter((a) => a.status === 'Pending').length;
-  const unreadMessagesCount = messages.filter((m) => m.sender_type === 'agency').length;
+  if (!currentUser) {
+    return null;
+  }
 
-  const session = getCurrentClientPortalSession();
+  const pendingApprovalsCount = approvals.filter((a) => a.status === 'Pending').length;
+  const unreadMessagesCount = messages.filter(
+    (m) => m.sender_type === 'agency' && !m.read_by_client
+  ).length;
+
+  const session = getClientPortalSession();
   const isAgencyPreview = Boolean(session?.is_agency_preview);
 
   const navItems = [
@@ -163,12 +186,12 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
             <span className="font-bold">Agency Preview Session:</span>
             <span>
-              Simulating client-facing experience as <strong>{currentUser.name}</strong> ({businessName}). Internal agency operations and CRM data remain strictly segregated.
+              Viewing portal experience as <strong>{currentUser.name}</strong> ({businessName}). Internal agency operations and CRM data remain strictly segregated.
             </span>
           </div>
           <button
             onClick={onExitToAgencySuite}
-            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-950 dark:text-amber-100 font-semibold text-[11px] flex items-center gap-1 transition-colors"
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 font-semibold text-[11px] flex items-center gap-1 transition-colors"
           >
             <ExternalLink className="w-3 h-3" />
             <span>Return to Internal Suite</span>
@@ -183,7 +206,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
           <div className="flex items-center gap-3">
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="lg:hidden p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-mca-hover dark:hover:bg-slate-800"
+              className="lg:hidden p-2 rounded-xl text-slate-300 hover:bg-mca-hover dark:hover:bg-slate-800"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
@@ -194,10 +217,10 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
               </div>
               <div className="hidden sm:block">
                 <div className="flex items-center gap-2">
-                  <span className="text-xs font-bold tracking-tight text-white dark:text-white">
+                  <span className="text-xs font-bold tracking-tight text-white">
                     Marketing Charm Agency
                   </span>
-                  <span className="text-[10px] font-bold px-2 py-0.2 rounded-full bg-indigo-950/50 dark:bg-indigo-950 text-indigo-300 dark:text-indigo-300 border border-indigo-800/50 dark:border-indigo-800">
+                  <span className="text-[10px] font-bold px-2 py-0.2 rounded-full bg-indigo-950/50 dark:bg-indigo-950 text-indigo-300 border border-indigo-800/50">
                     Client Portal
                   </span>
                 </div>
@@ -208,7 +231,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             </div>
 
             <div className="hidden md:flex items-center gap-1.5 ml-2 pl-3 border-l border-white/10 dark:border-slate-800">
-              <div className="px-2.5 py-1 rounded-lg bg-mca-hover dark:bg-slate-800 text-slate-200 dark:text-slate-300 text-xs font-semibold flex items-center gap-1.5">
+              <div className="px-2.5 py-1 rounded-lg bg-mca-hover dark:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-1.5">
                 <Building2 className="w-3.5 h-3.5 text-indigo-500" />
                 <span>{businessName}</span>
               </div>
@@ -217,19 +240,17 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
 
           {/* Right: Controls & Profile */}
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Ask Sophia Trigger */}
             <button
               onClick={() => setIsSophiaOpen(true)}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-950/40 dark:from-indigo-950/60 to-purple-950/40 dark:to-purple-950/60 border border-indigo-800/50 dark:border-indigo-800/80 text-indigo-300 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 shadow-sm hover:border-indigo-400 transition-colors"
+              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-950/40 to-purple-950/40 border border-indigo-800/50 text-indigo-300 text-xs font-semibold flex items-center gap-1.5 shadow-sm hover:border-indigo-400 transition-colors"
             >
-              <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
               <span className="hidden sm:inline">Ask Sophia</span>
             </button>
 
-            {/* Dark Mode Toggle */}
             <button
               onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-2 rounded-xl text-slate-500 hover:text-slate-100 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-mca-hover dark:hover:bg-slate-800 transition-colors"
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-mca-hover dark:hover:bg-slate-800 transition-colors"
               title="Toggle Theme"
             >
               {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -239,23 +260,23 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             <div className="relative">
               <button
                 onClick={() => setNotificationsOpen(!notificationsOpen)}
-                className="p-2 rounded-xl text-slate-500 hover:text-slate-100 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-mca-hover dark:hover:bg-slate-800 relative transition-colors"
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-100 hover:bg-mca-hover dark:hover:bg-slate-800 relative transition-colors"
               >
                 <Bell className="w-4 h-4" />
-                {pendingApprovalsCount > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white dark:ring-slate-900"></span>
+                {(pendingApprovalsCount > 0 || unreadMessagesCount > 0) && (
+                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-slate-900"></span>
                 )}
               </button>
 
               {notificationsOpen && (
                 <div className="absolute right-0 mt-2 w-80 bg-mca-card dark:bg-slate-900 border border-white/10 dark:border-slate-800 rounded-xl shadow-xl p-4 space-y-3 z-50">
                   <div className="flex items-center justify-between pb-2 border-b border-white/5 dark:border-slate-800">
-                    <span className="text-xs font-bold text-white dark:text-white">
+                    <span className="text-xs font-bold text-white">
                       Portal Notifications
                     </span>
                     <button
                       onClick={() => setNotificationsOpen(false)}
-                      className="text-[10px] text-slate-400 hover:text-slate-600"
+                      className="text-[10px] text-slate-400 hover:text-slate-200"
                     >
                       Close
                     </button>
@@ -268,29 +289,37 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
                           setActiveTab('approvals');
                           setNotificationsOpen(false);
                         }}
-                        className="p-2.5 rounded-xl bg-amber-950/50 dark:bg-amber-950/40 border border-amber-800/50 dark:border-amber-800 text-amber-300 dark:text-amber-200 cursor-pointer"
+                        className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-800/50 text-amber-200 cursor-pointer"
                       >
                         <div className="font-bold">Pending Sign-Offs ({pendingApprovalsCount})</div>
-                        <p className="text-[11px] text-amber-300 dark:text-amber-300 mt-0.5">
+                        <p className="text-[11px] text-amber-300 mt-0.5">
                           Items require your authorized client decision.
                         </p>
                       </div>
                     )}
 
-                    <div
-                      onClick={() => {
-                        setActiveTab('reports');
-                        setNotificationsOpen(false);
-                      }}
-                      className="p-2.5 rounded-xl bg-mca-void/40 dark:bg-slate-800 border border-white/10 dark:border-slate-700 cursor-pointer"
-                    >
-                      <div className="font-bold text-slate-100 dark:text-slate-200">
-                        Monthly Report Ready
+                    {reports.length > 0 && (
+                      <div
+                        onClick={() => {
+                          setActiveTab('reports');
+                          setNotificationsOpen(false);
+                        }}
+                        className="p-2.5 rounded-xl bg-mca-void/40 dark:bg-slate-800 border border-white/10 dark:border-slate-700 cursor-pointer"
+                      >
+                        <div className="font-bold text-slate-100">
+                          Monthly Report Ready
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {reports[0].period} growth summary published.
+                        </p>
                       </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        {reports[0]?.period || 'Monthly'} growth summary published.
-                      </p>
-                    </div>
+                    )}
+
+                    {pendingApprovalsCount === 0 && reports.length === 0 && unreadMessagesCount === 0 && (
+                      <div className="p-3 text-center text-[11px] text-slate-400">
+                        You are all caught up. No new notifications.
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -298,19 +327,22 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
 
             {/* Client User Profile Pill & Sign Out */}
             <div className="flex items-center gap-2 pl-2 border-l border-white/10 dark:border-slate-800">
-              <div className="w-8 h-8 rounded-full bg-slate-700 dark:bg-slate-700 flex items-center justify-center text-xs font-bold text-slate-200 dark:text-slate-200">
+              <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center text-xs font-bold text-slate-200">
                 {currentUser.name.charAt(0)}
               </div>
               <div className="hidden lg:block text-left">
-                <div className="text-xs font-bold text-white dark:text-white leading-tight">
+                <div className="text-xs font-bold text-white leading-tight">
                   {currentUser.name}
                 </div>
                 <div className="text-[10px] text-slate-400">{currentUser.role}</div>
               </div>
 
               <button
-                onClick={onLogout}
-                className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-mca-hover dark:hover:bg-slate-800 transition-colors"
+                onClick={() => {
+                  clearClientPortalSession();
+                  onLogout();
+                }}
+                className="p-2 rounded-xl text-slate-400 hover:text-rose-500 hover:bg-mca-hover dark:hover:bg-slate-800 transition-colors"
                 title="Sign out of Client Portal"
               >
                 <LogOut className="w-4 h-4" />
@@ -332,7 +364,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
                   className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-2 ${
                     isActive
                       ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-white dark:hover:text-white hover:bg-mca-hover/60 dark:hover:bg-slate-800/60'
+                      : 'text-slate-400 hover:text-white hover:bg-mca-hover/60 dark:hover:bg-slate-800/60'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -368,7 +400,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
                   className={`w-full px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between ${
                     isActive
                       ? 'bg-blue-600 text-white'
-                      : 'text-slate-200 dark:text-slate-300 hover:bg-mca-hover dark:hover:bg-slate-800'
+                      : 'text-slate-300 hover:bg-mca-hover dark:hover:bg-slate-800'
                   }`}
                 >
                   <div className="flex items-center gap-2.5">
@@ -387,7 +419,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             <div className="pt-2 border-t border-white/5 dark:border-slate-800">
               <button
                 onClick={onExitToAgencySuite}
-                className="w-full px-4 py-2 text-xs font-semibold text-slate-500 hover:text-slate-200 flex items-center gap-2"
+                className="w-full px-4 py-2 text-xs font-semibold text-slate-400 hover:text-slate-200 flex items-center gap-2"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>Exit to Internal Agency Suite</span>
@@ -416,7 +448,12 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
         )}
 
         {activeTab === 'services' && (
-          <ClientServicesView services={services} businessName={businessName} />
+          <ClientServicesView
+            services={services}
+            businessName={businessName}
+            onOpenSophia={() => setIsSophiaOpen(true)}
+            onOpenRequestModal={() => setActiveTab('requests')}
+          />
         )}
 
         {activeTab === 'deliverables' && (
@@ -473,6 +510,9 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             accessRequests={accessRequests}
             currentUser={currentUser}
             businessName={businessName}
+            reports={reports}
+            deliverables={deliverables}
+            users={users}
             onRefresh={refreshData}
           />
         )}
@@ -512,25 +552,26 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
           isOpen={isSophiaOpen}
           businessName={businessName}
           activeReport={reports[0] || null}
+          servicesCount={services.length}
           onNavigateTab={(tab) => setActiveTab(tab)}
           onClose={() => setIsSophiaOpen(false)}
         />
       )}
 
       {/* Agency Footer */}
-      <footer className="border-t border-white/10 dark:border-slate-800 bg-mca-card dark:bg-slate-900 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+      <footer className="border-t border-white/10 dark:border-slate-800 bg-mca-card dark:bg-slate-900 py-6 text-center text-xs text-slate-400">
         <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-200 dark:text-slate-300">
+            <span className="font-semibold text-slate-200">
               Marketing Charm Agency
             </span>
             <span>•</span>
-            <span>Client Portal v4.2 White-Label Edition</span>
+            <span>Client Experience Portal</span>
           </div>
 
           <button
             onClick={onExitToAgencySuite}
-            className="text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 font-semibold"
+            className="text-indigo-400 hover:underline flex items-center gap-1 font-semibold"
           >
             <span>Exit to Internal Agency CRM Suite</span>
             <ExternalLink className="w-3.5 h-3.5" />

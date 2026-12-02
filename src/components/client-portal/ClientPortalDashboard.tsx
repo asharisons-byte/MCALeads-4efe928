@@ -1,21 +1,16 @@
 import React from 'react';
 import {
   TrendingUp,
-  PhoneCall,
-  Users,
-  Eye,
   FileText,
   Clock,
   CheckCircle,
-  AlertCircle,
   Layers,
   MessageSquare,
   Calendar,
   Sparkles,
   ArrowRight,
-  ShieldCheck,
-  Download,
   Video,
+  Package,
 } from 'lucide-react';
 import {
   ClientServiceProgress,
@@ -54,26 +49,33 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
   onOpenSophia,
   onOpenRequestModal,
 }) => {
-  const latestReport = reports[0];
+  const latestReport = reports[0] || null;
   const pendingApprovals = approvals.filter((a) => a.status === 'Pending');
   const openRequests = requests.filter((r) => r.status !== 'Completed' && r.status !== 'Closed');
   const upcomingMeeting = meetings.find((m) => m.status === 'Upcoming');
   const activeServices = services.filter((s) => s.status === 'Active');
+  const hasActiveRetainer = activeServices.length > 0;
 
   return (
     <div className="space-y-6">
       {/* Welcome Header */}
       <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 sm:p-8 rounded-xl border border-indigo-900/50 shadow-xl relative overflow-hidden">
-        {/* Subtle background glow */}
         <div className="absolute right-0 top-0 w-96 h-96 bg-blue-500/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
 
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                Active Retainer • In Good Standing
-              </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {hasActiveRetainer ? (
+                <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  Active Retainer • In Good Standing
+                </span>
+              ) : (
+                <span className="px-3 py-1 rounded-full text-xs font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
+                  Account Active
+                </span>
+              )}
               <span className="text-xs text-indigo-300">
                 Marketing Charm Agency Client Portal
               </span>
@@ -81,13 +83,24 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
               Welcome back, {businessName}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-600 max-w-2xl leading-relaxed">
-              Here’s what’s happening with your digital growth this month. Your campaigns generated{' '}
-              <strong className="text-white font-bold">
-                {latestReport?.metrics?.calls_generated?.value || 112} direct telephone inquiries
-              </strong>{' '}
-              with organic search visibility pacing ahead of target.
-            </p>
+            {latestReport ? (
+              <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
+                Here’s what’s happening with your digital growth for {latestReport.period}. Your campaigns generated{' '}
+                <strong className="text-white font-bold">
+                  {latestReport.metrics.calls_generated.value.toLocaleString()} direct telephone inquiries
+                </strong>{' '}
+                and{' '}
+                <strong className="text-white font-bold">
+                  {latestReport.metrics.impressions.value.toLocaleString()} total impressions
+                </strong>{' '}
+                ({latestReport.metrics.impressions.change_pct >= 0 ? '+' : ''}
+                {latestReport.metrics.impressions.change_pct}%).
+              </p>
+            ) : (
+              <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
+                Your account is active. Your first performance report will appear here once published by your account manager.
+              </p>
+            )}
           </div>
 
           {/* Quick Sophia Concierge Access */}
@@ -112,7 +125,7 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-bold text-amber-950 dark:text-amber-200">
+                <h3 className="text-sm font-bold text-amber-200">
                   {pendingApprovals.length} Approval
                   {pendingApprovals.length === 1 ? '' : 's'} Awaiting Your Decision
                 </h3>
@@ -120,7 +133,7 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
                   Action Required
                 </span>
               </div>
-              <p className="text-xs text-amber-300/90 dark:text-amber-300/90 mt-0.5">
+              <p className="text-xs text-amber-300/90 mt-0.5">
                 Latest: "{pendingApprovals[0].title}". Review supporting details and record your sign-off.
               </p>
             </div>
@@ -166,7 +179,7 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
                   </span>
                 ) : null}
               </div>
-              <span className="text-xs font-bold text-slate-100 dark:text-slate-200 group-hover:text-indigo-400 dark:group-hover:text-indigo-400 transition-colors">
+              <span className="text-xs font-bold text-slate-100 dark:text-slate-200 group-hover:text-indigo-400 transition-colors">
                 {action.label}
               </span>
             </button>
@@ -182,15 +195,15 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
           <div className="bg-mca-card dark:bg-mca-hover rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-white/5 dark:border-slate-800">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-indigo-950/50 dark:bg-indigo-950/60 text-indigo-400 dark:text-indigo-400 flex items-center justify-center">
+                <div className="w-8 h-8 rounded-lg bg-indigo-950/50 dark:bg-indigo-950/60 text-indigo-400 flex items-center justify-center">
                   <TrendingUp className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white dark:text-white">
+                  <h3 className="text-base font-bold text-white">
                     Active Retainer Services
                   </h3>
-                  <span className="text-[11px] text-slate-500">
-                    {activeServices.length} Growth channels actively managed
+                  <span className="text-[11px] text-slate-400">
+                    {activeServices.length} Growth channel{activeServices.length === 1 ? '' : 's'} actively managed
                   </span>
                 </div>
               </div>
@@ -204,52 +217,58 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
               </button>
             </div>
 
-            <div className="space-y-4">
-              {activeServices.map((service) => (
-                <div
-                  key={service.service_id}
-                  className="p-4 rounded-xl bg-mca-void/40 dark:bg-slate-850 border border-white/10 dark:border-slate-800 space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-white dark:text-white">
-                      {service.service_name}
-                    </span>
-                    <span className="text-xs font-black text-indigo-400 dark:text-indigo-400 font-mono">
-                      {service.progress_pct}%
-                    </span>
-                  </div>
+            {activeServices.length > 0 ? (
+              <div className="space-y-4">
+                {activeServices.map((service) => (
+                  <div
+                    key={service.service_id}
+                    className="p-4 rounded-xl bg-mca-void/40 dark:bg-slate-850 border border-white/10 dark:border-slate-800 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white">
+                        {service.service_name}
+                      </span>
+                      <span className="text-xs font-black text-indigo-400 font-mono">
+                        {service.progress_pct}%
+                      </span>
+                    </div>
 
-                  <div className="w-full bg-slate-700 dark:bg-slate-700 rounded-full h-1.5 overflow-hidden">
-                    <div
-                      className="bg-blue-600 h-1.5 rounded-full"
-                      style={{ width: `${service.progress_pct}%` }}
-                    ></div>
-                  </div>
+                    <div className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden">
+                      <div
+                        className="bg-blue-600 h-1.5 rounded-full"
+                        style={{ width: `${service.progress_pct}%` }}
+                      ></div>
+                    </div>
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 pt-1">
-                    <span>Stage: {service.current_stage}</span>
-                    <span className="text-slate-500 font-mono">
-                      {service.completed_milestones.length} milestones done
-                    </span>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                      <span>Stage: {service.current_stage}</span>
+                      <span className="text-slate-400 font-mono">
+                        {service.completed_milestones.length} milestone{service.completed_milestones.length === 1 ? '' : 's'} done
+                      </span>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="py-8 text-center text-xs text-slate-400">
+                No active retainer services configured yet for {currentUser.name}. Contact your account manager to finalize service enrollment.
+              </div>
+            )}
           </div>
 
           {/* Recent Monthly Report Digest Card */}
-          {latestReport && (
+          {latestReport ? (
             <div className="bg-mca-card dark:bg-mca-hover rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-white/5 dark:border-slate-800">
                 <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-950/50 dark:bg-emerald-950/60 text-emerald-400 dark:text-emerald-400 flex items-center justify-center">
+                  <div className="w-8 h-8 rounded-lg bg-emerald-950/50 text-emerald-400 flex items-center justify-center">
                     <FileText className="w-4 h-4" />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold text-white dark:text-white">
+                    <h3 className="text-base font-bold text-white">
                       Latest Performance Digest ({latestReport.period})
                     </h3>
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-400">
                       Verified search & telephone inquiry metrics
                     </span>
                   </div>
@@ -264,51 +283,62 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
                 </button>
               </div>
 
-              {/* 4 Highlights */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3 bg-mca-void/40 dark:bg-slate-850 rounded-xl border border-white/10 dark:border-slate-800">
-                  <span className="text-[10px] text-slate-500 block">Direct Calls</span>
-                  <span className="text-lg font-black text-white dark:text-white">
-                    {latestReport.metrics.calls_generated.value}
+                  <span className="text-[10px] text-slate-400 block">Direct Calls</span>
+                  <span className="text-lg font-black text-white">
+                    {latestReport.metrics.calls_generated.value.toLocaleString()}
                   </span>
                   <span className="text-[10px] font-bold text-emerald-400 block mt-0.5">
-                    +{latestReport.metrics.calls_generated.change_pct}%
+                    {latestReport.metrics.calls_generated.change_pct >= 0 ? '+' : ''}
+                    {latestReport.metrics.calls_generated.change_pct}%
                   </span>
                 </div>
 
                 <div className="p-3 bg-mca-void/40 dark:bg-slate-850 rounded-xl border border-white/10 dark:border-slate-800">
-                  <span className="text-[10px] text-slate-500 block">Qualified Leads</span>
-                  <span className="text-lg font-black text-white dark:text-white">
-                    {latestReport.metrics.qualified_inquiries.value}
+                  <span className="text-[10px] text-slate-400 block">Qualified Leads</span>
+                  <span className="text-lg font-black text-white">
+                    {latestReport.metrics.qualified_inquiries.value.toLocaleString()}
                   </span>
                   <span className="text-[10px] font-bold text-emerald-400 block mt-0.5">
-                    +{latestReport.metrics.qualified_inquiries.change_pct}%
+                    {latestReport.metrics.qualified_inquiries.change_pct >= 0 ? '+' : ''}
+                    {latestReport.metrics.qualified_inquiries.change_pct}%
                   </span>
                 </div>
 
                 <div className="p-3 bg-mca-void/40 dark:bg-slate-850 rounded-xl border border-white/10 dark:border-slate-800">
-                  <span className="text-[10px] text-slate-500 block">Website Visitors</span>
-                  <span className="text-lg font-black text-white dark:text-white">
+                  <span className="text-[10px] text-slate-400 block">Website Visitors</span>
+                  <span className="text-lg font-black text-white">
                     {latestReport.metrics.website_traffic.value.toLocaleString()}
                   </span>
                   <span className="text-[10px] font-bold text-emerald-400 block mt-0.5">
-                    +{latestReport.metrics.website_traffic.change_pct}%
+                    {latestReport.metrics.website_traffic.change_pct >= 0 ? '+' : ''}
+                    {latestReport.metrics.website_traffic.change_pct}%
                   </span>
                 </div>
 
                 <div className="p-3 bg-mca-void/40 dark:bg-slate-850 rounded-xl border border-white/10 dark:border-slate-800">
-                  <span className="text-[10px] text-slate-500 block">Google Maps Views</span>
-                  <span className="text-lg font-black text-white dark:text-white">
+                  <span className="text-[10px] text-slate-400 block">Google Maps Views</span>
+                  <span className="text-lg font-black text-white">
                     {latestReport.metrics.google_maps_views.value.toLocaleString()}
                   </span>
                   <span className="text-[10px] font-bold text-emerald-400 block mt-0.5">
-                    +{latestReport.metrics.google_maps_views.change_pct}%
+                    {latestReport.metrics.google_maps_views.change_pct >= 0 ? '+' : ''}
+                    {latestReport.metrics.google_maps_views.change_pct}%
                   </span>
                 </div>
               </div>
 
-              <p className="text-xs text-slate-300 dark:text-slate-500 leading-relaxed bg-mca-void/40 dark:bg-slate-850 p-3.5 rounded-xl border border-white/10 dark:border-slate-800">
+              <p className="text-xs text-slate-300 leading-relaxed bg-mca-void/40 dark:bg-slate-850 p-3.5 rounded-xl border border-white/10 dark:border-slate-800">
                 {latestReport.executive_summary}
+              </p>
+            </div>
+          ) : (
+            <div className="bg-mca-card dark:bg-mca-hover rounded-xl border border-white/10 dark:border-slate-800 p-8 shadow-sm text-center">
+              <FileText className="w-10 h-10 text-slate-600 mx-auto mb-2.5" />
+              <h3 className="text-sm font-bold text-white mb-1">No Reports Published Yet</h3>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                Your monthly performance reports will appear here once published by your account manager.
               </p>
             </div>
           )}
@@ -318,21 +348,22 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
         <div className="space-y-6">
           {/* Upcoming Strategy Session Card */}
           {upcomingMeeting && (
-            <div className="bg-gradient-to-br from-indigo-950/40 to-purple-950/40 dark:from-slate-900 dark:to-indigo-950/40 rounded-xl border border-indigo-800/50 dark:border-indigo-900/60 p-6 shadow-sm space-y-4">
+            <div className="bg-gradient-to-br from-indigo-950/40 to-purple-950/40 rounded-xl border border-indigo-800/50 p-6 shadow-sm space-y-4">
               <div className="flex items-center justify-between">
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white uppercase">
                   Strategy Session
                 </span>
-                <span className="text-xs text-indigo-400 dark:text-indigo-400 font-semibold flex items-center gap-1">
-                  <Calendar className="w-3.5 h-3.5" /> Tomorrow
+                <span className="text-xs text-indigo-400 font-semibold flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5" />{' '}
+                  {new Date(upcomingMeeting.scheduled_for).toLocaleDateString()}
                 </span>
               </div>
 
               <div>
-                <h4 className="text-sm font-bold text-white dark:text-white">
+                <h4 className="text-sm font-bold text-white">
                   {upcomingMeeting.title}
                 </h4>
-                <div className="text-xs text-slate-300 dark:text-slate-500 mt-1">
+                <div className="text-xs text-slate-300 mt-1">
                   Hosted by {upcomingMeeting.host_name} • {upcomingMeeting.duration_minutes} min
                 </div>
               </div>
@@ -351,10 +382,10 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
             </div>
           )}
 
-          {/* Upcoming Deliverables Card */}
+          {/* Recent Deliverables Card */}
           <div className="bg-mca-card dark:bg-mca-hover rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-white/5 dark:border-slate-800">
-              <h4 className="text-xs font-bold text-white dark:text-white uppercase tracking-wider">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">
                 Recent Deliverables
               </h4>
               <button
@@ -365,33 +396,43 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
               </button>
             </div>
 
-            <div className="space-y-3">
-              {deliverables.slice(0, 3).map((del) => (
-                <div
-                  key={del.deliverable_id}
-                  onClick={() => onNavigateTab('deliverables')}
-                  className="p-3 rounded-xl bg-mca-void/40 dark:bg-slate-850 border border-white/10 dark:border-slate-800 hover:border-indigo-700/60 transition-colors cursor-pointer space-y-1"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-slate-100 dark:text-slate-200 truncate max-w-[180px]">
-                      {del.title}
-                    </span>
-                    <span className="text-[10px] font-bold text-indigo-400 dark:text-indigo-400">
-                      {del.status}
-                    </span>
+            {deliverables.length > 0 ? (
+              <div className="space-y-3">
+                {deliverables.slice(0, 3).map((del) => (
+                  <div
+                    key={del.deliverable_id}
+                    onClick={() => onNavigateTab('deliverables')}
+                    className="p-3 rounded-xl bg-mca-void/40 dark:bg-slate-850 border border-white/10 dark:border-slate-800 hover:border-indigo-700/60 transition-colors cursor-pointer space-y-1"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-slate-100 truncate max-w-[180px]">
+                        {del.title}
+                      </span>
+                      <span className="text-[10px] font-bold text-indigo-400">
+                        {del.status}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {del.service_name} • {del.file_size}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-slate-500">
-                    {del.service_name} • {del.file_size}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="py-6 text-center text-slate-400 space-y-1.5">
+                <Package className="w-8 h-8 text-slate-600 mx-auto" />
+                <p className="text-xs font-semibold text-slate-300">No Deliverables Yet</p>
+                <p className="text-[11px] text-slate-500">
+                  Deliverables will appear here once uploaded by your account manager.
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Open Requests Status */}
           <div className="bg-mca-card dark:bg-mca-hover rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-white/5 dark:border-slate-800">
-              <h4 className="text-xs font-bold text-white dark:text-white uppercase tracking-wider">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">
                 Open Client Requests
               </h4>
               <button
@@ -410,14 +451,14 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
                   className="p-3 rounded-xl bg-mca-void/40 dark:bg-slate-850 border border-white/10 dark:border-slate-800 hover:border-indigo-700/60 transition-colors cursor-pointer text-xs space-y-1"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-100 dark:text-slate-200 truncate max-w-[170px]">
+                    <span className="font-bold text-slate-100 truncate max-w-[170px]">
                       {req.subject}
                     </span>
-                    <span className="text-[10px] font-bold text-amber-400 dark:text-amber-400">
+                    <span className="text-[10px] font-bold text-amber-400">
                       {req.status}
                     </span>
                   </div>
-                  <div className="text-[10px] text-slate-500">
+                  <div className="text-[10px] text-slate-400">
                     {req.category} • Priority: {req.priority}
                   </div>
                 </div>
@@ -431,7 +472,7 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
 
               <button
                 onClick={onOpenRequestModal}
-                className="w-full py-2 rounded-xl border border-white/10 dark:border-slate-700 hover:bg-mca-void/40 dark:hover:bg-slate-800 text-slate-200 dark:text-slate-200 text-xs font-semibold transition-colors mt-2"
+                className="w-full py-2 rounded-xl border border-white/10 dark:border-slate-700 hover:bg-mca-void/40 dark:hover:bg-slate-800 text-slate-200 text-xs font-semibold transition-colors mt-2"
               >
                 + Submit New Request
               </button>

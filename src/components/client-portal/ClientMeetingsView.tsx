@@ -168,6 +168,12 @@ export const ClientMeetingsView: React.FC<ClientMeetingsViewProps> = ({
               )}
             </div>
           ))}
+
+          {pastMeetings.length === 0 && (
+            <div className="p-8 text-center text-xs text-slate-400">
+              No past meetings recorded yet.
+            </div>
+          )}
         </div>
       </div>
 
@@ -215,7 +221,7 @@ export const ClientMeetingsView: React.FC<ClientMeetingsViewProps> = ({
               </a>
 
               <p className="text-[11px] text-center text-slate-400">
-                Prefer a quick message? You can also message Sophia in the Communication Center.
+                Prefer a quick message? Send a message directly to your account team in the Messages tab.
               </p>
             </div>
           </div>
