@@ -1159,15 +1159,20 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                                   new Date(a.timestamp).getTime() -
                                   new Date(b.timestamp).getTime()
                               );
-                            const firstContact = leadActivities.find((a) =>
-                              [
-                                'call_attempted',
-                                'call_completed',
-                                'call_connected',
-                                'call_started',
-                                'ai_call_made',
-                                'sms_sent',
-                              ].includes(a.type)
+                            const firstContact = leadActivities.find(
+                              (a) =>
+                                [
+                                  'call_attempted',
+                                  'call_completed',
+                                  'call_connected',
+                                  'call_started',
+                                  'ai_call_made',
+                                  'sms_sent',
+                                ].includes(a.type) &&
+                                !(
+                                  a.type === 'sms_sent' &&
+                                  String((a.metadata as any)?.status || '').toUpperCase() === 'FAILED'
+                                )
                             );
                             const isSmsFirst =
                               lead.first_connection_label === 'SMS-1' ||

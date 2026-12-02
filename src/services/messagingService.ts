@@ -11,8 +11,8 @@ import {
   LeadSMSUnreadInfo,
 } from '../types';
 import { getAgencyConfig } from './agencyConfig.js';
-import { addActivity, updateLead, getLeads, markLeadContacted } from './leadService.js';
-import { saveCommunication } from './communicationService.js';
+import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
+import { getCommunications, saveCommunication } from './communicationService.js';
 
 const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
@@ -133,6 +133,35 @@ export function validateAndNormalizePhone(phone?: string): PhoneValidationResult
     original,
     reason: 'Invalid phone number format. Must contain at least 10 digits.',
   };
+}
+
+export function normalizePhoneLast10(phone?: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+export function messageMatchesLead(
+  msg: Partial<SMSMessage> & { leadDbId?: number | string },
+  lead: Partial<Lead>
+): boolean {
+  if (!msg || !lead) return false;
+  if (lead.lead_id && msg.lead_id && String(msg.lead_id) === String(lead.lead_id)) {
+    return true;
+  }
+  if (lead.id !== undefined && msg.lead_id && String(msg.lead_id) === String(lead.id)) {
+    return true;
+  }
+  if (lead.id !== undefined && msg.leadDbId !== undefined && String(msg.leadDbId) === String(lead.id)) {
+    return true;
+  }
+  const leadLast10 = normalizePhoneLast10(lead.phone_e164 || lead.phone);
+  if (leadLast10 && leadLast10.length >= 10) {
+    const msgLast10 = normalizePhoneLast10(msg.phone_e164 || msg.phone_number || msg.raw_phone);
+    if (msgLast10 && msgLast10 === leadLast10) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -325,49 +354,138 @@ export function detectSMSPersonalizationLevel(lead: Lead): PersonalizationLevel 
 /**
  * Storage for SMS Messages
  */
-let lastInboundSync = 0;
+let lastSmsSync = 0;
+
+function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?: string): SMSStatus {
+  const s = String(rawStatus || '').trim().toUpperCase();
+  const isInbound = String(direction || '').toUpperCase() === 'INBOUND';
+  if (isInbound) {
+    if (s === 'OPTED_OUT' || detectOptOutKeyword(String(text || '')).isOptOut) {
+      return 'OPTED_OUT';
+    }
+    return 'RECEIVED';
+  }
+  if (s === 'FAILED' || s === 'ERROR' || s === 'UNDELIVERED' || s === 'DELIVERY_FAILED' || s === 'REJECTED') {
+    return 'FAILED';
+  }
+  if (s === 'DELIVERED') return 'DELIVERED';
+  if (s === 'QUEUED') return 'QUEUED';
+  return 'SENT';
+}
+
+function mapServerSmsRecord(r: any): SMSMessage {
+  const ts = r.sentAt
+    ? new Date(r.sentAt).toISOString()
+    : r.createdAt
+    ? new Date(r.createdAt).toISOString()
+    : new Date().toISOString();
+  const deliveredIso = r.deliveredAt ? new Date(r.deliveredAt).toISOString() : undefined;
+  const rawPhone = String(r.phone || '');
+  const norm = validateAndNormalizePhone(rawPhone);
+  const text = String(r.message || r.content || '');
+  const dirUpper = String(r.direction || '').toUpperCase() === 'INBOUND' ? 'INBOUND' : 'OUTBOUND';
+  const pid = r.externalMessageId || `srv_${dirUpper === 'INBOUND' ? 'in' : 'out'}_${r.id}`;
+  const status = normalizeServerSmsStatus(r.status, dirUpper, text);
+  const { characterCount, segmentsCount } = calculateSmsSegments(text);
+
+  return {
+    sms_id: `sms-${dirUpper === 'INBOUND' ? 'in' : 'out'}-${r.id ?? pid}`,
+    db_id: typeof r.id === 'number' ? r.id : undefined,
+    lead_id: String(r.leadId || r.leadDbId || ''),
+    business_name: r.businessName || undefined,
+    contact_name: r.contactName || undefined,
+    phone_number: norm.valid ? norm.display : rawPhone,
+    phone_e164: norm.valid ? norm.e164 : rawPhone,
+    raw_phone: rawPhone,
+    direction: dirUpper,
+    content: text,
+    status,
+    provider_message_id: pid,
+    segments_count: segmentsCount,
+    character_count: characterCount,
+    sent_at: dirUpper === 'OUTBOUND' ? ts : undefined,
+    delivered_at: deliveredIso,
+    received_at: dirUpper === 'INBOUND' ? ts : undefined,
+    created_at: ts,
+    updated_at: deliveredIso || ts,
+    opt_out_status: status === 'OPTED_OUT',
+    is_read: typeof r.isRead === 'boolean' ? r.isRead : dirUpper === 'OUTBOUND',
+    read_at: r.readAt ?? null,
+    metadata: {
+      provider: r.provider || (dirUpper === 'INBOUND' ? 'Telnyx Inbound Webhook' : 'Telnyx Messaging v2'),
+      leadDbId: r.leadDbId,
+    },
+  };
+}
 
 /**
- * Pull inbound SMS stored by the Telnyx webhook (server/DB) into the local message store.
- * Throttled so the many getSMSMessages() callers don't hammer the API.
+ * Pull all SMS records (outbound, inbound, failed) stored in PostgreSQL into the local message store.
+ * Throttled so frequent callers don't spam the API.
  */
-async function syncInboundSMSFromServer(force = false): Promise<void> {
+async function syncSMSMessagesFromServer(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastInboundSync < 8000) return;
+  if (!force && now - lastSmsSync < 8000) return;
 
   const token = await getAuthToken();
   if (!token) return;
 
-  lastInboundSync = now;
+  lastSmsSync = now;
   try {
-    const res = await fetch('/api/sms/inbound', {
+    let res = await fetch('/api/sms/messages?limit=2000', {
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (res.status === 404) {
+      res = await fetch('/api/sms/inbound', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    }
     if (!res.ok) return;
     const data = await res.json();
-    const incoming: any[] = Array.isArray(data?.messages) ? data.messages : [];
-    if (incoming.length === 0) return;
+    const serverRows: any[] = Array.isArray(data?.messages) ? data.messages : [];
+    if (serverRows.length === 0) return;
 
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     const existing: SMSMessage[] = raw ? JSON.parse(raw) : [];
     const byPid = new Map<string, number>();
+    const byDbId = new Map<number, number>();
     existing.forEach((m, idx) => {
       if (m.provider_message_id) byPid.set(m.provider_message_id, idx);
+      if (typeof m.db_id === 'number') byDbId.set(m.db_id, idx);
     });
+
     const fresh: SMSMessage[] = [];
     let mutatedExisting = false;
 
-    for (const r of incoming) {
-      const pid = r.externalMessageId || `srv_in_${r.id}`;
-      const existingIdx = byPid.get(pid);
+    for (const r of serverRows) {
+      const mapped = mapServerSmsRecord(r);
+      const pid = mapped.provider_message_id;
+      const existingIdx =
+        (typeof mapped.db_id === 'number' ? byDbId.get(mapped.db_id) : undefined) ??
+        (pid ? byPid.get(pid) : undefined);
+
       if (existingIdx !== undefined) {
         const cur = existing[existingIdx];
-        const nextIsRead = typeof r.isRead === 'boolean' ? r.isRead : cur.is_read;
-        const nextReadAt = r.readAt ?? cur.read_at ?? null;
-        if (cur.db_id !== r.id || cur.is_read !== nextIsRead || cur.read_at !== nextReadAt) {
+        const nextStatus = mapped.status;
+        const nextDeliveredAt = mapped.delivered_at || cur.delivered_at;
+        const nextIsRead = typeof mapped.is_read === 'boolean' ? mapped.is_read : cur.is_read;
+        const nextReadAt = mapped.read_at ?? cur.read_at ?? null;
+        const nextLeadId = mapped.lead_id || cur.lead_id;
+        if (
+          cur.db_id !== mapped.db_id ||
+          cur.status !== nextStatus ||
+          cur.delivered_at !== nextDeliveredAt ||
+          cur.is_read !== nextIsRead ||
+          cur.read_at !== nextReadAt ||
+          cur.lead_id !== nextLeadId
+        ) {
           existing[existingIdx] = {
             ...cur,
-            db_id: r.id,
+            db_id: mapped.db_id ?? cur.db_id,
+            lead_id: nextLeadId,
+            business_name: cur.business_name || mapped.business_name,
+            contact_name: cur.contact_name || mapped.contact_name,
+            status: nextStatus,
+            delivered_at: nextDeliveredAt,
             is_read: nextIsRead,
             read_at: nextReadAt,
           };
@@ -375,34 +493,53 @@ async function syncInboundSMSFromServer(force = false): Promise<void> {
         }
         continue;
       }
-      const ts = r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString();
-      const phone = String(r.phone || '');
-      const text = String(r.message || '');
-      const stop = /^\s*(stop|stopall|unsubscribe|cancel|end|quit)\s*$/i.test(text);
-      fresh.push({
-        sms_id: `sms-in-${pid}`,
-        db_id: r.id,
-        lead_id: String(r.leadId),
-        phone_number: phone,
-        phone_e164: phone,
-        direction: 'INBOUND',
-        content: text,
-        status: stop ? 'OPTED_OUT' : 'RECEIVED',
-        provider_message_id: pid,
-        received_at: ts,
-        created_at: ts,
-        updated_at: ts,
-        is_read: typeof r.isRead === 'boolean' ? r.isRead : undefined,
-        read_at: r.readAt ?? null,
-        metadata: { provider: 'Telnyx Inbound Webhook' },
-      } as SMSMessage);
+
+      fresh.push(mapped);
     }
 
     if (fresh.length > 0 || mutatedExisting) {
-      saveAllSMSMessages([...fresh, ...existing]);
+      const merged = [...fresh, ...existing].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      saveAllSMSMessages(merged);
     }
   } catch (e) {
-    console.warn('Inbound SMS sync skipped', e);
+    console.warn('Server SMS sync skipped', e);
+  }
+}
+
+export async function reconcileSmsStatusOnServer(): Promise<{
+  ran: boolean;
+  correctedLeads: number;
+  matchedSmsRecords: number;
+  unmatchedSmsRecords: number;
+  linkedOrphanSms: number;
+  activitiesCreated: number;
+} | null> {
+  const token = await getAuthToken();
+  if (!token) return null;
+
+  try {
+    const res = await fetch('/api/sms/reconcile', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      ran: Boolean(data?.ran),
+      correctedLeads: Number(data?.correctedLeads || 0),
+      matchedSmsRecords: Number(data?.matchedSmsRecords || 0),
+      unmatchedSmsRecords: Number(data?.unmatchedSmsRecords || 0),
+      linkedOrphanSms: Number(data?.linkedOrphanSms || 0),
+      activitiesCreated: Number(data?.activitiesCreated || 0),
+    };
+  } catch (e) {
+    console.warn('SMS status reconciliation request skipped', e);
+    return null;
   }
 }
 
@@ -513,24 +650,174 @@ export async function markLeadSMSAsRead(
 
 export async function getSMSMessages(leadId?: string, forceSync = false): Promise<SMSMessage[]> {
   try {
-    await syncInboundSMSFromServer(forceSync);
+    await syncSMSMessagesFromServer(forceSync);
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
-    let messages: SMSMessage[] = raw ? JSON.parse(raw) : [];
-
-    if (messages.length === 0) {
-      // Seed sample initial SMS conversations if empty for rich preview
-      messages = await seedInitialSMSMessages();
-      saveAllSMSMessages(messages);
-    }
+    const messages: SMSMessage[] = raw ? JSON.parse(raw) : [];
 
     if (leadId) {
-      return messages.filter((m) => m.lead_id === leadId);
+      return messages
+        .filter((m) => String(m.lead_id) === String(leadId))
+        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
     }
     return messages;
   } catch (e) {
     console.error('Error fetching SMS messages', e);
     return [];
   }
+}
+
+/**
+ * Fetches complete chronological SMS history for a single lead from DB + local storage + communication logs,
+ * matching reliably across lead_id, numeric id, and normalized 10-digit phone number.
+ */
+export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<SMSMessage[]> {
+  const byKey = new Map<string, SMSMessage>();
+  const contentKeyToPrimaryKey = new Map<string, string>();
+
+  const makeDedupKey = (m: SMSMessage): string => {
+    if (typeof m.db_id === 'number') return `db:${m.db_id}`;
+    if (m.provider_message_id) return `pid:${m.provider_message_id}`;
+    const twoMinBucket = Math.floor(new Date(m.sent_at || m.received_at || m.created_at).getTime() / 120000);
+    return `txt:${m.direction}:${twoMinBucket}:${String(m.content || '').trim()}`;
+  };
+
+  const makeContentBucketKey = (m: SMSMessage): string | null => {
+    const trimmed = String(m.content || '').trim();
+    if (!trimmed) return null;
+    const ts = new Date(m.sent_at || m.received_at || m.created_at).getTime();
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    const twoMinBucket = Math.floor(ts / 120000);
+    return `${m.direction}:${twoMinBucket}:${trimmed}`;
+  };
+
+  const addRecord = (m: SMSMessage) => {
+    const primaryKey = makeDedupKey(m);
+    const contentKey = makeContentBucketKey(m);
+    const matchedKey = byKey.has(primaryKey)
+      ? primaryKey
+      : contentKey && contentKeyToPrimaryKey.has(contentKey)
+      ? contentKeyToPrimaryKey.get(contentKey)!
+      : primaryKey;
+
+    const existing = byKey.get(matchedKey);
+    if (!existing) {
+      byKey.set(matchedKey, m);
+      if (contentKey) contentKeyToPrimaryKey.set(contentKey, matchedKey);
+      return;
+    }
+    const merged: SMSMessage = {
+      ...existing,
+      ...m,
+      sms_id: existing.sms_id || m.sms_id,
+      db_id: m.db_id ?? existing.db_id,
+      provider_message_id: existing.provider_message_id && !m.provider_message_id
+        ? existing.provider_message_id
+        : m.db_id !== undefined
+        ? m.provider_message_id || existing.provider_message_id
+        : existing.provider_message_id || m.provider_message_id,
+      reply_analysis: existing.reply_analysis || m.reply_analysis,
+      sms_type: existing.sms_type || m.sms_type,
+      is_read: typeof m.is_read === 'boolean' ? m.is_read : existing.is_read,
+    };
+    byKey.set(matchedKey, merged);
+    if (contentKey) contentKeyToPrimaryKey.set(contentKey, matchedKey);
+  };
+
+  // 1. Server/DB history (authoritative across lead_id, numeric id, and normalized phone)
+  if (forceSync) {
+    const token = await getAuthToken();
+    if (token) {
+      try {
+        const phoneQuery = lead.phone_e164 || lead.phone ? `?phone=${encodeURIComponent(lead.phone_e164 || lead.phone || '')}` : '';
+        const res = await fetch(`/api/sms/history/${encodeURIComponent(lead.lead_id)}${phoneQuery}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const serverRows: any[] = Array.isArray(data?.messages) ? data.messages : [];
+          for (const row of serverRows) {
+            addRecord(mapServerSmsRecord(row));
+          }
+        }
+      } catch (e) {
+        console.warn('getLeadSMSHistory server fetch failed, using cached history', e);
+      }
+    }
+  }
+
+  // 2. Local SMS storage (matches by lead_id, id, OR normalized phone)
+  try {
+    const raw = localStorage.getItem(SMS_STORAGE_KEY);
+    const localMsgs: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    for (const m of localMsgs) {
+      if (messageMatchesLead(m, lead)) {
+        addRecord({
+          ...m,
+          lead_id: lead.lead_id,
+          business_name: m.business_name || lead.business_name,
+        });
+      }
+    }
+  } catch {
+    // ignore storage read issues
+  }
+
+  // 3. Legacy communication service SMS logs
+  try {
+    const comms = getCommunications();
+    const leadPhoneNorm = validateAndNormalizePhone(lead.phone_e164 || lead.phone);
+    for (const c of comms) {
+      if (c.channel !== 'SMS') continue;
+      const commPhone = String(c.metadata?.phone_e164 || c.metadata?.phone_number || '');
+      const matches =
+        String(c.lead_id) === String(lead.lead_id) ||
+        (lead.id !== undefined && String(c.lead_id) === String(lead.id)) ||
+        (commPhone &&
+          normalizePhoneLast10(commPhone) !== '' &&
+          normalizePhoneLast10(commPhone) === normalizePhoneLast10(leadPhoneNorm.e164 || lead.phone));
+      if (!matches) continue;
+
+      const ts = c.timestamp || new Date().toISOString();
+      const { characterCount, segmentsCount } = calculateSmsSegments(c.content || '');
+      const isFailed = String(c.status || '').toUpperCase() === 'FAILED';
+      const isOptOut = Boolean(c.metadata?.opt_out) || String(c.status || '').toUpperCase() === 'CANCELLED';
+
+      addRecord({
+        sms_id: c.metadata?.sms_id || c.communication_id || `comm-${ts}`,
+        lead_id: lead.lead_id,
+        business_name: lead.business_name,
+        contact_name: lead.contact_name,
+        phone_number: c.metadata?.phone_number || leadPhoneNorm.display || commPhone || '',
+        phone_e164: c.metadata?.phone_e164 || leadPhoneNorm.e164 || commPhone || '',
+        direction: c.direction === 'INBOUND' ? 'INBOUND' : 'OUTBOUND',
+        content: c.content || '',
+        status: isFailed
+          ? 'FAILED'
+          : isOptOut
+          ? 'OPTED_OUT'
+          : c.direction === 'INBOUND'
+          ? 'RECEIVED'
+          : c.status === 'DELIVERED'
+          ? 'DELIVERED'
+          : 'SENT',
+        provider_message_id: c.metadata?.provider_message_id || c.provider_id,
+        sms_type: c.metadata?.sms_type,
+        segments_count: segmentsCount,
+        character_count: characterCount,
+        sent_at: c.direction === 'OUTBOUND' ? ts : undefined,
+        received_at: c.direction === 'INBOUND' ? ts : undefined,
+        created_at: ts,
+        updated_at: ts,
+        opt_out_status: isOptOut,
+      });
+    }
+  } catch {
+    // ignore comm read issues
+  }
+
+  return Array.from(byKey.values()).sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+  );
 }
 
 export async function saveSMSMessage(msg: SMSMessage): Promise<SMSMessage> {
@@ -563,6 +850,212 @@ function saveAllSMSMessages(messages: SMSMessage[]): void {
   } catch (e) {
     console.error('Failed to save SMS messages', e);
   }
+}
+
+/**
+ * Uploads any browser-local SMS records (e.g. from older sessions where DB write failed or timed out)
+ * directly to Neon /api/leads/:id/sms idempotently and reconciles New Lead -> Contacted.
+ */
+export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
+  uploadedCount: number;
+  correctedLeads: number;
+}> {
+  if (typeof window === 'undefined' || !leads || leads.length === 0) {
+    return { uploadedCount: 0, correctedLeads: 0 };
+  }
+  const token = await getAuthToken();
+  if (!token) return { uploadedCount: 0, correctedLeads: 0 };
+
+  // Build active lead lookup indexes
+  const byLeadId = new Map<string, Lead>();
+  const byDbId = new Map<string, Lead>();
+  const byPhoneLast10 = new Map<string, Lead>();
+  for (const l of leads) {
+    if (l.lead_id) byLeadId.set(String(l.lead_id), l);
+    if (l.id !== undefined && l.id !== null) byDbId.set(String(l.id), l);
+    const p10 = normalizePhoneLast10(l.phone_e164 || l.phone);
+    if (p10.length >= 10) byPhoneLast10.set(p10, l);
+  }
+
+  // Fetch existing server SMS to avoid redundant POSTs
+  const serverExtIds = new Set<string>();
+  const serverBuckets = new Set<string>();
+  try {
+    const res = await fetch('/api/sms/messages?limit=5000', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const rows: any[] = Array.isArray(data?.messages) ? data.messages : [];
+      for (const r of rows) {
+        if (r.externalMessageId) serverExtIds.add(String(r.externalMessageId));
+        const tsMs = new Date(r.sentAt || r.createdAt || 0).getTime();
+        const dir = String(r.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+        const p10 = normalizePhoneLast10(r.phone);
+        const leadKey = r.leadId ? String(r.leadId) : p10;
+        const msgText = String(r.message || '').trim();
+        if (leadKey && msgText && Number.isFinite(tsMs) && tsMs > 0) {
+          serverBuckets.add(`${leadKey}:${dir}:${Math.floor(tsMs / 120000)}:${msgText}`);
+          if (p10) serverBuckets.add(`${p10}:${dir}:${Math.floor(tsMs / 120000)}:${msgText}`);
+        }
+      }
+    }
+  } catch {
+    return { uploadedCount: 0, correctedLeads: 0 };
+  }
+
+  interface LocalSmsCandidate {
+    lead: Lead;
+    phone: string;
+    message: string;
+    direction: 'Outbound' | 'Inbound';
+    status: string;
+    externalMessageId: string;
+    sentAt: string;
+  }
+
+  const candidates: LocalSmsCandidate[] = [];
+  const seenLocalKeys = new Set<string>();
+
+  const pushCandidate = (
+    leadRef: string | undefined,
+    phoneRef: string | undefined,
+    messageText: string,
+    direction: 'Outbound' | 'Inbound',
+    status: string,
+    extId: string,
+    tsIso: string
+  ) => {
+    const msg = String(messageText || '').trim();
+    if (!msg) return;
+    const p10 = normalizePhoneLast10(phoneRef);
+    const lead =
+      (leadRef ? byLeadId.get(String(leadRef)) || byDbId.get(String(leadRef)) : undefined) ||
+      (p10.length >= 10 ? byPhoneLast10.get(p10) : undefined);
+    if (!lead) return;
+
+    const tsMs = new Date(tsIso).getTime();
+    const bucket = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 120000) : 0;
+    const dirKey = direction.toLowerCase();
+    const localKey = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
+    if (seenLocalKeys.has(localKey)) return;
+    seenLocalKeys.add(localKey);
+
+    if (extId && serverExtIds.has(extId)) return;
+    const serverLeadBucket = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
+    const serverPhoneBucket = p10 ? `${p10}:${dirKey}:${bucket}:${msg}` : '';
+    if (serverBuckets.has(serverLeadBucket) || (serverPhoneBucket && serverBuckets.has(serverPhoneBucket))) {
+      return;
+    }
+
+    candidates.push({
+      lead,
+      phone: phoneRef || lead.phone_e164 || lead.phone || '',
+      message: msg,
+      direction,
+      status,
+      externalMessageId: extId || `local-backfill-${lead.lead_id}-${tsMs || Date.now()}`,
+      sentAt: Number.isFinite(tsMs) && tsMs > 0 ? new Date(tsMs).toISOString() : new Date().toISOString(),
+    });
+  };
+
+  // Source 1: mca_sms_messages_v1 (skip records that already came from server with db_id)
+  try {
+    const raw = localStorage.getItem(SMS_STORAGE_KEY);
+    const msgs: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    for (const m of msgs) {
+      if (typeof m.db_id === 'number') continue;
+      pushCandidate(
+        m.lead_id,
+        m.phone_e164 || m.phone_number || m.raw_phone,
+        m.content,
+        m.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
+        m.status || (m.direction === 'INBOUND' ? 'RECEIVED' : 'SENT'),
+        m.provider_message_id || m.sms_id,
+        m.sent_at || m.received_at || m.created_at
+      );
+    }
+  } catch {
+    // ignore storage parse failure
+  }
+
+  // Source 2: mca_communications_v1
+  try {
+    const comms = getCommunications();
+    for (const c of comms) {
+      if (c.channel !== 'SMS') continue;
+      pushCandidate(
+        c.lead_id,
+        c.metadata?.phone_e164 || c.metadata?.phone_number,
+        c.content,
+        c.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
+        String(c.status || '').toUpperCase() === 'FAILED'
+          ? 'FAILED'
+          : c.direction === 'INBOUND'
+          ? 'RECEIVED'
+          : 'SENT',
+        c.metadata?.provider_message_id || c.metadata?.sms_id || c.communication_id,
+        c.timestamp
+      );
+    }
+  } catch {
+    // ignore comms read failure
+  }
+
+  // Source 3: mca_leads_activities (sms_sent)
+  try {
+    const acts = getActivities();
+    for (const a of acts) {
+      const t = a.activity_type || a.type;
+      if (t !== 'sms_sent' && t !== 'sms_received') continue;
+      const st = String((a.metadata as any)?.status || '').toUpperCase() || (t === 'sms_received' ? 'RECEIVED' : 'SENT');
+      pushCandidate(
+        a.lead_id,
+        (a.metadata as any)?.phone_e164 || (a.metadata as any)?.phone_number,
+        a.description,
+        t === 'sms_received' ? 'Inbound' : 'Outbound',
+        st,
+        (a.metadata as any)?.provider_message_id || (a.metadata as any)?.sms_id || a.id,
+        a.timestamp
+      );
+    }
+  } catch {
+    // ignore activity read failure
+  }
+
+  let uploadedCount = 0;
+  for (const item of candidates) {
+    try {
+      const resp = await fetch(`/api/leads/${encodeURIComponent(item.lead.lead_id)}/sms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          phone: item.phone,
+          message: item.message,
+          direction: item.direction,
+          status: item.status,
+          provider: 'Telnyx Messaging v2 (Synced)',
+          externalMessageId: item.externalMessageId,
+          sentAt: item.sentAt,
+        }),
+      });
+      if (resp.ok) {
+        uploadedCount += 1;
+      }
+    } catch {
+      // retry next cycle
+    }
+  }
+
+  let correctedLeads = 0;
+  if (uploadedCount > 0) {
+    const rec = await reconcileSmsStatusOnServer().catch(() => null);
+    correctedLeads = rec?.correctedLeads || 0;
+  }
+  return { uploadedCount, correctedLeads };
 }
 
 /**
@@ -735,6 +1228,12 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
 
   let providerMessageId = `msg_sim_${Date.now()}`;
   let status: SMSStatus = 'SENT';
+  let serverContacted: {
+    changed?: boolean;
+    status?: string;
+    firstConnectionAttempt?: string;
+    firstConnectionLabel?: string;
+  } | null = null;
 
   try {
     const token = await getAuthToken();
@@ -756,14 +1255,64 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     if (res.ok) {
       const data = await res.json();
       providerMessageId = data.provider_message_id || providerMessageId;
+      serverContacted = data.contacted || null;
       status = 'SENT'; // accepted by Telnyx; final delivery is only known from the carrier report
+
+      if (data.dbSynced === false) {
+        await fetch(`/api/leads/${encodeURIComponent(lead.lead_id)}/sms`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            phone: phoneVal.e164 || phoneVal.display,
+            message: content,
+            direction: 'Outbound',
+            status: 'SENT',
+            provider: 'Telnyx Messaging v2',
+            externalMessageId: providerMessageId,
+            sentAt: data.sent_at || new Date().toISOString(),
+          }),
+        }).catch(() => {});
+      }
     } else {
       const errData = await res.json().catch(() => ({}));
-      console.error('SMS provider rejected the message:', errData?.error || res.status);
-      status = 'FAILED';
+      const errMsg = errData?.error || `SMS provider rejected the message (HTTP ${res.status})`;
+      console.error('SMS provider rejected the message:', errMsg);
+      throw new Error(errMsg);
     }
-  } catch (e) {
-    console.warn('Backend SMS send request error, falling back to local dispatch simulation', e);
+  } catch (e: any) {
+    // Record the failed attempt locally for SMS History WITHOUT marking the lead Contacted or SMS-1
+    const failTs = new Date().toISOString();
+    await saveSMSMessage({
+      sms_id: `sms-fail-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      lead_id: lead.lead_id,
+      contact_id: lead.contact_name,
+      business_name: lead.business_name,
+      contact_name: lead.contact_name,
+      phone_number: phoneVal.display,
+      phone_e164: phoneVal.e164,
+      raw_phone: phoneVal.original,
+      direction: 'OUTBOUND',
+      content,
+      status: 'FAILED',
+      provider_message_id: providerMessageId,
+      sms_type: smsType,
+      personalization_level: personalizationLevel,
+      segments_count: segmentsCount,
+      character_count: characterCount,
+      sent_at: failTs,
+      created_at: failTs,
+      updated_at: failTs,
+      consent_status: 'IMPLIED',
+      opt_out_status: false,
+      metadata: {
+        provider: 'Telnyx Messaging Network',
+        error: e?.message || 'SMS send failed',
+      },
+    }).catch(() => {});
+    throw e instanceof Error ? e : new Error('Failed to send SMS');
   }
 
   const timestamp = new Date().toISOString();
@@ -787,7 +1336,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     segments_count: segmentsCount,
     character_count: characterCount,
     sent_at: timestamp,
-    delivered_at: timestamp,
+    delivered_at: (status as SMSStatus) === 'DELIVERED' ? timestamp : undefined,
     created_at: timestamp,
     updated_at: timestamp,
     consent_status: 'IMPLIED',
@@ -849,26 +1398,34 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   }
 
   // 3. New Lead -> Contacted and 1st connection -> SMS-1 in the main DB as soon as SMS goes out
-  if (status !== 'FAILED') {
-    const contactedOk = await markLeadContacted(lead.lead_id, 'SMS', lead.pipeline_stage);
-    if (!contactedOk && typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('lead-stage-changed', {
-          detail: {
-            leadId: lead.lead_id,
-            changed: lead.pipeline_stage === 'New Lead',
-            status: lead.pipeline_stage === 'New Lead' ? 'Contacted' : lead.pipeline_stage,
-            channel: 'SMS',
-            firstConnectionAttempt: lead.first_connection_attempt || timestamp,
-            firstConnectionLabel: lead.first_connection_label || (!lead.first_connection_attempt ? 'SMS-1' : undefined),
-          },
-        })
-      );
-    }
+  const contactedOk = await markLeadContacted(lead.lead_id, 'SMS', lead.pipeline_stage);
+  const normalizedStage = String(lead.pipeline_stage || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]+/g, ' ');
+  const wasNewLead = !normalizedStage || normalizedStage === 'new lead' || normalizedStage === 'new';
 
-    // Replying to a lead clears its unread SMS indicator for the active user
-    await markLeadSMSAsRead(lead.lead_id);
+  if (!contactedOk && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('lead-stage-changed', {
+        detail: {
+          leadId: lead.lead_id,
+          changed: Boolean(serverContacted?.changed) || wasNewLead,
+          status: serverContacted?.status || (wasNewLead ? 'Contacted' : lead.pipeline_stage),
+          channel: 'SMS',
+          firstConnectionAttempt:
+            serverContacted?.firstConnectionAttempt || lead.first_connection_attempt || timestamp,
+          firstConnectionLabel:
+            serverContacted?.firstConnectionLabel ||
+            lead.first_connection_label ||
+            (!lead.first_connection_attempt ? 'SMS-1' : undefined),
+        },
+      })
+    );
   }
+
+  // Replying to a lead clears its unread SMS indicator for the active user
+  await markLeadSMSAsRead(lead.lead_id);
 
   return { success: true, message, activity };
 }
@@ -967,12 +1524,15 @@ export async function receiveInboundSMS(options: ReceiveSMSOptions): Promise<{
     };
     addActivity(optOutActivity);
   } else {
-    // Pipeline Automation: If a reply is received from a New Lead -> Contacted
-    if (lead && lead.pipeline_stage === 'New Lead') {
+    // Pipeline Automation: If a reply is received from a New Lead -> Contacted, preserving later stages
+    if (lead) {
+      const stageNorm = String(lead.pipeline_stage || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+      const isNew = !stageNorm || stageNorm === 'new lead' || stageNorm === 'new' || stageNorm === 'new leads';
       updateLead(leadId, {
-        pipeline_stage: 'Contacted',
+        ...(isNew ? { pipeline_stage: 'Contacted' } : {}),
+        last_activity_at: timestamp,
       });
-      stageChanged = true;
+      if (isNew) stageChanged = true;
     }
   }
 
@@ -1134,79 +1694,11 @@ function fallbackLocalReplyAnalysis(replyText: string, lead?: Lead): SophiaReply
     };
   }
 
-  return {
+    return {
     intent: 'Unclear',
     summary: 'Prospect reply requires manual review.',
     suggested_response: `Thanks for getting back to me! Would you like me to send over the brief overview for ${businessName}?`,
     recommended_next_action: 'Review conversation and reply with tailored clarification.',
     confidence: 0.7,
   };
-}
-
-/**
- * Seed realistic initial SMS messages across top leads for an immediate working state
- */
-async function seedInitialSMSMessages(): Promise<SMSMessage[]> {
-  const leads = await getLeads();
-  const sampleLead = leads[0];
-  if (!sampleLead) return [];
-
-  const timestamp1 = new Date(Date.now() - 3600000 * 2).toISOString();
-  const timestamp2 = new Date(Date.now() - 3600000 * 1.5).toISOString();
-
-  const phoneVal = validateAndNormalizePhone(sampleLead.phone);
-
-  return [
-    {
-      sms_id: `sms-seed-1`,
-      lead_id: sampleLead.lead_id,
-      contact_id: sampleLead.contact_name,
-      business_name: sampleLead.business_name,
-      contact_name: sampleLead.contact_name,
-      phone_number: phoneVal.display,
-      phone_e164: phoneVal.e164,
-      raw_phone: phoneVal.original,
-      direction: 'OUTBOUND',
-      content: `Hi ${sampleLead.contact_name ? sampleLead.contact_name.split(' ')[0] : sampleLead.business_name + ' team'} — Sophia from Marketing Charm Agency here. I noticed an opportunity with ${sampleLead.business_name}'s online presence in ${sampleLead.city || 'Oregon'} that could be worth a quick look. Open to a short breakdown?`,
-      status: 'DELIVERED',
-      provider_message_id: 'msg_telnyx_seed_out_1',
-      sms_type: 'Initial Outreach',
-      personalization_level: 'High',
-      segments_count: 2,
-      character_count: 228,
-      sent_at: timestamp1,
-      delivered_at: timestamp1,
-      created_at: timestamp1,
-      updated_at: timestamp1,
-      consent_status: 'IMPLIED',
-      opt_out_status: false,
-    },
-    {
-      sms_id: `sms-seed-2`,
-      lead_id: sampleLead.lead_id,
-      contact_id: sampleLead.contact_name,
-      business_name: sampleLead.business_name,
-      contact_name: sampleLead.contact_name,
-      phone_number: phoneVal.display,
-      phone_e164: phoneVal.e164,
-      raw_phone: phoneVal.original,
-      direction: 'INBOUND',
-      content: `Sure, what did you guys find? Send it over.`,
-      status: 'RECEIVED',
-      provider_message_id: 'msg_telnyx_seed_in_1',
-      segments_count: 1,
-      character_count: 42,
-      received_at: timestamp2,
-      created_at: timestamp2,
-      updated_at: timestamp2,
-      opt_out_status: false,
-      reply_analysis: {
-        intent: 'Interested',
-        summary: 'Prospect expressed interest and asked to receive the findings.',
-        suggested_response: `Great! I put together a 2-minute overview video and breakdown. Would you prefer me to text the link here or send to your email?`,
-        recommended_next_action: 'Send audit overview and schedule follow-up.',
-        confidence: 0.95,
-      },
-    },
-  ];
 }

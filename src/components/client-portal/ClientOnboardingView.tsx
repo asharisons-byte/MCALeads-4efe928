@@ -72,8 +72,11 @@ export const ClientOnboardingView: React.FC<ClientOnboardingViewProps> = ({
   const progressPct =
     derivedSteps.length > 0 ? Math.round((completedStepsCount / derivedSteps.length) * 100) : 0;
 
+  const canModifyOnboarding =
+    currentUser.role === 'Client Owner' || currentUser.role === 'Client Admin';
+
   const handleToggleStep = (stepId: string, isAutoStep: boolean) => {
-    if (isAutoStep) return;
+    if (isAutoStep || !canModifyOnboarding) return;
     toggleOnboardingStep(currentUser.client_id, stepId);
     onRefresh();
   };

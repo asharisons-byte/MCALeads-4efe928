@@ -421,32 +421,40 @@ export const ClientPortalAgencyHub: React.FC<ClientPortalAgencyHubProps> = ({
   const handleLaunchPortal = (specificRole?: ClientUserRole) => {
     if (!selectedClientId || !currentOrg) return;
 
-    const matched = specificRole
-      ? users.find((u) => u.role === specificRole) || users[0]
-      : users[0];
+    const targetRole: ClientUserRole = specificRole || 'Client Owner';
+    const exactMatch = users.find((u) => u.role === targetRole);
 
-    if (matched) {
-      onLaunchPortalAsUser(matched);
-    } else {
-      const previewUser: ClientPortalUser = {
-        user_id: `usr_${Date.now()}`,
-        client_id: selectedClientId,
-        name: currentOrg.owner_name || 'Client Owner',
-        email: currentOrg.owner_email || '',
-        role: specificRole || 'Client Owner',
-        title: 'Authorized Representative',
-        status: 'Active',
-        created_at: new Date().toISOString(),
-        notification_preferences: {
-          email_notifications: true,
-          portal_notifications: true,
-          report_notifications: true,
-          approval_notifications: true,
-          service_updates: true,
-        },
-      };
-      onLaunchPortalAsUser(previewUser);
+    if (exactMatch) {
+      onLaunchPortalAsUser(exactMatch);
+      return;
     }
+
+    // Construct an isolated role-preview user with the exact requested role so
+    // Client Owner, Client Admin, and Client Member permission boundaries can always be tested.
+    const baseName = currentOrg.owner_name || 'Client Contact';
+    const previewUser: ClientPortalUser = {
+      user_id: `usr_preview_${selectedClientId}_${targetRole.toLowerCase().replace(/\s+/g, '_')}`,
+      client_id: selectedClientId,
+      name: targetRole === 'Client Owner' ? baseName : `${baseName} (${targetRole} Preview)`,
+      email: currentOrg.owner_email || '',
+      role: targetRole,
+      title:
+        targetRole === 'Client Owner'
+          ? 'Owner / Primary Contact'
+          : targetRole === 'Client Admin'
+          ? 'Operations Admin (Preview)'
+          : 'Team Member (Preview)',
+      status: 'Active',
+      created_at: new Date().toISOString(),
+      notification_preferences: {
+        email_notifications: true,
+        portal_notifications: true,
+        report_notifications: true,
+        approval_notifications: true,
+        service_updates: true,
+      },
+    };
+    onLaunchPortalAsUser(previewUser);
   };
 
   return (

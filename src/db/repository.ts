@@ -66,6 +66,648 @@ export async function ensureLeadsYelpUrlColumn(): Promise<void> {
   await leadsYelpColumnInitPromise;
 }
 
+let inMemoryOrphanSms: any[] = [];
+let smsContactedReconcilePromise: Promise<SmsReconciliationResult> | null = null;
+let lastSmsContactedReconcileAt = 0;
+
+export interface SmsReconciliationResult {
+  ran: boolean;
+  correctedLeads: number;
+  matchedSmsRecords: number;
+  unmatchedSmsRecords: number;
+  linkedOrphanSms: number;
+  activitiesCreated: number;
+}
+
+export function normalizePhoneDigits(phone?: string | null): string {
+  return String(phone || '').replace(/\D/g, '');
+}
+
+export function getPhoneLast10(phone?: string | null): string | null {
+  const digits = normalizePhoneDigits(phone);
+  return digits.length >= 10 ? digits.slice(-10) : null;
+}
+
+export function isFailedSmsStatus(status?: string | null): boolean {
+  const norm = String(status || '').trim().toUpperCase();
+  return (
+    norm === 'FAILED' ||
+    norm === 'ERROR' ||
+    norm === 'UNDELIVERED' ||
+    norm === 'DELIVERY_FAILED' ||
+    norm === 'SENDING_FAILED' ||
+    norm === 'REJECTED' ||
+    norm === 'CANCELLED' ||
+    norm === 'BLOCKED'
+  );
+}
+
+export function isQualifiedSmsContact(msg?: { direction?: string | null; status?: string | null }): boolean {
+  if (!msg) return false;
+  const dir = String(msg.direction || '').trim().toLowerCase();
+  const st = String(msg.status || '').trim().toUpperCase();
+  if (dir === 'outbound' || !dir) {
+    return !isFailedSmsStatus(st);
+  }
+  if (dir === 'inbound') {
+    return st !== 'OPTED_OUT' && !isFailedSmsStatus(st);
+  }
+  return false;
+}
+
+function isSafePgInt(value: string | number | null | undefined): boolean {
+  const str = String(value ?? '').trim();
+  if (!/^\d+$/.test(str)) return false;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num > 0 && num <= 2147483647;
+}
+
+function isNewLeadStatusValue(status?: string | null): boolean {
+  const norm = String(status || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+  return !norm || norm === 'new lead' || norm === 'new' || norm === 'new leads';
+}
+
+function parseDateSafe(val: any): Date | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function reconcileInMemorySmsState(): SmsReconciliationResult {
+  let correctedLeads = 0;
+  let linkedOrphanSms = 0;
+  let activitiesCreated = 0;
+
+  const activeLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+  const activeByLast10 = new Map<string, any>();
+  const activeById = new Map<number, any>();
+
+  for (const mem of activeLeads) {
+    if (typeof mem.id === 'number') activeById.set(mem.id, mem);
+    const last10 = getPhoneLast10(mem.phoneE164 || mem.phone);
+    if (last10 && !activeByLast10.has(last10)) {
+      activeByLast10.set(last10, mem);
+    }
+  }
+
+  // 1. Relink orphan SMS or SMS on deleted leads when an active lead matches by normalized phone
+  const remainingOrphans: any[] = [];
+  for (const orphan of inMemoryOrphanSms) {
+    const last10 = getPhoneLast10(orphan?.phone);
+    const targetLead =
+      (orphan?.leadId && activeById.get(Number(orphan.leadId))) ||
+      (last10 ? activeByLast10.get(last10) : undefined);
+    if (targetLead) {
+      orphan.leadId = targetLead.id;
+      if (!Array.isArray(targetLead.sms)) targetLead.sms = [];
+      const alreadyOnLead = targetLead.sms.some(
+        (m: any) =>
+          m.id === orphan.id ||
+          (orphan.externalMessageId && m.externalMessageId === orphan.externalMessageId)
+      );
+      if (!alreadyOnLead) {
+        targetLead.sms.unshift(orphan);
+      }
+      linkedOrphanSms++;
+    } else {
+      remainingOrphans.push(orphan);
+    }
+  }
+  inMemoryOrphanSms = remainingOrphans;
+
+  for (const deletedLead of inMemoryLeads.filter((l) => l && l.deletedAt)) {
+    if (!Array.isArray(deletedLead.sms) || deletedLead.sms.length === 0) continue;
+    const stillUnlinked: any[] = [];
+    for (const msg of deletedLead.sms) {
+      const last10 = getPhoneLast10(msg?.phone || deletedLead.phoneE164 || deletedLead.phone);
+      const targetLead = last10 ? activeByLast10.get(last10) : undefined;
+      if (targetLead) {
+        msg.leadId = targetLead.id;
+        if (!Array.isArray(targetLead.sms)) targetLead.sms = [];
+        const alreadyOnLead = targetLead.sms.some(
+          (m: any) =>
+            m.id === msg.id ||
+            (msg.externalMessageId && m.externalMessageId === msg.externalMessageId)
+        );
+        if (!alreadyOnLead) {
+          targetLead.sms.unshift(msg);
+        }
+        linkedOrphanSms++;
+      } else {
+        stillUnlinked.push(msg);
+      }
+    }
+    deletedLead.sms = stillUnlinked;
+  }
+
+  // 2. Count matched & unmatched SMS and reconcile lead stages/timestamps without downgrading later stages
+  let matchedSmsRecords = 0;
+  let unmatchedSmsRecords = inMemoryOrphanSms.length;
+  for (const deletedLead of inMemoryLeads.filter((l) => l && l.deletedAt)) {
+    unmatchedSmsRecords += Array.isArray(deletedLead.sms) ? deletedLead.sms.length : 0;
+  }
+
+  for (const mem of activeLeads) {
+    const leadSmsList: any[] = Array.isArray(mem.sms) ? mem.sms : [];
+    matchedSmsRecords += leadSmsList.length;
+
+    // Backfill missing in-memory activities idempotently
+    for (const m of leadSmsList) {
+      const dir = String(m?.direction || 'Outbound').toLowerCase();
+      const st = String(m?.status || 'Sent').toUpperCase();
+      const expectedType =
+        dir === 'inbound'
+          ? st === 'OPTED_OUT'
+            ? 'contact_opted_out'
+            : 'sms_received'
+          : isFailedSmsStatus(st)
+          ? 'sms_failed'
+          : 'sms_sent';
+      const hasAct = inMemoryActivities.some(
+        (a) =>
+          a.leadId === mem.id &&
+          (a.metadata?.smsId === m.id ||
+            (m.externalMessageId && a.metadata?.externalMessageId === m.externalMessageId))
+      );
+      if (!hasAct) {
+        inMemoryActivities.unshift({
+          id: inMemoryActivities.length + 1,
+          leadId: mem.id,
+          activityType: expectedType,
+          title:
+            expectedType === 'contact_opted_out'
+              ? `Contact Opted Out via SMS: ${mem.businessName || m.phone}`
+              : expectedType === 'sms_received'
+              ? `Inbound SMS Received: ${mem.businessName || m.phone}`
+              : expectedType === 'sms_failed'
+              ? `SMS Failed to ${m.phone}`
+              : `SMS Sent to ${m.phone}`,
+          description: String(m.message || '').slice(0, 120),
+          metadata: {
+            smsId: m.id,
+            externalMessageId: m.externalMessageId,
+            phone: m.phone,
+            status: m.status,
+            direction: dir === 'inbound' ? 'INBOUND' : 'OUTBOUND',
+            method: 'SMS',
+          },
+          createdAt: parseDateSafe(m.sentAt || m.createdAt) || new Date(),
+        });
+        activitiesCreated++;
+      }
+    }
+
+    const qualifiedSms = leadSmsList.filter((m) => isQualifiedSmsContact(m));
+    const qualifiedActivities = inMemoryActivities.filter(
+      (a) =>
+        a.leadId === mem.id &&
+        (a.activityType === 'sms_sent' || a.activityType === 'sms_delivered') &&
+        !isFailedSmsStatus(a.metadata?.status)
+    );
+    const hasSmsLabel = mem.rawPayload?.first_connection_label === 'SMS-1';
+
+    if (qualifiedSms.length === 0 && qualifiedActivities.length === 0 && !hasSmsLabel) {
+      continue;
+    }
+
+    const allQualifiedDates = [
+      ...qualifiedSms.map((m) => parseDateSafe(m.sentAt || m.createdAt)),
+      ...qualifiedActivities.map((a) => parseDateSafe(a.createdAt)),
+      parseDateSafe(mem.firstConnectionAttempt),
+    ].filter((d): d is Date => Boolean(d));
+
+    const outboundDates = [
+      ...qualifiedSms
+        .filter((m) => String(m?.direction || 'outbound').toLowerCase() !== 'inbound')
+        .map((m) => parseDateSafe(m.sentAt || m.createdAt)),
+      ...qualifiedActivities.map((a) => parseDateSafe(a.createdAt)),
+    ].filter((d): d is Date => Boolean(d));
+
+    const earliestDate =
+      allQualifiedDates.length > 0
+        ? new Date(Math.min(...allQualifiedDates.map((d) => d.getTime())))
+        : new Date();
+    const latestContactedDate =
+      outboundDates.length > 0
+        ? new Date(Math.max(...outboundDates.map((d) => d.getTime())))
+        : earliestDate;
+    const latestActivityDate =
+      allQualifiedDates.length > 0
+        ? new Date(Math.max(...allQualifiedDates.map((d) => d.getTime())))
+        : earliestDate;
+
+    const wasNew = isNewLeadStatusValue(mem.leadStatus);
+    if (wasNew) {
+      const prev = mem.leadStatus || 'New Lead';
+      mem.leadStatus = 'Contacted';
+      correctedLeads++;
+      mem.statusHistory = mem.statusHistory || [];
+      mem.statusHistory.unshift({
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        leadId: mem.id,
+        previousStatus: prev,
+        newStatus: 'Contacted',
+        changedBy: 'CRM Automation',
+        reason: 'Automatic: reconciled existing SMS outreach to Contacted',
+        createdAt: new Date(),
+      });
+    }
+
+    mem.firstConnectionAttempt = mem.firstConnectionAttempt || earliestDate;
+    mem.rawPayload = {
+      ...(mem.rawPayload || {}),
+      first_connection_label: mem.rawPayload?.first_connection_label || 'SMS-1',
+      first_connection_attempt:
+        mem.rawPayload?.first_connection_attempt ||
+        new Date(mem.firstConnectionAttempt).toISOString(),
+      pipeline_stage: mem.leadStatus || 'Contacted',
+      last_contact_method: mem.rawPayload?.last_contact_method || 'SMS',
+      last_contacted_at:
+        mem.rawPayload?.last_contacted_at || latestContactedDate.toISOString(),
+      last_activity_at:
+        mem.rawPayload?.last_activity_at || latestActivityDate.toISOString(),
+    };
+    const currentUpdated = parseDateSafe(mem.updatedAt);
+    if (!currentUpdated || latestActivityDate.getTime() > currentUpdated.getTime()) {
+      mem.updatedAt = latestActivityDate;
+    }
+  }
+
+  return {
+    ran: true,
+    correctedLeads,
+    matchedSmsRecords,
+    unmatchedSmsRecords,
+    linkedOrphanSms,
+    activitiesCreated,
+  };
+}
+
+export async function reconcileDbContactedFromSms(force = false): Promise<SmsReconciliationResult> {
+  const nowMs = Date.now();
+  if (!force && smsContactedReconcilePromise) {
+    return await smsContactedReconcilePromise;
+  }
+  if (!force && nowMs - lastSmsContactedReconcileAt < 5000) {
+    return {
+      ran: false,
+      correctedLeads: 0,
+      matchedSmsRecords: 0,
+      unmatchedSmsRecords: 0,
+      linkedOrphanSms: 0,
+      activitiesCreated: 0,
+    };
+  }
+
+  const memResult = reconcileInMemorySmsState();
+
+  if (!isDbConfigured || !db) {
+    lastSmsContactedReconcileAt = nowMs;
+    return memResult;
+  }
+
+  const run = (async (): Promise<SmsReconciliationResult> => {
+    let linkedOrphanSms = memResult.linkedOrphanSms;
+    let correctedLeads = memResult.correctedLeads;
+    let matchedSmsRecords = memResult.matchedSmsRecords;
+    let unmatchedSmsRecords = memResult.unmatchedSmsRecords;
+    let activitiesCreated = memResult.activitiesCreated;
+
+    try {
+      // 1. Relink orphan SMS or SMS attached to soft-deleted/re-imported leads via normalized phone
+      const relinkRes: any = await db.execute(sql.raw(`
+        WITH candidate_links AS (
+          SELECT DISTINCT ON (m.id)
+            m.id AS sms_id,
+            l.id AS target_lead_id
+          FROM sms_messages m
+          LEFT JOIN leads cur ON cur.id = m.lead_id
+          JOIN leads l
+            ON l.deleted_at IS NULL
+           AND length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
+           AND (
+             right(regexp_replace(coalesce(l.phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+             OR right(regexp_replace(coalesce(l.phone_e164, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+           )
+          WHERE m.lead_id IS NULL OR cur.id IS NULL OR cur.deleted_at IS NOT NULL
+          ORDER BY m.id, l.updated_at DESC NULLS LAST, l.id DESC
+        ),
+        relinked AS (
+          UPDATE sms_messages m
+          SET lead_id = c.target_lead_id
+          FROM candidate_links c
+          WHERE m.id = c.sms_id
+            AND m.lead_id IS DISTINCT FROM c.target_lead_id
+          RETURNING m.id
+        )
+        SELECT count(*)::int AS linked_count FROM relinked;
+      `));
+      linkedOrphanSms += Number(relinkRes?.rows?.[0]?.linked_count || 0);
+
+      // 2. Reconcile all leads that have non-failed SMS (by lead_id, normalized phone, activities, or SMS-1)
+      //    Never downgrade any stage beyond New Lead; backfill metadata/timestamps cleanly without duplicates.
+      const repairRes: any = await db.execute(sql.raw(`
+        WITH sms_matched AS (
+          SELECT
+            m.id AS sms_id,
+            l.id AS active_lead_id,
+            LOWER(COALESCE(m.direction, '')) AS dir,
+            UPPER(COALESCE(m.status, '')) AS st,
+            COALESCE(m.sent_at, m.created_at, NOW()) AS msg_ts
+          FROM sms_messages m
+          JOIN leads l
+            ON l.deleted_at IS NULL
+           AND (
+             m.lead_id = l.id
+             OR (
+               length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
+               AND (
+                 right(regexp_replace(coalesce(l.phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+                 OR right(regexp_replace(coalesce(l.phone_e164, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+               )
+             )
+           )
+        ),
+        lead_sms_rollup AS (
+          SELECT
+            active_lead_id,
+            MIN(msg_ts) FILTER (
+              WHERE (
+                (dir IN ('outbound', '') AND st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
+                OR (dir = 'inbound' AND st NOT IN ('OPTED_OUT','FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
+              )
+            ) AS earliest_qualified_ts,
+            MAX(msg_ts) FILTER (
+              WHERE dir IN ('outbound', '')
+                AND st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            ) AS latest_outbound_ts,
+            MAX(msg_ts) FILTER (
+              WHERE st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            ) AS latest_activity_ts
+          FROM sms_matched
+          GROUP BY active_lead_id
+        ),
+        activity_sms_leads AS (
+          SELECT
+            a.lead_id AS active_lead_id,
+            MIN(COALESCE(a.created_at, NOW())) AS earliest_act_ts,
+            MAX(COALESCE(a.created_at, NOW())) AS latest_act_ts
+          FROM activities a
+          JOIN leads l ON l.id = a.lead_id AND l.deleted_at IS NULL
+          WHERE a.activity_type IN ('sms_sent', 'sms_delivered')
+            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+          GROUP BY a.lead_id
+        ),
+        qualified_leads AS (
+          SELECT
+            l.id,
+            COALESCE(r.earliest_qualified_ts, act.earliest_act_ts, l.first_connection_attempt, NOW()) AS effective_first_ts,
+            COALESCE(r.latest_outbound_ts, act.latest_act_ts, r.latest_activity_ts, l.first_connection_attempt, NOW()) AS effective_contacted_ts,
+            COALESCE(r.latest_activity_ts, act.latest_act_ts, r.latest_outbound_ts, l.updated_at, NOW()) AS effective_activity_ts
+          FROM leads l
+          LEFT JOIN lead_sms_rollup r ON r.active_lead_id = l.id
+          LEFT JOIN activity_sms_leads act ON act.active_lead_id = l.id
+          WHERE l.deleted_at IS NULL
+            AND (
+              r.earliest_qualified_ts IS NOT NULL
+              OR act.earliest_act_ts IS NOT NULL
+              OR COALESCE(l.raw_payload->>'first_connection_label', '') = 'SMS-1'
+            )
+        ),
+        repaired_new AS (
+          UPDATE leads l
+          SET
+            lead_status = 'Contacted',
+            first_connection_attempt = COALESCE(l.first_connection_attempt, q.effective_first_ts),
+            raw_payload = COALESCE(l.raw_payload, '{}'::jsonb) || jsonb_build_object(
+              'first_connection_label', COALESCE(NULLIF(l.raw_payload->>'first_connection_label', ''), 'SMS-1'),
+              'first_connection_attempt', COALESCE(
+                NULLIF(l.raw_payload->>'first_connection_attempt', ''),
+                to_char(COALESCE(l.first_connection_attempt, q.effective_first_ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              ),
+              'pipeline_stage', 'Contacted',
+              'last_contact_method', 'SMS',
+              'last_contacted_at', COALESCE(
+                NULLIF(l.raw_payload->>'last_contacted_at', ''),
+                to_char(q.effective_contacted_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              ),
+              'last_activity_at', COALESCE(
+                NULLIF(l.raw_payload->>'last_activity_at', ''),
+                to_char(q.effective_activity_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              )
+            ),
+            updated_at = GREATEST(COALESCE(l.updated_at, NOW()), q.effective_activity_ts)
+          FROM qualified_leads q
+          WHERE l.id = q.id
+            AND (
+              l.lead_status IS NULL
+              OR LOWER(REGEXP_REPLACE(TRIM(l.lead_status), '[-_\\s]+', ' ', 'g')) IN ('', 'new', 'new lead', 'new leads')
+            )
+          RETURNING l.id
+        ),
+        hist_ins AS (
+          INSERT INTO lead_status_history (lead_id, previous_status, new_status, changed_by, change_source, reason, created_at)
+          SELECT r.id, 'New Lead', 'Contacted', 'CRM Automation', 'Automation', 'Automatic: reconciled existing SMS outreach to Contacted', NOW()
+          FROM repaired_new r
+        ),
+        metadata_backfill AS (
+          UPDATE leads l
+          SET
+            first_connection_attempt = COALESCE(l.first_connection_attempt, q.effective_first_ts),
+            raw_payload = COALESCE(l.raw_payload, '{}'::jsonb) || jsonb_build_object(
+              'first_connection_label', COALESCE(NULLIF(l.raw_payload->>'first_connection_label', ''), 'SMS-1'),
+              'first_connection_attempt', COALESCE(
+                NULLIF(l.raw_payload->>'first_connection_attempt', ''),
+                to_char(COALESCE(l.first_connection_attempt, q.effective_first_ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              ),
+              'last_contact_method', COALESCE(NULLIF(l.raw_payload->>'last_contact_method', ''), 'SMS'),
+              'last_contacted_at', COALESCE(
+                NULLIF(l.raw_payload->>'last_contacted_at', ''),
+                to_char(q.effective_contacted_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              ),
+              'last_activity_at', COALESCE(
+                NULLIF(l.raw_payload->>'last_activity_at', ''),
+                to_char(q.effective_activity_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+              )
+            )
+          FROM qualified_leads q
+          WHERE l.id = q.id
+            AND l.id NOT IN (SELECT id FROM repaired_new)
+            AND (
+              l.first_connection_attempt IS NULL
+              OR COALESCE(l.raw_payload->>'first_connection_label', '') = ''
+              OR COALESCE(l.raw_payload->>'last_contact_method', '') = ''
+              OR COALESCE(l.raw_payload->>'last_contacted_at', '') = ''
+              OR COALESCE(l.raw_payload->>'last_activity_at', '') = ''
+            )
+          RETURNING l.id
+        )
+        SELECT (SELECT count(*)::int FROM repaired_new) AS corrected_leads;
+      `));
+      correctedLeads += Number(repairRes?.rows?.[0]?.corrected_leads || 0);
+
+      // 3. Idempotently backfill missing activities rows for historical SMS messages
+      const actRes: any = await db.execute(sql.raw(`
+        WITH sms_act_candidates AS (
+          SELECT DISTINCT ON (m.id)
+            m.id AS sms_id,
+            l.id AS lead_id,
+            l.organization_id,
+            m.phone,
+            m.message,
+            LOWER(COALESCE(m.direction, 'outbound')) AS dir,
+            UPPER(COALESCE(m.status, 'SENT')) AS st,
+            m.external_message_id,
+            COALESCE(m.sent_at, m.created_at, NOW()) AS ts
+          FROM sms_messages m
+          JOIN leads l
+            ON l.deleted_at IS NULL
+           AND m.lead_id = l.id
+          WHERE NOT EXISTS (
+            SELECT 1 FROM activities a
+            WHERE a.lead_id = l.id
+              AND a.activity_type IN ('sms_sent', 'sms_received', 'sms_failed', 'contact_opted_out')
+              AND (
+                (a.metadata->>'smsId') = m.id::text
+                OR (m.external_message_id IS NOT NULL AND (a.metadata->>'externalMessageId') = m.external_message_id)
+              )
+          )
+        ),
+        inserted_acts AS (
+          INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+          SELECT
+            c.organization_id,
+            c.lead_id,
+            CASE
+              WHEN c.dir = 'inbound' AND c.st = 'OPTED_OUT' THEN 'contact_opted_out'
+              WHEN c.dir = 'inbound' THEN 'sms_received'
+              WHEN c.st IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'sms_failed'
+              ELSE 'sms_sent'
+            END,
+            CASE
+              WHEN c.dir = 'inbound' AND c.st = 'OPTED_OUT' THEN 'Contact Opted Out via SMS (' || COALESCE(c.phone, '') || ')'
+              WHEN c.dir = 'inbound' THEN 'Inbound SMS Received from ' || COALESCE(c.phone, '')
+              WHEN c.st IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'SMS Failed to ' || COALESCE(c.phone, '')
+              ELSE 'SMS Sent to ' || COALESCE(c.phone, '')
+            END,
+            LEFT(COALESCE(c.message, ''), 120),
+            jsonb_build_object(
+              'smsId', c.sms_id,
+              'externalMessageId', c.external_message_id,
+              'phone', c.phone,
+              'status', c.st,
+              'direction', CASE WHEN c.dir = 'inbound' THEN 'INBOUND' ELSE 'OUTBOUND' END,
+              'method', 'SMS'
+            ),
+            c.ts
+          FROM sms_act_candidates c
+          RETURNING id
+        )
+        SELECT count(*)::int AS activities_created FROM inserted_acts;
+      `));
+      activitiesCreated += Number(actRes?.rows?.[0]?.activities_created || 0);
+
+      // 4. Report matched vs unmatched SMS counts
+      const statsRes: any = await db.execute(sql.raw(`
+        SELECT
+          COUNT(*) FILTER (
+            WHERE EXISTS (
+              SELECT 1 FROM leads l
+              WHERE l.deleted_at IS NULL
+                AND (
+                  m.lead_id = l.id
+                  OR (
+                    length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
+                    AND (
+                      right(regexp_replace(coalesce(l.phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+                      OR right(regexp_replace(coalesce(l.phone_e164, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+                    )
+                  )
+                )
+            )
+          )::int AS matched_count,
+          COUNT(*) FILTER (
+            WHERE NOT EXISTS (
+              SELECT 1 FROM leads l
+              WHERE l.deleted_at IS NULL
+                AND (
+                  m.lead_id = l.id
+                  OR (
+                    length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
+                    AND (
+                      right(regexp_replace(coalesce(l.phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+                      OR right(regexp_replace(coalesce(l.phone_e164, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+                    )
+                  )
+                )
+            )
+          )::int AS unmatched_count
+        FROM sms_messages m;
+      `));
+      matchedSmsRecords = Number(statsRes?.rows?.[0]?.matched_count ?? matchedSmsRecords);
+      unmatchedSmsRecords = Number(statsRes?.rows?.[0]?.unmatched_count ?? unmatchedSmsRecords);
+
+      lastSmsContactedReconcileAt = Date.now();
+    } catch (err: any) {
+      console.warn('[Leads Reconciliation] reconcileDbContactedFromSms warning:', err?.message);
+    } finally {
+      smsContactedReconcilePromise = null;
+    }
+
+    const report: SmsReconciliationResult = {
+      ran: true,
+      correctedLeads,
+      matchedSmsRecords,
+      unmatchedSmsRecords,
+      linkedOrphanSms,
+      activitiesCreated,
+    };
+    lastSmsReconcileReport = report;
+    return report;
+  })();
+
+  smsContactedReconcilePromise = run;
+  return await run;
+}
+
+let lastSmsReconcileReport: SmsReconciliationResult | null = null;
+
+export async function getDbSmsDiagnostics() {
+  if (!isDbConfigured || !db) {
+    return { configured: false, lastReconcileReport: lastSmsReconcileReport };
+  }
+  if (!lastSmsReconcileReport) {
+    await reconcileDbContactedFromSms(true).catch(() => null);
+  }
+  const res: any = await db.execute(sql.raw(`
+    SELECT
+      (SELECT count(*)::int FROM sms_messages) AS total_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE LOWER(COALESCE(direction, 'outbound')) = 'outbound' AND UPPER(COALESCE(status, 'SENT')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS outbound_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE LOWER(COALESCE(direction, '')) = 'inbound') AS inbound_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE UPPER(COALESCE(status, '')) IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS failed_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE lead_id IS NULL) AS orphan_sms_messages,
+      (SELECT count(*)::int FROM leads WHERE deleted_at IS NULL AND (lead_status IS NULL OR LOWER(REGEXP_REPLACE(TRIM(lead_status), '[-_\\s]+', ' ', 'g')) IN ('', 'new', 'new lead', 'new leads')) AND (
+        EXISTS (
+          SELECT 1 FROM sms_messages m
+          WHERE UPPER(COALESCE(m.status, 'SENT')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            AND (
+              m.lead_id = leads.id
+              OR (
+                length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
+                AND right(regexp_replace(coalesce(leads.phone_e164, leads.phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
+              )
+            )
+        )
+        OR COALESCE(raw_payload->>'first_connection_label', '') = 'SMS-1'
+      )) AS active_new_leads_with_sms
+  `));
+  return {
+    configured: true,
+    counts: res?.rows?.[0] || null,
+    lastReconcileReport: lastSmsReconcileReport,
+  };
+}
+
 const RESTRICTED_SALES_ROLES = new Set(['SDR', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST']);
 
 export function isRestrictedSalesRole(role?: string | null): boolean {
@@ -263,6 +905,7 @@ export function __resetInMemorySmsTestState() {
   inMemoryUsers = [];
   inMemorySmsReadStates = [];
   inMemoryActivities = [];
+  inMemoryOrphanSms = [];
   nextInMemorySmsId = 100001;
   nextInMemorySmsReadStateId = 1;
 }
@@ -295,6 +938,7 @@ export async function initDatabaseDefaults() {
 
   try {
     await ensureLeadsYelpUrlColumn();
+    await reconcileDbContactedFromSms(true);
 
     // 1. Organization
     const existingOrg = await db.select().from(schema.organizations).limit(1);
@@ -411,6 +1055,7 @@ export async function getDbLeads(params: {
   if (isDbConfigured) {
     try {
       await ensureLeadsYelpUrlColumn();
+      await reconcileDbContactedFromSms();
 
       const conditions = [];
       conditions.push(sql`${schema.leads.deletedAt} IS NULL`);
@@ -476,6 +1121,7 @@ export async function getDbLeads(params: {
   }
 
   // Resilient In-Memory Fallback
+  await reconcileDbContactedFromSms();
   let filtered = inMemoryLeads.filter((l) => !l.deletedAt);
 
   if (params.search && params.search.trim()) {
@@ -539,10 +1185,10 @@ export async function getDbLeadById(leadIdentifier: string | number) {
     try {
       await ensureLeadsYelpUrlColumn();
 
-      // Try by ID (numeric)
+      // Try by ID (numeric safe 32-bit PostgreSQL integer)
       const idNum = Number(leadIdentifier);
-      const isNumeric = !isNaN(idNum) && String(idNum) === String(leadIdentifier);
-      
+      const isNumeric = isSafePgInt(leadIdentifier);
+
       if (isNumeric) {
         const rowsById = await db
           .select()
@@ -568,7 +1214,7 @@ export async function getDbLeadById(leadIdentifier: string | number) {
   const idNum = Number(leadIdentifier);
   const found = inMemoryLeads.find(
     (l) => {
-      const match = (!isNaN(idNum) && l.id === idNum) || String(l.leadId) === String(leadIdentifier);
+      const match = (isSafePgInt(leadIdentifier) && l.id === idNum) || String(l.leadId) === String(leadIdentifier);
       return match;
     }
   );
@@ -867,7 +1513,7 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
             postalCode: inMemoryRecord.postalCode,
             niche: inMemoryRecord.niche,
             leadScore: inMemoryRecord.leadScore,
-            leadStatus: inMemoryRecord.leadStatus,
+            leadStatus: sql`CASE WHEN ${schema.leads.leadStatus} IS NOT NULL AND LOWER(REGEXP_REPLACE(TRIM(${schema.leads.leadStatus}), '[-_\\s]+', ' ', 'g')) NOT IN ('', 'new', 'new lead', 'new leads') THEN ${schema.leads.leadStatus} ELSE ${inMemoryRecord.leadStatus} END`,
             ownershipType: inMemoryRecord.ownershipType,
             assignedTo: inMemoryRecord.assignedTo,
             assignedUserId: inMemoryRecord.assignedUserId,
@@ -1031,7 +1677,16 @@ export async function updateDbLead(leadId: string | number, updates: any) {
       if (updates.recommended_service !== undefined) updateFields.recommendedService = updates.recommended_service;
       if (updates.recommendedService !== undefined) updateFields.recommendedService = updates.recommendedService;
       if (updates.country !== undefined) updateFields.country = updates.country;
-      if (updates.first_connection_attempt !== undefined) updateFields.firstConnectionAttempt = updates.first_connection_attempt;
+      if (updates.first_connection_attempt !== undefined) {
+        if (!updates.first_connection_attempt) {
+          updateFields.firstConnectionAttempt = null;
+        } else {
+          const parsedAttempt = new Date(updates.first_connection_attempt);
+          if (!isNaN(parsedAttempt.getTime())) {
+            updateFields.firstConnectionAttempt = parsedAttempt;
+          }
+        }
+      }
 
       if (updates.assigned_user !== undefined) {
         const dbUser = updates.assigned_user;
@@ -1474,41 +2129,79 @@ export async function deleteDbLeadNote(noteId: number) {
  */
 export async function markDbLeadContacted(
   leadIdentifier: string | number,
-  opts: { channel?: string; reason?: string } = {}
+  opts: {
+    channel?: string;
+    reason?: string;
+    timestamp?: Date | string;
+    preserveStageOnly?: boolean;
+  } = {}
 ): Promise<{
   changed: boolean;
   status?: string;
   firstConnectionAttempt?: string;
   firstConnectionLabel?: string;
+  lastContactedAt?: string;
+  lastActivityAt?: string;
+  lastContactMethod?: string;
 }> {
-  const isNewLeadStatus = (s?: string | null) => {
-    const norm = String(s || '').trim().toLowerCase().replace(/[_\s]+/g, ' ');
-    return !norm || norm === 'new lead' || norm === 'new';
-  };
-  const isSmsChannel = String(opts.channel || '').trim().toUpperCase().includes('SMS');
-  const reason = opts.reason || `Automatic: ${opts.channel || 'outreach'} activity logged`;
-  const idNum = Number(leadIdentifier);
+  const isNewLeadStatus = isNewLeadStatusValue;
+  const channelStr = String(opts.channel || 'Outreach').trim();
+  const isSmsChannel = channelStr.toUpperCase().includes('SMS');
+  const isReplyChannel = channelStr.toUpperCase().includes('REPLY');
+  const reason = opts.reason || `Automatic: ${channelStr} activity logged`;
+  const identifierStr = String(leadIdentifier ?? '').trim();
+  const idNum = Number(identifierStr);
+  const isNumeric = isSafePgInt(identifierStr);
+  const eventTs = parseDateSafe(opts.timestamp) || new Date();
+  const eventTsIso = eventTs.toISOString();
+
   let changed = false;
   let currentStatus: string | undefined;
   let firstConnectionAttemptIso: string | undefined;
   let firstConnectionLabel: string | undefined;
+  let lastContactedAtIso: string | undefined;
+  let lastActivityAtIso: string | undefined;
+  let lastContactMethod: string | undefined;
 
-  if (isDbConfigured) {
+  if (isDbConfigured && db && identifierStr) {
     try {
-      const whereClause = isNaN(idNum)
-        ? eq(schema.leads.leadId, String(leadIdentifier))
-        : or(eq(schema.leads.id, idNum), eq(schema.leads.leadId, String(leadIdentifier)));
-      const rows = await db
-        .select({
-          id: schema.leads.id,
-          leadStatus: schema.leads.leadStatus,
-          firstConnectionAttempt: schema.leads.firstConnectionAttempt,
-          rawPayload: schema.leads.rawPayload,
-        })
-        .from(schema.leads)
-        .where(whereClause)
-        .limit(1);
-      const row = rows[0];
+      let row:
+        | {
+            id: number;
+            leadStatus: string;
+            firstConnectionAttempt: Date | null;
+            rawPayload: unknown;
+          }
+        | undefined;
+
+      if (isNumeric) {
+        const rowsById = await db
+          .select({
+            id: schema.leads.id,
+            leadStatus: schema.leads.leadStatus,
+            firstConnectionAttempt: schema.leads.firstConnectionAttempt,
+            rawPayload: schema.leads.rawPayload,
+          })
+          .from(schema.leads)
+          .where(and(eq(schema.leads.id, idNum), sql`${schema.leads.deletedAt} IS NULL`))
+          .limit(1);
+        row = rowsById[0];
+      }
+
+      if (!row) {
+        const rowsByLeadId = await db
+          .select({
+            id: schema.leads.id,
+            leadStatus: schema.leads.leadStatus,
+            firstConnectionAttempt: schema.leads.firstConnectionAttempt,
+            rawPayload: schema.leads.rawPayload,
+          })
+          .from(schema.leads)
+          .where(and(eq(schema.leads.leadId, identifierStr), sql`${schema.leads.deletedAt} IS NULL`))
+          .limit(1);
+        row = rowsByLeadId[0];
+      }
+
       if (row) {
         currentStatus = row.leadStatus;
         const existingPayload = (row.rawPayload as Record<string, any>) || {};
@@ -1518,31 +2211,69 @@ export async function markDbLeadContacted(
         firstConnectionLabel = existingPayload.first_connection_label || undefined;
 
         const updatePayload: Record<string, any> = {};
+        let nextPayload: Record<string, any> | null = null;
+        const ensureNextPayload = () => {
+          if (!nextPayload) nextPayload = { ...existingPayload };
+          return nextPayload;
+        };
 
-        if (isNewLeadStatus(row.leadStatus)) {
+        if (!opts.preserveStageOnly && isNewLeadStatus(row.leadStatus)) {
           updatePayload.leadStatus = 'Contacted';
           changed = true;
           currentStatus = 'Contacted';
+          ensureNextPayload().pipeline_stage = 'Contacted';
+        } else if (existingPayload.pipeline_stage && isNewLeadStatus(existingPayload.pipeline_stage) && !isNewLeadStatus(row.leadStatus)) {
+          ensureNextPayload().pipeline_stage = row.leadStatus;
         }
 
-        if (isSmsChannel && !row.firstConnectionAttempt && !existingPayload.first_connection_label) {
-          const now = new Date();
-          updatePayload.firstConnectionAttempt = now;
-          updatePayload.rawPayload = {
-            ...existingPayload,
-            first_connection_label: 'SMS-1',
-            first_connection_attempt: now.toISOString(),
-          };
-          firstConnectionAttemptIso = now.toISOString();
-          firstConnectionLabel = 'SMS-1';
-        } else if (isSmsChannel && !existingPayload.first_connection_label && !row.firstConnectionAttempt) {
-          const now = new Date();
-          updatePayload.rawPayload = {
-            ...existingPayload,
-            first_connection_label: 'SMS-1',
-          };
-          firstConnectionLabel = 'SMS-1';
-          firstConnectionAttemptIso = firstConnectionAttemptIso || now.toISOString();
+        const maxIsoTimestamp = (existingIso: unknown, candidateDate: Date): string => {
+          const parsedExisting = parseDateSafe(existingIso);
+          if (!parsedExisting) return candidateDate.toISOString();
+          return parsedExisting.getTime() >= candidateDate.getTime()
+            ? parsedExisting.toISOString()
+            : candidateDate.toISOString();
+        };
+
+        if (isSmsChannel) {
+          if (!row.firstConnectionAttempt || eventTs.getTime() < new Date(row.firstConnectionAttempt).getTime()) {
+            updatePayload.firstConnectionAttempt = eventTs;
+            firstConnectionAttemptIso = eventTsIso;
+          }
+          if (!existingPayload.first_connection_label || (firstConnectionAttemptIso && (!existingPayload.first_connection_attempt || new Date(firstConnectionAttemptIso).getTime() < new Date(existingPayload.first_connection_attempt).getTime()))) {
+            const p = ensureNextPayload();
+            p.first_connection_label = existingPayload.first_connection_label || 'SMS-1';
+            p.first_connection_attempt = firstConnectionAttemptIso || eventTsIso;
+            firstConnectionLabel = p.first_connection_label;
+            firstConnectionAttemptIso = p.first_connection_attempt;
+          }
+          const p = ensureNextPayload();
+          lastActivityAtIso = maxIsoTimestamp(existingPayload.last_activity_at, eventTs);
+          p.last_activity_at = lastActivityAtIso;
+          if (!isReplyChannel) {
+            lastContactedAtIso = maxIsoTimestamp(existingPayload.last_contacted_at, eventTs);
+            const prevContactedDate = parseDateSafe(existingPayload.last_contacted_at);
+            const isEventLatest = !prevContactedDate || eventTs.getTime() >= prevContactedDate.getTime();
+            p.last_contact_method = isEventLatest ? 'SMS' : (existingPayload.last_contact_method || 'SMS');
+            p.last_contacted_at = lastContactedAtIso;
+            lastContactMethod = p.last_contact_method;
+          } else {
+            lastContactMethod = existingPayload.last_contact_method || 'SMS';
+            lastContactedAtIso = existingPayload.last_contacted_at;
+          }
+        } else {
+          const p = ensureNextPayload();
+          lastActivityAtIso = maxIsoTimestamp(existingPayload.last_activity_at, eventTs);
+          lastContactedAtIso = maxIsoTimestamp(existingPayload.last_contacted_at, eventTs);
+          const prevContactedDate = parseDateSafe(existingPayload.last_contacted_at);
+          const isEventLatest = !prevContactedDate || eventTs.getTime() >= prevContactedDate.getTime();
+          p.last_activity_at = lastActivityAtIso;
+          p.last_contact_method = isEventLatest ? channelStr : (existingPayload.last_contact_method || channelStr);
+          p.last_contacted_at = lastContactedAtIso;
+          lastContactMethod = p.last_contact_method;
+        }
+
+        if (nextPayload) {
+          updatePayload.rawPayload = nextPayload;
         }
 
         if (Object.keys(updatePayload).length > 0) {
@@ -1573,14 +2304,18 @@ export async function markDbLeadContacted(
     }
   }
 
-  const mem = inMemoryLeads.find(
-    (l) => (!isNaN(idNum) && l.id === idNum) || String(l.leadId) === String(leadIdentifier)
-  );
+  const mem =
+    inMemoryLeads.find((l) => !l.deletedAt && isNumeric && l.id === idNum) ||
+    inMemoryLeads.find((l) => !l.deletedAt && String(l.leadId) === identifierStr);
   if (mem) {
-    if (isNewLeadStatus(mem.leadStatus)) {
-      const prev = mem.leadStatus;
+    if (!opts.preserveStageOnly && isNewLeadStatus(mem.leadStatus)) {
+      const prev = mem.leadStatus || 'New Lead';
       mem.leadStatus = 'Contacted';
-      mem.updatedAt = new Date();
+      mem.updatedAt = eventTs;
+      mem.rawPayload = {
+        ...(mem.rawPayload || {}),
+        pipeline_stage: 'Contacted',
+      };
       mem.statusHistory = mem.statusHistory || [];
       mem.statusHistory.unshift({
         id: Date.now(),
@@ -1589,7 +2324,7 @@ export async function markDbLeadContacted(
         newStatus: 'Contacted',
         changedBy: 'CRM Automation',
         reason,
-        createdAt: new Date(),
+        createdAt: eventTs,
       });
       changed = true;
       currentStatus = 'Contacted';
@@ -1597,17 +2332,42 @@ export async function markDbLeadContacted(
       currentStatus = mem.leadStatus;
     }
 
-    if (isSmsChannel && !mem.firstConnectionAttempt && !mem.rawPayload?.first_connection_label) {
-      const now = new Date();
-      mem.firstConnectionAttempt = now;
+    if (isSmsChannel) {
+      if (!mem.firstConnectionAttempt) {
+        mem.firstConnectionAttempt = eventTs;
+        firstConnectionAttemptIso = firstConnectionAttemptIso || eventTsIso;
+      } else if (!firstConnectionAttemptIso) {
+        firstConnectionAttemptIso = new Date(mem.firstConnectionAttempt).toISOString();
+      }
       mem.rawPayload = {
         ...(mem.rawPayload || {}),
-        first_connection_label: 'SMS-1',
-        first_connection_attempt: now.toISOString(),
+        first_connection_label: mem.rawPayload?.first_connection_label || 'SMS-1',
+        first_connection_attempt:
+          mem.rawPayload?.first_connection_attempt || firstConnectionAttemptIso || eventTsIso,
+        last_activity_at: eventTsIso,
+        ...(!isReplyChannel
+          ? {
+              last_contact_method: 'SMS',
+              last_contacted_at: eventTsIso,
+            }
+          : {}),
       };
-      mem.updatedAt = now;
-      firstConnectionAttemptIso = firstConnectionAttemptIso || now.toISOString();
-      firstConnectionLabel = firstConnectionLabel || 'SMS-1';
+      mem.updatedAt = eventTs;
+      firstConnectionLabel = firstConnectionLabel || mem.rawPayload.first_connection_label;
+      lastActivityAtIso = lastActivityAtIso || eventTsIso;
+      lastContactMethod = lastContactMethod || mem.rawPayload.last_contact_method;
+      lastContactedAtIso = lastContactedAtIso || mem.rawPayload.last_contacted_at;
+    } else {
+      mem.rawPayload = {
+        ...(mem.rawPayload || {}),
+        last_activity_at: eventTsIso,
+        last_contact_method: channelStr,
+        last_contacted_at: eventTsIso,
+      };
+      mem.updatedAt = eventTs;
+      lastActivityAtIso = lastActivityAtIso || eventTsIso;
+      lastContactMethod = lastContactMethod || channelStr;
+      lastContactedAtIso = lastContactedAtIso || eventTsIso;
     }
   }
 
@@ -1616,6 +2376,9 @@ export async function markDbLeadContacted(
     status: currentStatus,
     firstConnectionAttempt: firstConnectionAttemptIso,
     firstConnectionLabel,
+    lastContactedAt: lastContactedAtIso,
+    lastActivityAt: lastActivityAtIso,
+    lastContactMethod,
   };
 }
 
@@ -1725,74 +2488,236 @@ export async function addDbLeadEmail(leadId: string | number, emailData: any) {
   return emailMsg;
 }
 
-export async function addDbLeadSms(leadId: string | number, smsData: any) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function addDbLeadSms(leadId: string | number | null | undefined, smsData: any) {
+  let lead = leadId !== undefined && leadId !== null && String(leadId).trim() !== ''
+    ? await getDbLeadById(leadId)
+    : null;
+  if (lead && lead.deletedAt) lead = null;
+  if (!lead && smsData?.phone) {
+    lead = await findLeadByPhone(String(smsData.phone));
+  }
 
-  const lead = await getDbLeadById(leadId);
-  const resolvedLeadDbId = lead ? lead.id : Number(leadId);
+  const externalMsgId =
+    smsData.external_message_id ||
+    smsData.externalMessageId ||
+    `sms-${Date.now()}-${nextInMemorySmsId}`;
+
+  const resolvedLeadDbId = lead ? lead.id : (isSafePgInt(leadId) ? Number(leadId) : null);
+  const now = parseDateSafe(smsData?.sentAt || smsData?.sent_at || smsData?.createdAt) || new Date();
+  const normalizedStatus = String(smsData.status || 'Sent').trim();
+  const isFailed = isFailedSmsStatus(normalizedStatus);
+  const direction = smsData.direction || 'Outbound';
+  const normalizedDirection = String(direction).toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+  const trimmedMessage = String(smsData.message || '').trim();
+
+  // Idempotency check in DB: externalMessageId OR (leadId, normalized direction, identical trimmed text within ±2 minutes)
+  if (isDbConfigured && db) {
+    try {
+      if (externalMsgId) {
+        const existing = await db
+          .select()
+          .from(schema.smsMessages)
+          .where(eq(schema.smsMessages.externalMessageId, externalMsgId))
+          .limit(1);
+        if (existing[0]) {
+          if (
+            resolvedLeadDbId !== null &&
+            existing[0].direction?.toLowerCase() !== 'inbound' &&
+            !isFailedSmsStatus(existing[0].status)
+          ) {
+            await markDbLeadContacted(resolvedLeadDbId, {
+              channel: 'SMS',
+              timestamp: existing[0].sentAt || existing[0].createdAt || now,
+            }).catch(() => {});
+          }
+          return existing[0];
+        }
+      }
+
+      if (resolvedLeadDbId !== null && trimmedMessage) {
+        const windowStart = new Date(now.getTime() - 120_000);
+        const windowEnd = new Date(now.getTime() + 120_000);
+        const dupCandidates = await db
+          .select()
+          .from(schema.smsMessages)
+          .where(
+            and(
+              eq(schema.smsMessages.leadId, resolvedLeadDbId),
+              sql`LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) = ${normalizedDirection}`,
+              sql`TRIM(COALESCE(${schema.smsMessages.message}, '')) = ${trimmedMessage}`,
+              sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt}) BETWEEN ${windowStart} AND ${windowEnd}`
+            )
+          )
+          .limit(1);
+        if (dupCandidates[0]) {
+          if (
+            normalizedDirection === 'outbound' &&
+            !isFailedSmsStatus(dupCandidates[0].status)
+          ) {
+            await markDbLeadContacted(resolvedLeadDbId, {
+              channel: 'SMS',
+              timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
+            }).catch(() => {});
+          }
+          return dupCandidates[0];
+        }
+      }
+    } catch (err: any) {
+      console.warn('addDbLeadSms idempotency check warning:', err?.message);
+    }
+  }
+
+  // In-memory idempotency check as well (externalMessageId or same lead + direction + message within ±2 min)
+  const memPool = lead?.sms || inMemoryOrphanSms;
+  const memDup = memPool.find((m: any) => {
+    if (externalMsgId && m.externalMessageId === externalMsgId) return true;
+    const mDir = String(m.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+    const mTs = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
+    return (
+      mDir === normalizedDirection &&
+      String(m.message || '').trim() === trimmedMessage &&
+      Math.abs(mTs - now.getTime()) <= 120_000
+    );
+  });
+  if (memDup) {
+    return memDup;
+  }
+
   const memId = nextInMemorySmsId++;
-  const now = new Date();
   const smsMsg = {
     id: memId,
     leadId: resolvedLeadDbId,
     phone: smsData.phone || (lead ? lead.phone : ''),
     message: smsData.message || '',
-    direction: smsData.direction || 'Outbound',
-    status: smsData.status || 'Sent',
+    direction,
+    status: normalizedStatus,
     provider: smsData.provider || 'Telnyx',
-    externalMessageId: smsData.external_message_id || smsData.externalMessageId || `sms-${Date.now()}-${memId}`,
+    externalMessageId: externalMsgId,
     sentAt: now,
+    deliveredAt: normalizedStatus.toUpperCase() === 'DELIVERED' ? now : null,
     createdAt: now,
   };
 
   if (lead) {
     if (!lead.sms) lead.sms = [];
     lead.sms.unshift(smsMsg);
+  } else {
+    inMemoryOrphanSms.unshift(smsMsg);
   }
+
+  let persistedSms: any = smsMsg;
+  if (isDbConfigured && db && resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId)) {
+    const insertValues = {
+      leadId: resolvedLeadDbId,
+      phone: smsMsg.phone,
+      message: smsMsg.message,
+      direction: smsMsg.direction,
+      status: smsMsg.status,
+      provider: smsMsg.provider,
+      externalMessageId: smsMsg.externalMessageId,
+      sentAt: smsMsg.sentAt,
+      deliveredAt: smsMsg.deliveredAt,
+      createdAt: smsMsg.createdAt,
+    };
+    let lastDbErr: any = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const [dbSms] = await db
+          .insert(schema.smsMessages)
+          .values(insertValues)
+          .returning();
+        if (dbSms) {
+          persistedSms = dbSms;
+          lastDbErr = null;
+          break;
+        }
+      } catch (error: any) {
+        lastDbErr = error;
+        console.warn(`addDbLeadSms DB insert attempt ${attempt + 1} failed:`, error?.message);
+      }
+    }
+    if (lastDbErr) {
+      throw new Error(`Failed to persist SMS to Neon database: ${lastDbErr?.message || 'Unknown error'}`);
+    }
+  }
+
+  const activityType = isFailed
+    ? 'sms_failed'
+    : normalizedDirection === 'inbound'
+    ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
+      ? 'contact_opted_out'
+      : 'sms_received'
+    : 'sms_sent';
+  const activityTitle = isFailed
+    ? `SMS Failed to ${smsMsg.phone}`
+    : normalizedDirection === 'inbound'
+    ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
+      ? `Contact Opted Out via SMS (${smsMsg.phone})`
+      : `Inbound SMS Received from ${smsMsg.phone}`
+    : `SMS Sent to ${smsMsg.phone}`;
+  const activityDescription = String(smsMsg.message || '').slice(0, 120);
+  const activityMeta = {
+    smsId: persistedSms.id,
+    externalMessageId: persistedSms.externalMessageId,
+    publicLeadId: lead?.leadId,
+    phone: smsMsg.phone,
+    status: smsMsg.status,
+    direction: String(smsMsg.direction).toUpperCase(),
+    method: 'SMS',
+  };
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
     leadId: resolvedLeadDbId,
-    activityType: 'sms_sent',
-    title: `SMS Sent to ${smsMsg.phone}`,
-    description: smsMsg.message.slice(0, 80),
-    metadata: { smsId: smsMsg.id },
+    activityType,
+    title: activityTitle,
+    description: activityDescription,
+    metadata: activityMeta,
     createdAt: now,
   });
 
-  if (
-    String(smsMsg.direction).toLowerCase() === 'outbound' &&
-    String(smsMsg.status).toUpperCase() !== 'FAILED'
-  ) {
-    await markDbLeadContacted(leadId, { channel: 'SMS' }).catch(() => {});
+  if (isDbConfigured && db && resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId)) {
+    try {
+      await db.execute(sql`
+        INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+        SELECT
+          ${lead?.organizationId || null},
+          ${resolvedLeadDbId},
+          ${activityType},
+          ${activityTitle},
+          ${activityDescription},
+          ${JSON.stringify(activityMeta)}::jsonb,
+          ${now}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM activities a
+          WHERE a.lead_id = ${resolvedLeadDbId}
+            AND a.activity_type = ${activityType}
+            AND (
+              (a.metadata->>'smsId') = ${String(persistedSms.id)}
+              OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
+            )
+        )
+      `);
+    } catch (actErr: any) {
+      console.warn('addDbLeadSms activity DB insert warning:', actErr?.message);
+    }
   }
 
-  let persistedSms: any = smsMsg;
-  if (isDbConfigured && db && Number.isFinite(resolvedLeadDbId)) {
-    try {
-      const [dbSms] = await db
-        .insert(schema.smsMessages)
-        .values({
-          leadId: resolvedLeadDbId,
-          phone: smsMsg.phone,
-          message: smsMsg.message,
-          direction: smsMsg.direction,
-          status: smsMsg.status,
-          provider: smsMsg.provider,
-          externalMessageId: smsMsg.externalMessageId,
-          sentAt: smsMsg.sentAt,
-        })
-        .returning();
-      if (dbSms) persistedSms = dbSms;
-    } catch (error: any) {
-      console.warn('addDbLeadSms DB skipped (memory sms logged):', error?.message);
-    }
+  const isOutboundNonFailed =
+    String(smsMsg.direction).toLowerCase() === 'outbound' && !isFailed;
+
+  if (isOutboundNonFailed && (lead || (leadId !== undefined && leadId !== null && String(leadId).trim() !== ''))) {
+    await markDbLeadContacted(lead ? lead.id : leadId!, {
+      channel: 'SMS',
+      timestamp: now,
+    }).catch((err: any) => {
+      console.warn('addDbLeadSms markDbLeadContacted warning:', err?.message);
+    });
   }
 
   if (
     smsData?.user &&
-    String(smsMsg.direction).toLowerCase() === 'outbound' &&
-    String(smsMsg.status).toUpperCase() !== 'FAILED' &&
+    isOutboundNonFailed &&
     lead
   ) {
     await markDbSmsMessagesAsRead({
@@ -2325,16 +3250,55 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
   }
 }
 
-export async function getDbActivities(limit = 50) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function getDbActivities(limit = 50, leadIdentifier?: string | number) {
+  let resolvedLead: any = null;
+  if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
+    resolvedLead = await getDbLeadById(leadIdentifier).catch(() => null);
+  }
 
-  if (isDbConfigured) {
+  if (isDbConfigured && db) {
     try {
-      const rows = await db.select().from(schema.activities).orderBy(desc(schema.activities.createdAt)).limit(limit);
+      if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
+        const idStr = String(leadIdentifier).trim();
+        const cond = resolvedLead?.id
+          ? or(
+              eq(schema.activities.leadId, resolvedLead.id),
+              sql`(${schema.activities.metadata}->>'publicLeadId') = ${resolvedLead.leadId || idStr}`,
+              sql`(${schema.activities.metadata}->>'leadId') = ${resolvedLead.leadId || idStr}`
+            )
+          : isSafePgInt(idStr)
+          ? eq(schema.activities.leadId, Number(idStr))
+          : sql`(${schema.activities.metadata}->>'publicLeadId') = ${idStr}`;
+
+        const rows = await db
+          .select()
+          .from(schema.activities)
+          .where(cond)
+          .orderBy(desc(schema.activities.createdAt))
+          .limit(limit);
+        return rows || [];
+      }
+
+      const rows = await db
+        .select()
+        .from(schema.activities)
+        .orderBy(desc(schema.activities.createdAt))
+        .limit(limit);
       if (rows && rows.length > 0) return rows;
     } catch (error: any) {
       console.warn('getDbActivities DB skipped:', error?.message);
     }
+  }
+
+  if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
+    const idStr = String(leadIdentifier).trim();
+    const filtered = inMemoryActivities.filter((a) => {
+      if (resolvedLead?.id && Number(a.leadId) === Number(resolvedLead.id)) return true;
+      if (isSafePgInt(idStr) && Number(a.leadId) === Number(idStr)) return true;
+      if (a.metadata?.publicLeadId === idStr || a.metadata?.leadId === idStr) return true;
+      return false;
+    });
+    return filtered.slice(0, limit);
   }
 
   return inMemoryActivities.slice(0, limit);
@@ -2970,6 +3934,7 @@ export async function recordDbInboundSms(params: {
   message: string;
   externalMessageId?: string;
   aiClassification?: any;
+  leadId?: string | number;
 }) {
   await ensureSmsReadStatesInitialized();
 
@@ -2997,9 +3962,17 @@ export async function recordDbInboundSms(params: {
       );
       if (dup) return dup;
     }
+    const orphanDup = inMemoryOrphanSms.find(
+      (m: any) => m.externalMessageId && m.externalMessageId === params.externalMessageId
+    );
+    if (orphanDup) return orphanDup;
   }
 
-  const lead = await findLeadByPhone(params.phone);
+  let lead = params.leadId ? await getDbLeadById(params.leadId) : null;
+  if (lead && lead.deletedAt) lead = null;
+  if (!lead) {
+    lead = await findLeadByPhone(params.phone);
+  }
   const leadId = lead ? lead.id : null;
   const isOptOut = isInboundOptOutText(params.message);
   const memId = nextInMemorySmsId++;
@@ -3011,7 +3984,7 @@ export async function recordDbInboundSms(params: {
     phone: params.phone,
     message: params.message,
     direction: 'Inbound',
-    status: isOptOut ? 'OPTED_OUT' : 'Delivered',
+    status: isOptOut ? 'OPTED_OUT' : 'RECEIVED',
     provider: 'Telnyx Messaging v2',
     externalMessageId: params.externalMessageId || `sms_in_${Date.now()}_${memId}`,
     createdAt: now,
@@ -3020,28 +3993,89 @@ export async function recordDbInboundSms(params: {
   if (lead) {
     if (!lead.sms) lead.sms = [];
     lead.sms.unshift(smsMsg);
+    lead.rawPayload = {
+      ...(lead.rawPayload || {}),
+      last_activity_at: now.toISOString(),
+    };
+    lead.updatedAt = now;
     if (isOptOut) {
       lead.doNotContact = true;
       lead.rawPayload = {
-        ...(lead.rawPayload || {}),
+        ...lead.rawPayload,
         sms_opt_out: true,
         sms_opt_out_timestamp: now.toISOString(),
         sms_opt_out_reason: 'Contact opted out via inbound SMS',
       };
     }
+  } else {
+    inMemoryOrphanSms.unshift(smsMsg);
   }
+
+  let persistedSms: any = smsMsg;
+  if (isDbConfigured && db) {
+    if (!leadId) {
+      console.warn(`[Inbound SMS] No lead matches ${params.phone}; message not persisted to DB`);
+    } else {
+      try {
+        const [dbSms] = await db
+          .insert(schema.smsMessages)
+          .values({
+            leadId,
+            phone: params.phone,
+            message: params.message,
+            direction: 'Inbound',
+            status: smsMsg.status,
+            provider: 'Telnyx Messaging v2',
+            externalMessageId: smsMsg.externalMessageId,
+          })
+          .returning();
+        if (dbSms) persistedSms = dbSms;
+      } catch (error: any) {
+        console.error('[Inbound SMS] DB insert failed:', error?.message);
+      }
+    }
+  }
+
+  const activityType = isOptOut ? 'contact_opted_out' : 'sms_received';
+  const activityTitle = isOptOut
+    ? `Contact Opted Out via SMS: ${lead ? lead.businessName : params.phone}`
+    : `Inbound SMS Received: ${lead ? lead.businessName : params.phone}`;
+  const activityDesc = `"${params.message.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`;
+  const activityMeta = {
+    smsId: persistedSms.id,
+    externalMessageId: persistedSms.externalMessageId,
+    intent: params.aiClassification?.intent,
+    phone: params.phone,
+    optOut: isOptOut,
+    direction: 'INBOUND',
+    method: 'SMS',
+  };
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
     leadId,
-    activityType: isOptOut ? 'contact_opted_out' : 'sms_received',
-    title: isOptOut
-      ? `Contact Opted Out via SMS: ${lead ? lead.businessName : params.phone}`
-      : `Inbound SMS Received: ${lead ? lead.businessName : params.phone}`,
-    description: `"${params.message.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`,
-    metadata: { smsId: smsMsg.id, intent: params.aiClassification?.intent, phone: params.phone, optOut: isOptOut },
+    activityType,
+    title: activityTitle,
+    description: activityDesc,
+    metadata: activityMeta,
     createdAt: now,
   });
+
+  if (isDbConfigured && db && leadId) {
+    try {
+      await db.insert(schema.activities).values({
+        organizationId: lead?.organizationId || null,
+        leadId,
+        activityType,
+        title: activityTitle,
+        description: activityDesc,
+        metadata: activityMeta,
+        createdAt: now,
+      });
+    } catch (actErr: any) {
+      console.warn('[Inbound SMS] Activity DB insert warning:', actErr?.message);
+    }
+  }
 
   if (leadId) {
     if (isOptOut && isDbConfigured && db) {
@@ -3056,6 +4090,7 @@ export async function recordDbInboundSms(params: {
               sms_opt_out: true,
               sms_opt_out_timestamp: now.toISOString(),
               sms_opt_out_reason: 'Contact opted out via inbound SMS',
+              last_activity_at: now.toISOString(),
             },
             updatedAt: now,
           })
@@ -3064,35 +4099,73 @@ export async function recordDbInboundSms(params: {
         console.warn('[Inbound SMS] Opt-out persistence warning:', optErr?.message);
       }
     } else if (!isOptOut) {
-      await markDbLeadContacted(leadId, { channel: 'SMS reply', reason: 'Automatic: lead replied by SMS' }).catch(() => {});
+      // Preserve existing pipeline stage beyond New Lead; only advance New Lead -> Contacted if needed & update last_activity_at
+      await markDbLeadContacted(leadId, {
+        channel: 'SMS reply',
+        reason: 'Automatic: lead replied by SMS',
+        timestamp: now,
+      }).catch(() => {});
+    }
+  }
+
+  return persistedSms;
+}
+
+export async function updateDbSmsDeliveryStatus(params: {
+  externalMessageId: string;
+  providerStatus: string;
+  phone?: string;
+}) {
+  if (!params.externalMessageId) return null;
+  const raw = String(params.providerStatus || '').trim().toLowerCase();
+  const mappedStatus =
+    raw === 'delivered' || raw === 'received'
+      ? 'DELIVERED'
+      : raw.includes('fail') || raw === 'undelivered' || raw === 'rejected' || raw === 'error'
+      ? 'FAILED'
+      : 'SENT';
+  const now = new Date();
+
+  let updatedMem: any = null;
+  for (const memLead of inMemoryLeads) {
+    const match = (memLead.sms || []).find(
+      (m: any) => m.externalMessageId === params.externalMessageId
+    );
+    if (match) {
+      match.status = mappedStatus;
+      if (mappedStatus === 'DELIVERED') {
+        match.deliveredAt = now;
+      }
+      updatedMem = match;
+      break;
     }
   }
 
   if (isDbConfigured && db) {
-    if (!leadId) {
-      console.warn(`[Inbound SMS] No lead matches ${params.phone}; message not persisted to DB`);
-      return smsMsg;
-    }
     try {
-      const [dbSms] = await db
-        .insert(schema.smsMessages)
-        .values({
-          leadId,
-          phone: params.phone,
-          message: params.message,
-          direction: 'Inbound',
-          status: smsMsg.status,
-          provider: 'Telnyx Messaging v2',
-          externalMessageId: smsMsg.externalMessageId,
+      const [updated] = await db
+        .update(schema.smsMessages)
+        .set({
+          status: mappedStatus,
+          ...(mappedStatus === 'DELIVERED' ? { deliveredAt: now } : {}),
         })
+        .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
         .returning();
-      return dbSms;
-    } catch (error: any) {
-      console.error('[Inbound SMS] DB insert failed:', error?.message);
+      if (updated) {
+        if (mappedStatus === 'DELIVERED' && updated.leadId) {
+          await markDbLeadContacted(updated.leadId, {
+            channel: 'SMS',
+            timestamp: now,
+          }).catch(() => {});
+        }
+        return updated;
+      }
+    } catch (err: any) {
+      console.warn('[SMS Delivery Webhook] DB update warning:', err?.message);
     }
   }
 
-  return smsMsg;
+  return updatedMem;
 }
 
 export interface LeadUnreadSmsSummary {
@@ -3589,6 +4662,393 @@ export async function getDbInboundSms(
   }
   out.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   return out.slice(0, 200);
+}
+
+export async function getDbAllSmsMessages(options?: {
+  user?: { id: number; role: string };
+  leadIdentifier?: string | number;
+  since?: string;
+  limit?: number;
+}) {
+  const trackingStartedAt = await ensureSmsReadStatesInitialized();
+  const sinceDate = options?.since ? new Date(options.since) : null;
+  const validSince = sinceDate && !isNaN(sinceDate.getTime()) ? sinceDate : null;
+  const user = options?.user;
+  const restricted = user ? isRestrictedSalesRole(user.role) : false;
+  const limit = Math.min(Math.max(Number(options?.limit || 1000), 1), 5000);
+
+  let targetLead: any = null;
+  if (options?.leadIdentifier !== undefined && options.leadIdentifier !== '') {
+    targetLead = await getDbLeadById(options.leadIdentifier);
+    if (!targetLead || targetLead.deletedAt) return [];
+    if (user && !canUserAccessLead(user, targetLead)) return [];
+  }
+
+  if (isDbConfigured && db) {
+    try {
+      const conditions: any[] = [sql`${schema.leads.deletedAt} IS NULL`];
+      if (validSince) {
+        conditions.push(sql`${schema.smsMessages.createdAt} > ${validSince}`);
+      }
+      if (restricted && user) {
+        conditions.push(eq(schema.leads.assignedUserId, user.id));
+      }
+      if (targetLead) {
+        const last10 = getPhoneLast10(targetLead.phoneE164 || targetLead.phone);
+        if (last10) {
+          conditions.push(
+            or(
+              eq(schema.smsMessages.leadId, targetLead.id),
+              sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`
+            )
+          );
+        } else {
+          conditions.push(eq(schema.smsMessages.leadId, targetLead.id));
+        }
+      }
+
+      const rows = user
+        ? await db
+            .select({
+              id: schema.smsMessages.id,
+              leadDbId: schema.leads.id,
+              leadId: schema.leads.leadId,
+              businessName: schema.leads.businessName,
+              contactName: schema.leads.contactName,
+              phone: schema.smsMessages.phone,
+              message: schema.smsMessages.message,
+              direction: schema.smsMessages.direction,
+              status: schema.smsMessages.status,
+              provider: schema.smsMessages.provider,
+              externalMessageId: schema.smsMessages.externalMessageId,
+              sentAt: schema.smsMessages.sentAt,
+              deliveredAt: schema.smsMessages.deliveredAt,
+              createdAt: schema.smsMessages.createdAt,
+              readStateIsRead: schema.smsReadStates.isRead,
+              readStateReadAt: schema.smsReadStates.readAt,
+            })
+            .from(schema.smsMessages)
+            .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+            .leftJoin(
+              schema.smsReadStates,
+              and(
+                eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+                eq(schema.smsReadStates.userId, user.id)
+              )
+            )
+            .where(and(...conditions))
+            .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
+            .limit(limit)
+        : await db
+            .select({
+              id: schema.smsMessages.id,
+              leadDbId: schema.leads.id,
+              leadId: schema.leads.leadId,
+              businessName: schema.leads.businessName,
+              contactName: schema.leads.contactName,
+              phone: schema.smsMessages.phone,
+              message: schema.smsMessages.message,
+              direction: schema.smsMessages.direction,
+              status: schema.smsMessages.status,
+              provider: schema.smsMessages.provider,
+              externalMessageId: schema.smsMessages.externalMessageId,
+              sentAt: schema.smsMessages.sentAt,
+              deliveredAt: schema.smsMessages.deliveredAt,
+              createdAt: schema.smsMessages.createdAt,
+            })
+            .from(schema.smsMessages)
+            .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+            .where(and(...conditions))
+            .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
+            .limit(limit);
+
+      return rows.map((r: any) => {
+        const isInbound = String(r.direction || '').toLowerCase() === 'inbound';
+        const createdTs = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+        const isHistoricalBeforeTracking =
+          trackingStartedAt && trackingStartedAt.getTime() > 0 && createdTs <= trackingStartedAt.getTime();
+        const isRead = isInbound && user
+          ? r.readStateIsRead !== null && r.readStateIsRead !== undefined
+            ? Boolean(r.readStateIsRead)
+            : Boolean(isHistoricalBeforeTracking)
+          : true;
+        return {
+          id: r.id,
+          leadDbId: r.leadDbId,
+          leadId: r.leadId,
+          businessName: r.businessName,
+          contactName: r.contactName,
+          phone: r.phone,
+          message: r.message,
+          direction: r.direction,
+          status: r.status,
+          provider: r.provider,
+          externalMessageId: r.externalMessageId,
+          sentAt: r.sentAt,
+          deliveredAt: r.deliveredAt,
+          createdAt: r.createdAt,
+          isRead,
+          readAt: r.readStateReadAt || null,
+        };
+      });
+    } catch (error: any) {
+      console.error('[All SMS] feed query failed:', error?.message);
+    }
+  }
+
+  // In-memory parity
+  const out: any[] = [];
+  const targetLast10 = targetLead ? getPhoneLast10(targetLead.phoneE164 || targetLead.phone) : null;
+  for (const l of inMemoryLeads) {
+    if (l.deletedAt) continue;
+    if (user && !canUserAccessLead(user, l)) continue;
+    for (const m of l.sms || []) {
+      const matchesTarget =
+        !targetLead ||
+        l.id === targetLead.id ||
+        (targetLast10 && getPhoneLast10(m.phone) === targetLast10);
+      if (!matchesTarget) continue;
+      if (validSince && new Date(m.createdAt) <= validSince) continue;
+      const isInbound = String(m.direction).toLowerCase() === 'inbound';
+      const rs =
+        isInbound && user
+          ? inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id)
+          : undefined;
+      out.push({
+        id: m.id,
+        leadDbId: targetLead ? targetLead.id : l.id,
+        leadId: targetLead ? targetLead.leadId : l.leadId,
+        businessName: l.businessName,
+        contactName: l.contactName,
+        phone: m.phone,
+        message: m.message,
+        direction: m.direction,
+        status: m.status,
+        provider: m.provider,
+        externalMessageId: m.externalMessageId,
+        sentAt: m.sentAt || m.createdAt,
+        deliveredAt: m.deliveredAt || null,
+        createdAt: m.createdAt,
+        isRead: isInbound && user ? Boolean(rs?.isRead) : true,
+        readAt: rs?.readAt || null,
+      });
+    }
+  }
+  out.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return out.slice(0, limit);
+}
+
+export async function getDbLeadSmsHistory(options: {
+  user?: { id: number; role: string };
+  leadIdentifier: string | number;
+  phone?: string;
+}) {
+  const trackingStartedAt = await ensureSmsReadStatesInitialized();
+  let lead = await getDbLeadById(options.leadIdentifier);
+  if ((!lead || lead.deletedAt) && options.phone) {
+    lead = await findLeadByPhone(options.phone);
+  }
+  if (!lead || lead.deletedAt) {
+    return { status: 'not_found' as const };
+  }
+  if (options.user && !canUserAccessLead(options.user, lead)) {
+    return { status: 'forbidden' as const };
+  }
+
+  const last10 = getPhoneLast10(lead.phoneE164 || lead.phone || options.phone);
+
+  if (isDbConfigured && db) {
+    try {
+      const matchCond = last10
+        ? or(
+            eq(schema.smsMessages.leadId, lead.id),
+            sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`
+          )
+        : eq(schema.smsMessages.leadId, lead.id);
+
+      const rows: any[] = options.user
+        ? await db
+            .select({
+              id: schema.smsMessages.id,
+              leadDbId: schema.smsMessages.leadId,
+              phone: schema.smsMessages.phone,
+              message: schema.smsMessages.message,
+              direction: schema.smsMessages.direction,
+              status: schema.smsMessages.status,
+              provider: schema.smsMessages.provider,
+              externalMessageId: schema.smsMessages.externalMessageId,
+              sentAt: schema.smsMessages.sentAt,
+              deliveredAt: schema.smsMessages.deliveredAt,
+              createdAt: schema.smsMessages.createdAt,
+              readStateIsRead: schema.smsReadStates.isRead,
+              readStateReadAt: schema.smsReadStates.readAt,
+            })
+            .from(schema.smsMessages)
+            .leftJoin(
+              schema.smsReadStates,
+              and(
+                eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+                eq(schema.smsReadStates.userId, options.user.id)
+              )
+            )
+            .where(matchCond)
+            .orderBy(asc(sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt})`), asc(schema.smsMessages.id))
+        : await db
+            .select({
+              id: schema.smsMessages.id,
+              leadDbId: schema.smsMessages.leadId,
+              phone: schema.smsMessages.phone,
+              message: schema.smsMessages.message,
+              direction: schema.smsMessages.direction,
+              status: schema.smsMessages.status,
+              provider: schema.smsMessages.provider,
+              externalMessageId: schema.smsMessages.externalMessageId,
+              sentAt: schema.smsMessages.sentAt,
+              deliveredAt: schema.smsMessages.deliveredAt,
+              createdAt: schema.smsMessages.createdAt,
+            })
+            .from(schema.smsMessages)
+            .where(matchCond)
+            .orderBy(asc(sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt})`), asc(schema.smsMessages.id));
+
+      const dedup = new Map<string, any>();
+      const seenContentBuckets = new Set<string>();
+      for (const r of rows) {
+        const key = r.externalMessageId ? `ext:${r.externalMessageId}` : `id:${r.id}`;
+        const tsMs = new Date(r.sentAt || r.createdAt || 0).getTime();
+        const dirKey = String(r.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+        const contentBucket = `${dirKey}:${Math.floor(tsMs / 120000)}:${String(r.message || '').trim()}`;
+        if (dedup.has(key) || (r.message && seenContentBuckets.has(contentBucket))) continue;
+        if (r.message) seenContentBuckets.add(contentBucket);
+        const isInbound = String(r.direction || '').toLowerCase() === 'inbound';
+        const createdTs = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+        const isHistoricalBeforeTracking =
+          trackingStartedAt && trackingStartedAt.getTime() > 0 && createdTs <= trackingStartedAt.getTime();
+        const isRead = isInbound && options.user
+          ? r.readStateIsRead !== null && r.readStateIsRead !== undefined
+            ? Boolean(r.readStateIsRead)
+            : Boolean(isHistoricalBeforeTracking)
+          : true;
+
+        dedup.set(key, {
+          id: r.id,
+          leadDbId: lead.id,
+          leadId: lead.leadId,
+          businessName: lead.businessName,
+          contactName: lead.contactName,
+          phone: r.phone,
+          message: r.message,
+          direction: r.direction,
+          status: r.status,
+          provider: r.provider,
+          externalMessageId: r.externalMessageId,
+          sentAt: r.sentAt,
+          deliveredAt: r.deliveredAt,
+          createdAt: r.createdAt,
+          isRead,
+          readAt: r.readStateReadAt || null,
+        });
+      }
+
+      const dbMessages = Array.from(dedup.values());
+      return {
+        status: 'ok' as const,
+        lead: {
+          id: lead.id,
+          leadId: lead.leadId,
+          businessName: lead.businessName,
+          contactName: lead.contactName,
+          phone: lead.phone,
+          phoneE164: lead.phoneE164,
+          leadStatus: lead.leadStatus,
+        },
+        messages: dbMessages,
+        counts: {
+          total: dbMessages.length,
+          outgoing: dbMessages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
+          incoming: dbMessages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
+          failed: dbMessages.filter((m) => isFailedSmsStatus(m.status)).length,
+        },
+      };
+    } catch (error: any) {
+      console.error('[Lead SMS History] DB query failed:', error?.message);
+    }
+  }
+
+  // In-memory parity (includes direct lead.sms + phone-matched SMS across other/orphan records)
+  const dedup = new Map<string, any>();
+  const seenMemBuckets = new Set<string>();
+  const addCandidate = (m: any) => {
+    const key = m.externalMessageId ? `ext:${m.externalMessageId}` : `id:${m.id}`;
+    const tsMs = new Date(m.sentAt || m.createdAt || 0).getTime();
+    const dirKey = String(m.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+    const contentBucket = `${dirKey}:${Math.floor(tsMs / 120000)}:${String(m.message || '').trim()}`;
+    if (dedup.has(key) || (m.message && seenMemBuckets.has(contentBucket))) return;
+    if (m.message) seenMemBuckets.add(contentBucket);
+    const isInbound = String(m.direction || '').toLowerCase() === 'inbound';
+    const rs =
+      isInbound && options.user
+        ? inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === options.user!.id)
+        : undefined;
+    dedup.set(key, {
+      id: m.id,
+      leadDbId: lead.id,
+      leadId: lead.leadId,
+      businessName: lead.businessName,
+      contactName: lead.contactName,
+      phone: m.phone,
+      message: m.message,
+      direction: m.direction,
+      status: m.status,
+      provider: m.provider,
+      externalMessageId: m.externalMessageId,
+      sentAt: m.sentAt || m.createdAt,
+      deliveredAt: m.deliveredAt || null,
+      createdAt: m.createdAt,
+      isRead: isInbound && options.user ? Boolean(rs?.isRead) : true,
+      readAt: rs?.readAt || null,
+    });
+  };
+
+  for (const m of lead.sms || []) {
+    addCandidate(m);
+  }
+  if (last10) {
+    for (const other of inMemoryLeads) {
+      for (const m of other.sms || []) {
+        if (getPhoneLast10(m.phone) === last10) addCandidate(m);
+      }
+    }
+    for (const m of inMemoryOrphanSms) {
+      if (getPhoneLast10(m.phone) === last10) addCandidate(m);
+    }
+  }
+
+  const messages = Array.from(dedup.values()).sort((a, b) => {
+    const diff =
+      new Date(a.sentAt || a.createdAt).getTime() - new Date(b.sentAt || b.createdAt).getTime();
+    return diff !== 0 ? diff : Number(a.id) - Number(b.id);
+  });
+
+  return {
+    status: 'ok' as const,
+    lead: {
+      id: lead.id,
+      leadId: lead.leadId,
+      businessName: lead.businessName,
+      contactName: lead.contactName,
+      phone: lead.phone,
+      phoneE164: lead.phoneE164,
+      leadStatus: lead.leadStatus,
+    },
+    messages,
+    counts: {
+      total: messages.length,
+      outgoing: messages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
+      incoming: messages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
+      failed: messages.filter((m) => isFailedSmsStatus(m.status)).length,
+    },
+  };
 }
 
 export async function getDbIntegrations() {

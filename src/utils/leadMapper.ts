@@ -133,6 +133,19 @@ export function mapDbLeadRowToLead(dbLead: any): Lead {
       dbLead?.firstConnectionLabel ||
       dbLead?.first_connection_label ||
       undefined,
+    last_contact_method:
+      raw?.last_contact_method ||
+      dbLead?.lastContactMethod ||
+      dbLead?.last_contact_method ||
+      undefined,
+    last_contacted_at:
+      raw?.last_contacted_at ||
+      (dbLead?.lastContactedAt ? new Date(dbLead.lastContactedAt).toISOString() : undefined) ||
+      undefined,
+    last_activity_at:
+      raw?.last_activity_at ||
+      (dbLead?.lastActivityAt ? new Date(dbLead.lastActivityAt).toISOString() : undefined) ||
+      undefined,
     created_at: dbLead?.createdAt
       ? new Date(dbLead.createdAt).toISOString()
       : raw?.created_at || new Date().toISOString(),

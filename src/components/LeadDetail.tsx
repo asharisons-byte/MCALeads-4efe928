@@ -28,6 +28,7 @@ import {
   ShieldCheck,
   Calendar,
   MessageSquare,
+  History,
 } from 'lucide-react';
 import {
   Lead,
@@ -44,6 +45,7 @@ import {
 import { analyzeLeadWithAI } from '../services/geminiService';
 import {
   getLeadActivities,
+  fetchLeadTimelineActivities,
   getLeads,
   scheduleFollowUp,
   completeFollowUp,
@@ -55,6 +57,7 @@ import {
   saveCommunication,
   getSophiaRecommendedAction,
 } from '../services/communicationService';
+import { getLeadSMSHistory } from '../services/messagingService';
 import { getStoredCallRecords } from '../services/telephonyService';
 import { getAllCallIntelligence } from '../services/callIntelligenceService';
 import {
@@ -74,6 +77,7 @@ import { CommunicationModal } from './CommunicationModal';
 import { EmailComposerModal } from './EmailComposerModal';
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
+import { SMSHistoryModal } from './SMSHistoryModal';
 import { DialerModal } from './DialerModal';
 import { SophiaAICallModal } from './SophiaAICallModal';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
@@ -128,6 +132,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [isEmailComposerOpen, setIsEmailComposerOpen] = useState(false);
   const [isSMSComposerOpen, setIsSMSComposerOpen] = useState(false);
+  const [isSMSHistoryOpen, setIsSMSHistoryOpen] = useState(false);
   const [isDialerOpen, setIsDialerOpen] = useState(false);
   const [isSophiaAICallOpen, setIsSophiaAICallOpen] = useState(false);
   const [smsPrefill, setSmsPrefill] = useState<string | undefined>(undefined);
@@ -154,9 +159,63 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   const allIntel = getAllCallIntelligence();
   const latestIntel = allIntel.find((i) => i.lead_id === lead.lead_id);
 
+  const syncLeadTimelineFromServer = async (targetLead: Lead = lead) => {
+    const [mergedActs, smsHistory] = await Promise.all([
+      fetchLeadTimelineActivities(targetLead).catch(() => getLeadActivities(targetLead.lead_id, targetLead)),
+      getLeadSMSHistory(targetLead, true).catch(() => []),
+    ]);
+    setActivities(mergedActs);
+
+    // Merge DB/merged SMS history into Communication Log cleanly without duplicates
+    const localComms = getCommunications(targetLead.lead_id);
+    const commByKey = new Map<string, Communication>();
+    const contentBuckets = new Set<string>();
+    const addComm = (c: Communication) => {
+      const pid = c.metadata?.provider_message_id;
+      const key = pid ? `pid:${pid}` : c.communication_id;
+      const ts = new Date(c.timestamp || 0).getTime();
+      const bucket = `${c.channel}:${c.direction}:${Math.floor(ts / 120000)}:${String(c.content || '').trim()}`;
+      if (commByKey.has(key) || contentBuckets.has(bucket)) return;
+      commByKey.set(key, c);
+      contentBuckets.add(bucket);
+    };
+    localComms.forEach(addComm);
+    for (const m of smsHistory) {
+      addComm({
+        communication_id: m.sms_id || `sms-comm-${m.db_id || m.created_at}`,
+        lead_id: targetLead.lead_id,
+        contact_id: `contact-${targetLead.lead_id}`,
+        channel: 'SMS',
+        direction: m.direction,
+        status: m.status === 'FAILED' ? 'FAILED' : m.status === 'OPTED_OUT' ? 'CANCELLED' : m.direction === 'INBOUND' ? 'RECEIVED' : m.status === 'DELIVERED' ? 'DELIVERED' : 'SENT',
+        content: m.content,
+        provider_id: m.metadata?.provider || 'Telnyx Messaging v2',
+        timestamp: m.sent_at || m.received_at || m.created_at,
+        metadata: {
+          sms_id: m.sms_id,
+          provider_message_id: m.provider_message_id,
+          phone_number: m.phone_number,
+          phone_e164: m.phone_e164,
+        },
+      });
+    }
+    setCommunications(
+      Array.from(commByKey.values()).sort(
+        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+      )
+    );
+  };
+
   useEffect(() => {
+    let active = true;
     setActivities(getLeadActivities(lead.lead_id, lead));
     setCommunications(getCommunications(lead.lead_id));
+    syncLeadTimelineFromServer(lead).catch(() => {
+      if (!active) return;
+    });
+    return () => {
+      active = false;
+    };
   }, [lead.lead_id, lead.notes, lead.pipeline_stage, lead.upcoming_follow_up]);
 
   // Sophia's reasoned next best action
@@ -598,13 +657,23 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 Direct 1-on-1 SMS conversation with Sophia intent analysis, compliance verification, and instant simulation.
               </p>
             </div>
-            <button
-              onClick={() => setIsSMSComposerOpen(true)}
-              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors self-start sm:self-auto"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Compose SMS</span>
-            </button>
+            <div className="flex items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => setIsSMSHistoryOpen(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 border border-slate-700 transition-colors"
+              >
+                <History className="w-3.5 h-3.5 text-sky-400" />
+                <span>SMS History</span>
+              </button>
+              <button
+                onClick={() => setIsSMSComposerOpen(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Compose SMS</span>
+              </button>
+            </div>
           </div>
 
           <SMSConversationView
@@ -615,8 +684,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
               setIsSMSComposerOpen(true);
             }}
             onMessageChange={() => {
-              setActivities(getLeadActivities(lead.lead_id, lead));
-              setCommunications(getCommunications(lead.lead_id));
+              syncLeadTimelineFromServer(lead);
             }}
           />
         </div>
@@ -1456,9 +1524,17 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
             setSmsPrefill(undefined);
           }}
           onSMSSent={() => {
-            setActivities(getLeadActivities(lead.lead_id, lead));
-            setCommunications(getCommunications(lead.lead_id));
+            syncLeadTimelineFromServer(lead);
           }}
+        />
+      )}
+
+      {/* Full SMS History Modal (from Lead Detail SMS section) */}
+      {isSMSHistoryOpen && (
+        <SMSHistoryModal
+          lead={lead}
+          isOpen={isSMSHistoryOpen}
+          onClose={() => setIsSMSHistoryOpen(false)}
         />
       )}
 

@@ -64,13 +64,19 @@ export const ClientAccountView: React.FC<ClientAccountViewProps> = ({
   const [preferences, setPreferences] = useState(currentUser.notification_preferences);
   const [prefSavedNotice, setPrefSavedNotice] = useState(false);
 
+  const isClientOwner = currentUser.role === 'Client Owner';
+  const isOwnerOrAdmin =
+    currentUser.role === 'Client Owner' || currentUser.role === 'Client Admin';
+
   useEffect(() => {
     setUsersList(getClientUsers(currentUser.client_id));
     setPreferences(currentUser.notification_preferences);
-  }, [currentUser]);
-
-  const isOwnerOrAdmin =
-    currentUser.role === 'Client Owner' || currentUser.role === 'Client Admin';
+    if (activeTab === 'billing' && !isClientOwner) {
+      setActiveTab('profile');
+    } else if (activeTab === 'team' && !isOwnerOrAdmin) {
+      setActiveTab('profile');
+    }
+  }, [currentUser, activeTab, isClientOwner, isOwnerOrAdmin]);
 
   const handleInviteUser = (e: React.FormEvent) => {
     e.preventDefault();
@@ -154,10 +160,14 @@ export const ClientAccountView: React.FC<ClientAccountViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-mca-card dark:bg-slate-900 p-6 rounded-xl border border-white/10 dark:border-slate-800 shadow-sm">
         <div>
           <h2 className="text-xl font-bold text-white">
-            Account, Team & Billing Settings
+            {isClientOwner ? 'Account, Team & Billing Settings' : isOwnerOrAdmin ? 'Account & Team Settings' : 'Account Settings'}
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Manage authorized team access, view billing receipts, and configure notification preferences for {businessName}.
+            {isClientOwner
+              ? `Manage authorized team access, view billing receipts, and configure notification preferences for ${businessName}.`
+              : isOwnerOrAdmin
+              ? `Manage authorized team members and configure notification preferences for ${businessName}.`
+              : `Review your profile and configure notification preferences for ${businessName}.`}
           </p>
         </div>
 
@@ -165,8 +175,8 @@ export const ClientAccountView: React.FC<ClientAccountViewProps> = ({
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
           {[
             { id: 'profile', label: 'Company Profile', icon: Building2 },
-            { id: 'team', label: 'Team Access', icon: Users },
-            { id: 'billing', label: 'Billing & Retainer', icon: CreditCard },
+            ...(isOwnerOrAdmin ? [{ id: 'team', label: 'Team Access', icon: Users }] : []),
+            ...(isClientOwner ? [{ id: 'billing', label: 'Billing & Retainer', icon: CreditCard }] : []),
             { id: 'notifications', label: 'Notifications', icon: Bell },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -296,8 +306,8 @@ export const ClientAccountView: React.FC<ClientAccountViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: TEAM MANAGEMENT */}
-      {activeTab === 'team' && (
+      {/* TAB 2: TEAM MANAGEMENT (Client Owner & Client Admin only) */}
+      {activeTab === 'team' && isOwnerOrAdmin && (
         <div className="bg-mca-card dark:bg-slate-900 rounded-xl border border-white/10 dark:border-slate-800 shadow-sm p-6 space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
@@ -381,8 +391,8 @@ export const ClientAccountView: React.FC<ClientAccountViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: BILLING & RETAINER */}
-      {activeTab === 'billing' && (
+      {/* TAB 3: BILLING & RETAINER (Client Owner only) */}
+      {activeTab === 'billing' && isClientOwner && (
         <div className="space-y-6">
           <div className="bg-mca-card dark:bg-slate-900 rounded-xl border border-white/10 dark:border-slate-800 p-6 shadow-sm space-y-4">
             <h3 className="text-base font-bold text-white flex items-center gap-2">

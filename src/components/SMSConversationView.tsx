@@ -1,26 +1,26 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Lead, SMSMessage, SMSType, SophiaReplyAnalysis } from '../types';
 import {
-  getSMSMessages,
+  getLeadSMSHistory,
+  messageMatchesLead,
   receiveInboundSMS,
   sendOutboundSMS,
   markLeadSMSAsRead,
   checkSMSEligibility,
   validateAndNormalizePhone,
-  calculateSmsSegments,
 } from '../services/messagingService';
 import { generateSMSReply } from '../services/geminiService';
+import { SMSHistoryModal } from './SMSHistoryModal';
 import {
   MessageSquare,
   Send,
   Sparkles,
   ShieldAlert,
-  Clock,
+  AlertCircle,
+  History,
   CheckCheck,
   Check,
-  Building2,
   Phone,
-  ChevronDown,
   RefreshCw,
   Edit3,
   Bot,
@@ -86,7 +86,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   useEffect(() => {
     let cancelled = false;
     async function fetchMessagesAndClearUnread() {
-      const loaded = await getSMSMessages(lead.lead_id, true);
+      const loaded = await getLeadSMSHistory(lead, true);
       if (cancelled) return;
       setMessages(loaded);
 
@@ -126,8 +126,10 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   }, [lead.lead_id]);
   const [replyInput, setReplyInput] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [showSimulateDrawer, setShowSimulateDrawer] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [simText, setSimText] = useState('');
   const [aiReplyTarget, setAiReplyTarget] = useState<SMSMessage | null>(null);
   const [aiReplyContent, setAiReplyContent] = useState('');
@@ -143,6 +145,8 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
     setAiReplyError(null);
     setAiReplyLoading(false);
     setAiReplyCopied(false);
+    setShowHistoryModal(false);
+    setSendError(null);
   }, [lead.lead_id]);
 
   const phoneVal = validateAndNormalizePhone(lead.phone);
@@ -160,7 +164,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
     const addMessages = (list?: SMSMessage[]) => {
       if (!Array.isArray(list)) return;
       for (const m of list) {
-        if (m.lead_id !== lead.lead_id) continue;
+        if (!messageMatchesLead(m, lead)) continue;
         const key = m.sms_id || (m.db_id ? `db-${m.db_id}` : `${m.direction}-${m.created_at}-${m.content}`);
         combinedByKey.set(key, m);
       }
@@ -204,7 +208,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   }
 
   async function refresh() {
-    setMessages(await getSMSMessages(lead.lead_id, true));
+    setMessages(await getLeadSMSHistory(lead, true));
     if (onMessageChange) onMessageChange();
   }
 
@@ -212,6 +216,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
     if (!replyInput.trim() || !eligibility.canSend) return;
 
     setIsSending(true);
+    setSendError(null);
     try {
       await sendOutboundSMS({
         lead,
@@ -223,6 +228,8 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       await refresh();
     } catch (e: any) {
       console.error('Inline SMS send error', e);
+      setSendError(e?.message || 'Failed to send SMS');
+      await refresh().catch(() => {});
     } finally {
       setIsSending(false);
     }
@@ -231,6 +238,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   async function handleSendSuggested(suggestedText: string) {
     if (!eligibility.canSend) return;
     setIsSending(true);
+    setSendError(null);
     try {
       await sendOutboundSMS({
         lead,
@@ -241,6 +249,8 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       await refresh();
     } catch (e: any) {
       console.error('Failed to send suggested reply', e);
+      setSendError(e?.message || 'Failed to send SMS');
+      await refresh().catch(() => {});
     } finally {
       setIsSending(false);
     }
@@ -317,7 +327,24 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {/* SMS History Modal Trigger */}
+          <button
+            id="open-sms-history-btn"
+            type="button"
+            onClick={() => setShowHistoryModal(true)}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors border border-slate-700/80"
+            title="View full chronological SMS history for this lead"
+          >
+            <History className="w-3.5 h-3.5 text-sky-400" />
+            <span>SMS History</span>
+            {messages.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded bg-slate-900 text-sky-300 text-[10px] font-mono">
+                {messages.length}
+              </span>
+            )}
+          </button>
+
           {/* Quick Simulate Reply Trigger */}
           <button
             id="toggle-simulate-reply-btn"
@@ -472,7 +499,9 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 <div
                   className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-md ${
                     isOutbound
-                      ? 'bg-sky-600 text-white rounded-tr-none'
+                      ? msg.status === 'FAILED'
+                        ? 'bg-rose-950/70 border border-rose-500/50 text-rose-100 rounded-tr-none'
+                        : 'bg-sky-600 text-white rounded-tr-none'
                       : msg.opt_out_status
                       ? 'bg-rose-950/60 border border-rose-500/40 text-rose-200 rounded-tl-none'
                       : 'bg-slate-800 text-slate-100 border border-slate-700/60 rounded-tl-none'
@@ -480,15 +509,20 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 >
                   <p className="whitespace-pre-wrap">{msg.content}</p>
 
-                  <div className="flex items-center justify-end gap-2 mt-1.5 pt-1 text-[10px] opacity-75">
+                  <div className="flex items-center justify-end gap-2 mt-1.5 pt-1 text-[10px] opacity-80">
                     {msg.segments_count && (
                       <span>
                         {msg.segments_count} {msg.segments_count === 1 ? 'segment' : 'segments'}
                       </span>
                     )}
                     {isOutbound && (
-                      <span className="flex items-center gap-0.5">
-                        {msg.status === 'DELIVERED' ? (
+                      <span className="flex items-center gap-1">
+                        {msg.status === 'FAILED' ? (
+                          <>
+                            <AlertCircle className="w-3 h-3 text-rose-300" />
+                            <span className="text-rose-300 font-semibold">Failed</span>
+                          </>
+                        ) : msg.status === 'DELIVERED' ? (
                           <>
                             <CheckCheck className="w-3 h-3 text-sky-200" />
                             <span>Delivered</span>
@@ -699,7 +733,22 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       )}
 
       {/* Bottom Composer Bar */}
-      <div className="p-3 border-t border-slate-800 bg-slate-950/70">
+      <div className="p-3 border-t border-slate-800 bg-slate-950/70 space-y-2">
+        {sendError && (
+          <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 text-[11px] flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{sendError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setSendError(null)}
+              className="text-rose-300/80 hover:text-white text-xs"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         {eligibility.canSend ? (
           <div className="flex items-center gap-2">
             <input
@@ -734,6 +783,13 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Full Lead SMS History Modal (stays inside current conversation) */}
+      <SMSHistoryModal
+        lead={lead}
+        isOpen={showHistoryModal}
+        onClose={() => setShowHistoryModal(false)}
+      />
     </div>
   );
 };

@@ -3,8 +3,7 @@ import { Lead, SMSMessage, SMSType } from '../types';
 import {
   getSMSMessages,
   getOptOutRegistry,
-  validateAndNormalizePhone,
-  checkSMSEligibility,
+  messageMatchesLead,
 } from '../services/messagingService';
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
@@ -42,7 +41,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
   useEffect(() => {
     async function fetchMessages() {
-      const msgs = await getSMSMessages();
+      const msgs = await getSMSMessages(undefined, true);
       setMessages(msgs);
     }
     fetchMessages();
@@ -244,22 +243,27 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             ) : (
               <div className="divide-y divide-slate-800/80">
                 {filteredMessages.map((msg) => {
-                  const lead = leads.find((l) => l.lead_id === msg.lead_id);
+                  const lead = leads.find((l) => messageMatchesLead(msg, l));
                   const isOutbound = msg.direction === 'OUTBOUND';
+                  const isFailed = msg.status === 'FAILED';
 
                   return (
                     <div
                       key={msg.sms_id}
                       onClick={() => lead && setActiveThreadLead(lead)}
                       className={`p-4 hover:bg-slate-800/50 transition-colors cursor-pointer flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 ${
-                        activeThreadLead?.lead_id === msg.lead_id ? 'bg-slate-800/70 border-l-2 border-sky-500' : ''
+                        activeThreadLead && lead && activeThreadLead.lead_id === lead.lead_id
+                          ? 'bg-slate-800/70 border-l-2 border-sky-500'
+                          : ''
                       }`}
                     >
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 mb-1">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase flex items-center gap-1 ${
-                              isOutbound
+                              isFailed
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : isOutbound
                                 ? 'bg-emerald-500/20 text-emerald-300'
                                 : 'bg-sky-500/20 text-sky-300'
                             }`}
@@ -267,7 +271,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                             {isOutbound ? (
                               <>
                                 <ArrowUpRight className="w-3 h-3" />
-                                Outbound
+                                {isFailed ? 'Failed Outbound' : 'Outbound'}
                               </>
                             ) : (
                               <>

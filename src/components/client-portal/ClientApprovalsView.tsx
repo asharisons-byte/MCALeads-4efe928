@@ -28,6 +28,7 @@ export const ClientApprovalsView: React.FC<ClientApprovalsViewProps> = ({
   const [actionType, setActionType] = useState<'Approve' | 'Request Changes' | 'Reject'>('Approve');
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
+  const canApprove = currentUser.role === 'Client Owner' || currentUser.role === 'Client Admin';
   const pendingApprovals = approvals.filter((a) => a.status === 'Pending');
   const historyApprovals = approvals.filter((a) => a.status !== 'Pending');
 
@@ -35,6 +36,7 @@ export const ClientApprovalsView: React.FC<ClientApprovalsViewProps> = ({
     appr: ClientApproval,
     type: 'Approve' | 'Request Changes' | 'Reject'
   ) => {
+    if (!canApprove) return;
     setSelectedApproval(appr);
     setActionType(type);
     setFeedbackNote('');
@@ -42,7 +44,7 @@ export const ClientApprovalsView: React.FC<ClientApprovalsViewProps> = ({
   };
 
   const handleConfirmAction = () => {
-    if (!selectedApproval) return;
+    if (!selectedApproval || !canApprove) return;
     respondToClientApproval(selectedApproval.approval_id, actionType, currentUser, feedbackNote);
     setShowConfirmModal(false);
     setSelectedApproval(null);
@@ -136,27 +138,33 @@ export const ClientApprovalsView: React.FC<ClientApprovalsViewProps> = ({
               </div>
             )}
 
-            <div className="pt-2 flex flex-wrap items-center justify-end gap-2.5 border-t border-white/5 dark:border-slate-800">
-              <button
-                onClick={() => openActionModal(appr, 'Reject')}
-                className="px-3.5 py-2 rounded-xl border border-rose-800/50 text-rose-300 hover:bg-rose-950/50 text-xs font-semibold transition-colors"
-              >
-                Reject
-              </button>
-              <button
-                onClick={() => openActionModal(appr, 'Request Changes')}
-                className="px-3.5 py-2 rounded-xl border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold transition-colors"
-              >
-                Request Changes
-              </button>
-              <button
-                onClick={() => openActionModal(appr, 'Approve')}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors"
-              >
-                <CheckCircle className="w-3.5 h-3.5" />
-                <span>Approve</span>
-              </button>
-            </div>
+            {canApprove ? (
+              <div className="pt-2 flex flex-wrap items-center justify-end gap-2.5 border-t border-white/5 dark:border-slate-800">
+                <button
+                  onClick={() => openActionModal(appr, 'Reject')}
+                  className="px-3.5 py-2 rounded-xl border border-rose-800/50 text-rose-300 hover:bg-rose-950/50 text-xs font-semibold transition-colors"
+                >
+                  Reject
+                </button>
+                <button
+                  onClick={() => openActionModal(appr, 'Request Changes')}
+                  className="px-3.5 py-2 rounded-xl border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold transition-colors"
+                >
+                  Request Changes
+                </button>
+                <button
+                  onClick={() => openActionModal(appr, 'Approve')}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors"
+                >
+                  <CheckCircle className="w-3.5 h-3.5" />
+                  <span>Approve</span>
+                </button>
+              </div>
+            ) : (
+              <div className="pt-2 text-[11px] text-slate-400 italic border-t border-white/5 dark:border-slate-800">
+                Read-only view: Only Client Owners or Client Admins can approve or reject items.
+              </div>
+            )}
           </div>
         ))}
 

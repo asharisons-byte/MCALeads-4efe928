@@ -37,6 +37,8 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
   const [revisionNotes, setRevisionNotes] = useState('');
   const [showRevisionModal, setShowRevisionModal] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const canApproveDeliverable =
+    currentUser.role === 'Client Owner' || currentUser.role === 'Client Admin';
 
   if (deliverables.length === 0) {
     return (
@@ -250,24 +252,30 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               </div>
 
               {del.status === 'Ready for Review' && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      setSelectedDeliverable(del);
-                      setShowRevisionModal(true);
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold transition-colors"
-                  >
-                    Request Revision
-                  </button>
-                  <button
-                    onClick={() => handleApprove(del)}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors flex items-center gap-1"
-                  >
-                    <CheckCircle className="w-3.5 h-3.5" />
-                    Approve
-                  </button>
-                </div>
+                canApproveDeliverable ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        setSelectedDeliverable(del);
+                        setShowRevisionModal(true);
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-purple-800/50 text-purple-300 hover:bg-purple-950/50 text-xs font-semibold transition-colors"
+                    >
+                      Request Revision
+                    </button>
+                    <button
+                      onClick={() => handleApprove(del)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors flex items-center gap-1"
+                    >
+                      <CheckCircle className="w-3.5 h-3.5" />
+                      Approve
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-slate-400 italic">
+                    Owner or Admin sign-off required
+                  </span>
+                )
               )}
             </div>
           </div>
@@ -397,7 +405,7 @@ export const ClientDeliverablesView: React.FC<ClientDeliverablesViewProps> = ({
               </div>
             </div>
 
-            {selectedDeliverable.status === 'Ready for Review' && (
+            {selectedDeliverable.status === 'Ready for Review' && canApproveDeliverable && (
               <div className="p-4 border-t border-white/10 dark:border-slate-800 bg-mca-void/40 flex items-center justify-end gap-3">
                 <button
                   onClick={() => setShowRevisionModal(true)}

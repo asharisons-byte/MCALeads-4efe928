@@ -630,15 +630,20 @@ export function evaluateLeadAgainstFilters(
         (a) => a.lead_id === lead.lead_id || (a.metadata as any)?.publicLeadId === lead.lead_id
       )
       .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-    const firstContact = leadActivities.find((a) =>
-      [
-        'call_attempted',
-        'call_completed',
-        'call_connected',
-        'call_started',
-        'ai_call_made',
-        'sms_sent',
-      ].includes(a.type)
+    const firstContact = leadActivities.find(
+      (a) =>
+        [
+          'call_attempted',
+          'call_completed',
+          'call_connected',
+          'call_started',
+          'ai_call_made',
+          'sms_sent',
+        ].includes(a.type) &&
+        !(
+          a.type === 'sms_sent' &&
+          String((a.metadata as any)?.status || '').toUpperCase() === 'FAILED'
+        )
     );
     const hasAttempt = Boolean(
       firstContact || lead.first_connection_attempt || lead.first_connection_label

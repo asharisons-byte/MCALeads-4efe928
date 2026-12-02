@@ -50,7 +50,10 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
   onOpenRequestModal,
 }) => {
   const latestReport = reports[0] || null;
-  const pendingApprovals = approvals.filter((a) => a.status === 'Pending');
+  const canManageApprovals = currentUser.role !== 'Client Member';
+  const pendingApprovals = canManageApprovals
+    ? approvals.filter((a) => a.status === 'Pending')
+    : [];
   const openRequests = requests.filter((r) => r.status !== 'Completed' && r.status !== 'Closed');
   const upcomingMeeting = meetings.find((m) => m.status === 'Upcoming');
   const activeServices = services.filter((s) => s.status === 'Active');
@@ -76,6 +79,14 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
                   Account Active
                 </span>
               )}
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
+                {currentUser.role}
+                {currentUser.role === 'Client Owner'
+                  ? ' • Full Access'
+                  : currentUser.role === 'Client Admin'
+                  ? ' • Approvals & Team'
+                  : ' • Reports & Requests'}
+              </span>
               <span className="text-xs text-indigo-300">
                 Marketing Charm Agency Client Portal
               </span>
@@ -150,13 +161,15 @@ export const ClientPortalDashboard: React.FC<ClientPortalDashboardProps> = ({
       )}
 
       {/* Quick Action Navigation Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className={`grid grid-cols-2 sm:grid-cols-3 ${canManageApprovals ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-3`}>
         {[
           { label: 'View Reports', tab: 'reports', icon: FileText, color: 'text-indigo-400' },
           { label: 'Deliverables', tab: 'deliverables', icon: CheckCircle, color: 'text-emerald-400' },
           { label: 'Submit Request', action: onOpenRequestModal, icon: Layers, color: 'text-purple-400' },
           { label: 'Message Agency', tab: 'messages', icon: MessageSquare, color: 'text-blue-400' },
-          { label: 'Review Approvals', tab: 'approvals', icon: Clock, color: 'text-amber-400', badge: pendingApprovals.length },
+          ...(canManageApprovals
+            ? [{ label: 'Review Approvals', tab: 'approvals', icon: Clock, color: 'text-amber-400', badge: pendingApprovals.length }]
+            : []),
           { label: 'Schedule Meeting', tab: 'meetings', icon: Calendar, color: 'text-rose-400' },
         ].map((action, i) => {
           const Icon = action.icon;

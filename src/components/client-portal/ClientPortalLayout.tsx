@@ -147,11 +147,23 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
     }
   }, [isDarkMode]);
 
+  const isClientOwner = currentUser?.role === 'Client Owner';
+  const isClientMember = currentUser?.role === 'Client Member';
+  const canManageApprovals = !isClientMember;
+
+  useEffect(() => {
+    if (isClientMember && activeTab === 'approvals') {
+      setActiveTab('dashboard');
+    }
+  }, [isClientMember, activeTab]);
+
   if (!currentUser) {
     return null;
   }
 
-  const pendingApprovalsCount = approvals.filter((a) => a.status === 'Pending').length;
+  const pendingApprovalsCount = canManageApprovals
+    ? approvals.filter((a) => a.status === 'Pending').length
+    : 0;
   const unreadMessagesCount = messages.filter(
     (m) => m.sender_type === 'agency' && !m.read_by_client
   ).length;
@@ -166,11 +178,17 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
     { id: 'reports', label: 'Reports', icon: FileText },
     { id: 'messages', label: 'Communication', icon: MessageSquare, badge: unreadMessagesCount },
     { id: 'requests', label: 'Requests', icon: ClipboardList },
-    { id: 'approvals', label: 'Approvals', icon: Clock, badge: pendingApprovalsCount },
+    ...(canManageApprovals
+      ? [{ id: 'approvals', label: 'Approvals', icon: Clock, badge: pendingApprovalsCount }]
+      : []),
     { id: 'documents', label: 'Documents', icon: FolderLock },
     { id: 'onboarding', label: 'Onboarding', icon: Flag },
     { id: 'meetings', label: 'Meetings', icon: Calendar },
-    { id: 'account', label: 'Account & Billing', icon: CreditCard },
+    {
+      id: 'account',
+      label: isClientOwner ? 'Account & Billing' : isClientMember ? 'Account Settings' : 'Account & Team',
+      icon: CreditCard,
+    },
   ];
 
   return (
@@ -186,7 +204,10 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
             <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
             <span className="font-bold">Agency Preview Session:</span>
             <span>
-              Viewing portal experience as <strong>{currentUser.name}</strong> ({businessName}). Internal agency operations and CRM data remain strictly segregated.
+              Viewing portal experience as <strong>{currentUser.name}</strong> ({businessName}) •{' '}
+              <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/30 font-bold text-amber-200">
+                Role: {currentUser.role}
+              </span>
             </span>
           </div>
           <button
@@ -487,7 +508,7 @@ export const ClientPortalLayout: React.FC<ClientPortalLayoutProps> = ({
           />
         )}
 
-        {activeTab === 'approvals' && (
+        {activeTab === 'approvals' && canManageApprovals && (
           <ClientApprovalsView
             approvals={approvals}
             currentUser={currentUser}

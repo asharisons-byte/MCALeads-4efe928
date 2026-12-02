@@ -82,6 +82,7 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
         type === 'sms_sent' ||
         type === 'sms_received' ||
         type === 'sms_delivered' ||
+        type === 'sms_failed' ||
         type === 'sms_draft_created' ||
         type === 'contact_opted_out' ||
         act.channel === 'SMS'
@@ -151,6 +152,11 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
         return {
           icon: <MessageSquare className="w-4 h-4 text-[var(--primary-container)]" />,
           bg: 'bg-emerald-500/15 border-emerald-500/30 text-[var(--primary-container)]',
+        };
+      case 'sms_failed':
+        return {
+          icon: <ShieldAlert className="w-4 h-4 text-[var(--error)]" />,
+          bg: 'bg-rose-500/15 border-rose-500/30 text-[var(--error)]',
         };
       case 'sms_received':
         return {

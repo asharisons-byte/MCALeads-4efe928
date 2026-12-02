@@ -82,6 +82,7 @@ export type ActivityType =
   | 'contact_do_not_contact'
   | 'sms_sent'
   | 'sms_received'
+  | 'sms_failed'
   | 'sms_draft_created'
   | 'sms_delivered'
   | 'contact_opted_out'
@@ -500,6 +501,9 @@ export interface Lead {
   next_best_action?: NextBestAction;
   first_connection_attempt?: string;
   first_connection_label?: string;
+  last_contact_method?: string;
+  last_contacted_at?: string;
+  last_activity_at?: string;
 
   // Phase 3B: Advanced Lead Intelligence & AI Lead Scoring Engine
   intelligence?: LeadIntelligence;

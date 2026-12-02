@@ -42,7 +42,14 @@ import { ClientPortalAgencyHub } from './components/client-portal/ClientPortalAg
 import { ClientPortalLayout } from './components/client-portal/ClientPortalLayout';
 import { ClientLoginView } from './components/client-portal/ClientLoginView';
 import { getEmailDrafts } from './services/emailService';
-import { getSMSMessages, fetchUnreadSMSSummary } from './services/messagingService';
+import {
+  getSMSMessages,
+  fetchUnreadSMSSummary,
+  reconcileSmsStatusOnServer,
+  backfillLocalSmsToServer,
+  normalizePhoneLast10,
+} from './services/messagingService';
+import { getCommunications } from './services/communicationService';
 import { getStoredCallRecords } from './services/telephonyService';
 import { getFollowUpTasks } from './services/callIntelligenceService';
 import { getAIApprovals, recalculateAndUpdateLeadScore } from './services/aiWorkforceService';
@@ -61,6 +68,7 @@ import {
   addImportHistory,
   syncWithDatabase,
   mapDbLeadToModel,
+  markLeadContacted,
 } from './services/leadService';
 import { analyzeLeadWithAI, batchAnalyzeLeads } from './services/geminiService';
 import type { BulkProgress } from './services/bulkQueueService';
@@ -103,6 +111,23 @@ export function App() {
   const [currentTab, setCurrentTab] = useState<NavigationItem>('dashboard');
   const [currentPage, setCurrentPage] = useState(1);
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
+
+  const optimisticContactedRef = useRef<
+    Map<
+      string,
+      {
+        stage: PipelineStage;
+        firstConnectionAttempt?: string;
+        firstConnectionLabel?: string;
+        expiresAt: number;
+      }
+    >
+  >(new Map());
+  const stageRefreshTimerRef = useRef<number | null>(null);
+  const stageRefreshSeqRef = useRef(0);
+  const reconciledSmsLeadsRef = useRef<Set<string>>(new Set());
+  const isReconcilingRef = useRef(false);
+  const initSyncedRef = useRef(false);
 
   // Global search and filter logic
   const filteredLeads = useMemo(() => {
@@ -210,65 +235,266 @@ export function App() {
     return () => unsubscribe();
   }, []);
 
+  const mergeOptimisticContacted = useCallback((freshLeads: Lead[]): Lead[] => {
+    const now = Date.now();
+    for (const [key, entry] of optimisticContactedRef.current.entries()) {
+      if (entry.expiresAt <= now) {
+        optimisticContactedRef.current.delete(key);
+      }
+    }
+    if (optimisticContactedRef.current.size === 0) return freshLeads;
+
+    return freshLeads.map((l) => {
+      const opt =
+        optimisticContactedRef.current.get(l.lead_id) ||
+        (l.id !== undefined ? optimisticContactedRef.current.get(String(l.id)) : undefined);
+      if (!opt) return l;
+
+      const stageNorm = String(l.pipeline_stage || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[-_\s]+/g, ' ');
+      const stillNew = !stageNorm || stageNorm === 'new lead' || stageNorm === 'new' || stageNorm === 'new leads';
+
+      if (!stillNew && (l.first_connection_attempt || !opt.firstConnectionAttempt)) {
+        optimisticContactedRef.current.delete(l.lead_id);
+        if (l.id !== undefined) optimisticContactedRef.current.delete(String(l.id));
+        return l;
+      }
+
+      return {
+        ...l,
+        pipeline_stage: stillNew ? opt.stage : l.pipeline_stage,
+        first_connection_attempt: l.first_connection_attempt || opt.firstConnectionAttempt,
+        first_connection_label: l.first_connection_label || opt.firstConnectionLabel,
+      };
+    });
+  }, []);
+
+  const scheduleStageRefresh = useCallback(() => {
+    if (stageRefreshTimerRef.current !== null) {
+      window.clearTimeout(stageRefreshTimerRef.current);
+    }
+    stageRefreshTimerRef.current = window.setTimeout(async () => {
+      stageRefreshTimerRef.current = null;
+      const seq = ++stageRefreshSeqRef.current;
+      const fresh = await getLeads();
+      if (seq !== stageRefreshSeqRef.current || fresh.length === 0) return;
+      const merged = mergeOptimisticContacted(fresh);
+      setLeads(merged);
+      setSelectedLead((prev) =>
+        prev
+          ? merged.find(
+              (l) =>
+                l.lead_id === prev.lead_id ||
+                (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+            ) || prev
+          : prev
+      );
+    }, 250);
+  }, [mergeOptimisticContacted]);
+
   // Outreach (SMS / email / call) can auto-advance a lead New Lead -> Contacted in the DB;
-  // re-pull leads so the lead list, detail panel and dashboards show the new stage right away.
+  // update React state optimistically right away and debounce DB re-sync so rapid bulk SMS never clobbers state.
   useEffect(() => {
-    const onStageChanged = async (e: Event) => {
+    const onStageChanged = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
-      const leadId = detail?.leadId as string | undefined;
+      const leadId = detail?.leadId ? String(detail.leadId) : undefined;
       setActivities(getActivities());
 
       if (leadId) {
         const isSms = String(detail?.channel || '').toUpperCase().includes('SMS');
+        const matchesTarget = (l: Lead) =>
+          l.lead_id === leadId || (l.id !== undefined && String(l.id) === leadId);
+        const isNewStage = (s?: string) => {
+          const n = String(s || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+          return !n || n === 'new lead' || n === 'new' || n === 'new leads';
+        };
+
+        const detailStage = detail?.status as PipelineStage | undefined;
+        const resolvedTargetStage: PipelineStage =
+          detailStage && !isNewStage(detailStage) ? detailStage : 'Contacted';
+        const attemptIso = detail?.firstConnectionAttempt || new Date().toISOString();
+        const label = detail?.firstConnectionLabel || (isSms ? 'SMS-1' : undefined);
+
+        optimisticContactedRef.current.set(leadId, {
+          stage: resolvedTargetStage,
+          firstConnectionAttempt: attemptIso,
+          firstConnectionLabel: label,
+          expiresAt: Date.now() + 30000,
+        });
+
         const applyOptimistic = (l: Lead): Lead => {
-          if (l.lead_id !== leadId) return l;
-          const nextStage =
-            !l.pipeline_stage || l.pipeline_stage === 'New Lead'
-              ? 'Contacted'
-              : l.pipeline_stage;
+          if (!matchesTarget(l)) return l;
+          const nextStage = isNewStage(l.pipeline_stage) ? resolvedTargetStage : l.pipeline_stage;
           return {
             ...l,
-            pipeline_stage: (detail?.status as PipelineStage) || nextStage,
-            first_connection_attempt:
-              l.first_connection_attempt || detail?.firstConnectionAttempt || new Date().toISOString(),
+            pipeline_stage: nextStage,
+            first_connection_attempt: l.first_connection_attempt || attemptIso,
             first_connection_label:
               l.first_connection_label ||
               detail?.firstConnectionLabel ||
-              (isSms && !l.first_connection_attempt ? 'SMS-1' : undefined),
+              (isSms && !l.first_connection_attempt ? 'SMS-1' : l.first_connection_label),
           };
         };
         setLeads((prev) => prev.map(applyOptimistic));
         setSelectedLead((prev) => (prev ? applyOptimistic(prev) : prev));
       }
 
-      const fresh = await getLeads();
-      if (fresh.length > 0) {
-        setLeads(fresh);
-        if (leadId) {
-          setSelectedLead((prev) => (prev && prev.lead_id === leadId ? fresh.find((l) => l.lead_id === leadId) || prev : prev));
-        }
-      }
+      scheduleStageRefresh();
     };
     window.addEventListener('lead-stage-changed', onStageChanged);
-    return () => window.removeEventListener('lead-stage-changed', onStageChanged);
-  }, []);
+    return () => {
+      window.removeEventListener('lead-stage-changed', onStageChanged);
+      if (stageRefreshTimerRef.current !== null) {
+        window.clearTimeout(stageRefreshTimerRef.current);
+      }
+    };
+  }, [scheduleStageRefresh]);
+
+  // Reconcile any lead on the live page that has SMS-1 / sent SMS / non-failed outbound SMS yet is still New Lead
+  useEffect(() => {
+    if (!firebaseUser || accessDenied.denied || leads.length === 0 || !initSyncedRef.current) return;
+    if (isReconcilingRef.current) return;
+
+    async function runClientSmsReconciliation() {
+      isReconcilingRef.current = true;
+      try {
+        const smsSentLeadIds = new Set<string>();
+        const smsSentPhoneLast10 = new Set<string>();
+
+        for (const act of activities) {
+          if (
+            act.type === 'sms_sent' &&
+            String((act.metadata as any)?.status || '').toUpperCase() !== 'FAILED'
+          ) {
+            if (act.lead_id) smsSentLeadIds.add(String(act.lead_id));
+            const pubId = (act.metadata as any)?.publicLeadId;
+            if (pubId) smsSentLeadIds.add(String(pubId));
+            const ph = normalizePhoneLast10((act.metadata as any)?.phone_e164 || (act.metadata as any)?.phone_number);
+            if (ph.length >= 10) smsSentPhoneLast10.add(ph);
+          }
+        }
+
+        try {
+          const cachedSms = await getSMSMessages(undefined, false);
+          for (const m of cachedSms) {
+            if (m.direction !== 'OUTBOUND') continue;
+            const st = String(m.status || '').toUpperCase();
+            if (st === 'FAILED') continue;
+            if (m.lead_id) smsSentLeadIds.add(String(m.lead_id));
+            const dbLeadId = (m.metadata as any)?.leadDbId;
+            if (dbLeadId !== undefined) smsSentLeadIds.add(String(dbLeadId));
+            const ph = normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone);
+            if (ph.length >= 10) smsSentPhoneLast10.add(ph);
+          }
+        } catch {
+          // ignore cache read failure
+        }
+
+        try {
+          const comms = getCommunications();
+          for (const c of comms) {
+            if (c.channel !== 'SMS' || c.direction !== 'OUTBOUND') continue;
+            const st = String(c.status || '').toUpperCase();
+            if (st === 'FAILED' || st === 'CANCELLED') continue;
+            if (c.lead_id) smsSentLeadIds.add(String(c.lead_id));
+            const ph = normalizePhoneLast10(c.metadata?.phone_e164 || c.metadata?.phone_number);
+            if (ph.length >= 10) smsSentPhoneLast10.add(ph);
+          }
+        } catch {
+          // ignore comm read failure
+        }
+
+        const toReconcile = leads.filter((l) => {
+          const stageNorm = String(l.pipeline_stage || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[-_\s]+/g, ' ');
+          const isNew = !stageNorm || stageNorm === 'new lead' || stageNorm === 'new' || stageNorm === 'new leads';
+          if (!isNew) return false;
+          const key = String(l.lead_id || l.id || '');
+          if (!key || reconciledSmsLeadsRef.current.has(key)) return false;
+          const leadPhoneLast10 = normalizePhoneLast10(l.phone_e164 || l.phone);
+          const hasSmsConnection =
+            l.first_connection_label === 'SMS-1' ||
+            smsSentLeadIds.has(l.lead_id) ||
+            (l.id !== undefined && smsSentLeadIds.has(String(l.id))) ||
+            (leadPhoneLast10.length >= 10 && smsSentPhoneLast10.has(leadPhoneLast10));
+          return hasSmsConnection;
+        });
+
+        if (toReconcile.length === 0) return;
+
+        let anySucceeded = false;
+        for (const l of toReconcile) {
+          const key = String(l.lead_id || l.id || '');
+          const ok = await markLeadContacted(l.lead_id, 'SMS', l.pipeline_stage);
+          if (ok && key) {
+            reconciledSmsLeadsRef.current.add(key);
+            anySucceeded = true;
+          }
+        }
+
+        if (anySucceeded) {
+          const fresh = await getLeads();
+          if (fresh.length > 0) {
+            const merged = mergeOptimisticContacted(fresh);
+            setLeads(merged);
+            setSelectedLead((prev) =>
+              prev
+                ? merged.find(
+                    (l) =>
+                      l.lead_id === prev.lead_id ||
+                      (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+                  ) || prev
+                : prev
+            );
+          }
+        }
+      } finally {
+        isReconcilingRef.current = false;
+      }
+    }
+
+    runClientSmsReconciliation();
+  }, [firebaseUser, accessDenied.denied, leads, activities, mergeOptimisticContacted]);
 
   // Data Loading Effect
   useEffect(() => {
     if (!firebaseUser || accessDenied.denied) return;
+    let active = true;
     async function initData() {
       const loadedLeads = await getLeads();
-      setLeads(loadedLeads);
+      if (!active) return;
+      setLeads(mergeOptimisticContacted(loadedLeads));
       const loadedActivities = getActivities();
       setActivities(loadedActivities);
-      const messages = await getSMSMessages();
+
+      // Upload any historical browser-only SMS to Neon first, then run global server reconciliation
+      await backfillLocalSmsToServer(loadedLeads).catch(() => null);
+      await reconcileSmsStatusOnServer().catch(() => null);
+
+      const messages = await getSMSMessages(undefined, true);
+      if (!active) return;
       setSmsCount(messages.length);
 
-      syncWithDatabase().then((dbLeads) => {
-        if (dbLeads && dbLeads.length > 0) {
-          setLeads(dbLeads);
-        }
-      });
+      const dbLeads = await syncWithDatabase();
+      if (!active) return;
+      if (dbLeads && dbLeads.length > 0) {
+        const merged = mergeOptimisticContacted(dbLeads);
+        setLeads(merged);
+        setSelectedLead((prev) =>
+          prev
+            ? merged.find(
+                (l) =>
+                  l.lead_id === prev.lead_id ||
+                  (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+              ) || prev
+            : prev
+        );
+      }
+      initSyncedRef.current = true;
 
       const activePortalSession = getCurrentClientPortalSession();
       if (activePortalSession && activePortalSession.user) {
@@ -276,7 +502,10 @@ export function App() {
       }
     }
     initData();
-  }, [firebaseUser, accessDenied.denied]);
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser, accessDenied.denied, mergeOptimisticContacted]);
 
   const refreshUnreadSms = useCallback(async () => {
     if (!firebaseUser || accessDenied.denied) {
@@ -1403,14 +1632,7 @@ export function App() {
           onClose={() => setSmsComposerLead(null)}
           onSMSSent={() => {
             setActivities(getActivities());
-            getLeads().then((fresh) => {
-              if (fresh.length > 0) {
-                setLeads(fresh);
-                setSelectedLead((prev) =>
-                  prev ? fresh.find((l) => l.lead_id === prev.lead_id) || prev : null
-                );
-              }
-            });
+            scheduleStageRefresh();
           }}
         />
       )}

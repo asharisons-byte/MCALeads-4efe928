@@ -30,20 +30,25 @@ export const ClientDocumentsView: React.FC<ClientDocumentsViewProps> = ({
   const [previewDoc, setPreviewDoc] = useState<SharedDocument | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
 
+  const isClientOwner = currentUser.role === 'Client Owner';
+
   const categories: DocumentCategory[] = [
     'Reports',
     'Audit Documents',
     'Proposals',
-    'Contracts',
+    ...(isClientOwner ? (['Contracts'] as DocumentCategory[]) : []),
     'Strategy Documents',
     'Deliverables',
     'Shared Files',
   ];
 
-  const filteredDocs = documents.filter((doc) => {
-    // Strict Client Access Protection: Only client visible
+  const visibleDocuments = documents.filter((doc) => {
     if (doc.visibility === 'Internal Only') return false;
+    if (!isClientOwner && doc.category === 'Contracts') return false;
+    return true;
+  });
 
+  const filteredDocs = visibleDocuments.filter((doc) => {
     const matchesCategory = selectedCategory === 'All' || doc.category === selectedCategory;
     const matchesSearch =
       doc.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -134,12 +139,10 @@ export const ClientDocumentsView: React.FC<ClientDocumentsViewProps> = ({
               : 'bg-mca-card dark:bg-slate-900 border border-white/10 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-mca-void/40'
           }`}
         >
-          All Categories ({documents.filter((d) => d.visibility !== 'Internal Only').length})
+          All Categories ({visibleDocuments.length})
         </button>
         {categories.map((cat) => {
-          const count = documents.filter(
-            (d) => d.category === cat && d.visibility !== 'Internal Only'
-          ).length;
+          const count = visibleDocuments.filter((d) => d.category === cat).length;
           return (
             <button
               key={cat}

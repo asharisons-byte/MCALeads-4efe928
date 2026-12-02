@@ -39,6 +39,10 @@ import {
   getDbLeadUnreadSms,
   markDbSmsMessagesAsRead,
   getDbInboundSms,
+  getDbAllSmsMessages,
+  getDbLeadSmsHistory,
+  reconcileDbContactedFromSms,
+  getDbSmsDiagnostics,
 } from '../db/repository.js';
 
 const router = express.Router();
@@ -262,6 +266,98 @@ router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) 
     return res.status(500).json({ error: 'Failed to load inbound SMS messages' });
   }
 });
+
+router.get('/sms/messages', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const since = req.query.since ? String(req.query.since) : undefined;
+    const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const messages = await getDbAllSmsMessages({
+      user: dbUser,
+      leadIdentifier: leadId,
+      since,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return res.json({ messages });
+  } catch (err: any) {
+    console.error('GET /api/sms/messages error:', err);
+    return res.status(500).json({ error: 'Failed to load SMS messages' });
+  }
+});
+
+router.get('/sms/history/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const leadIdParam = String(req.params.leadId || '').trim();
+    if (!leadIdParam || leadIdParam.length > 120) {
+      return res.status(400).json({ error: 'Valid leadId is required' });
+    }
+    const phoneParam = req.query.phone ? String(req.query.phone).trim() : undefined;
+
+    const result = await getDbLeadSmsHistory({
+      user: dbUser,
+      leadIdentifier: leadIdParam,
+      phone: phoneParam,
+    });
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'Lead not found' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+
+    return res.json({
+      lead: result.lead,
+      messages: result.messages,
+      counts: result.counts,
+    });
+  } catch (err: any) {
+    console.error('GET /api/sms/history/:leadId error:', err);
+    return res.status(500).json({ error: 'Failed to load lead SMS history' });
+  }
+});
+
+router.post('/sms/reconcile', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const report = await reconcileDbContactedFromSms(true);
+    return res.json({ success: true, ...report });
+  } catch (err: any) {
+    console.error('POST /api/sms/reconcile error:', err);
+    return res.status(500).json({ error: 'Failed to reconcile SMS lead statuses' });
+  }
+});
 // ──────────────────────────────────────────────────────────────────────
 
 // 1. User Info Endpoint
@@ -376,6 +472,7 @@ router.get('/debug/db-diagnostic', async (req: Request, res: Response) => {
   try {
     const details = getDatabaseDetails();
     const countResult = await db.select({ count: sql<number>`count(*)` }).from(schema.leads);
+    const smsDiagnostics = await getDbSmsDiagnostics().catch((e: any) => ({ error: e?.message }));
     return res.json({
       databaseConfigured: details.configured,
       databaseProvider: details.provider,
@@ -384,6 +481,7 @@ router.get('/debug/db-diagnostic', async (req: Request, res: Response) => {
       databaseConnection: details.configured ? 'SUCCESS' : 'FAIL',
       leadTableExists: true, // If query didn't throw, table exists
       totalDatabaseLeads: Number(countResult[0]?.count || 0),
+      smsDiagnostics,
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -953,10 +1051,16 @@ router.post('/leads/:id/contacted', async (req: Request, res: Response) => {
 // 13. Lead SMS: Log
 router.post('/leads/:id/sms', async (req: AuthRequest, res: Response) => {
   try {
+    const leadParam = String(req.params.id || '').trim();
+    const messageText = String(req.body?.message || '').trim();
+    if (!leadParam || !messageText) {
+      return res.status(400).json({ error: 'Valid lead id and non-empty SMS message are required' });
+    }
     const authUser = await resolveOptionalAuthUser(req);
     const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
-    const sms = await addDbLeadSms(req.params.id, {
+    const sms = await addDbLeadSms(leadParam, {
       ...req.body,
+      message: messageText,
       user: dbUser || undefined,
     });
     return res.status(201).json({ sms });
@@ -1009,7 +1113,8 @@ router.get('/dashboard/metrics', async (req: Request, res: Response) => {
 router.get('/activities', async (req: Request, res: Response) => {
   try {
     const limit = req.query.limit ? Number(req.query.limit) : 50;
-    const activities = await getDbActivities(limit);
+    const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
+    const activities = await getDbActivities(Number.isFinite(limit) ? limit : 50, leadId);
     return res.json({ activities });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });

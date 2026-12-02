@@ -62,9 +62,14 @@ export async function markLeadContacted(
     });
     if (!res.ok) return false;
     const data = await res.json();
+    const prevNorm = String(previousStage || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[-_\s]+/g, ' ');
+    const prevWasNew = !previousStage || prevNorm === 'new lead' || prevNorm === 'new';
     const becameContacted =
       Boolean(data?.changed) ||
-      (previousStage === 'New Lead' && data?.status === 'Contacted');
+      (prevWasNew && data?.status === 'Contacted');
 
     if (becameContacted) {
       addActivity({
@@ -88,8 +93,8 @@ export async function markLeadContacted(
         new CustomEvent('lead-stage-changed', {
           detail: {
             leadId,
-            changed: Boolean(data?.changed),
-            status: data?.status,
+            changed: Boolean(data?.changed) || becameContacted,
+            status: data?.status || (prevWasNew ? 'Contacted' : previousStage),
             channel,
             firstConnectionAttempt: data?.firstConnectionAttempt,
             firstConnectionLabel: data?.firstConnectionLabel || (isSms ? 'SMS-1' : undefined),
@@ -1076,6 +1081,151 @@ export function getLeadActivities(leadId: string, lead?: Lead): ActivityEvent[] 
   }
 
   return filtered.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+}
+
+/**
+ * Fetches Neon database activities & SMS history for a lead and merges with local activities
+ * without duplicates, ordered newest-first.
+ */
+export async function fetchLeadTimelineActivities(lead: Lead): Promise<ActivityEvent[]> {
+  const local = getLeadActivities(lead.lead_id, lead);
+  const byKey = new Map<string, ActivityEvent>();
+
+  const makeDedupKey = (act: ActivityEvent): string => {
+    const extId = (act.metadata as any)?.externalMessageId || (act.metadata as any)?.provider_message_id;
+    const type = act.activity_type || act.type;
+    if (extId) return `ext:${type}:${extId}`;
+    const smsId = (act.metadata as any)?.smsId ?? (act.metadata as any)?.sms_id;
+    if (smsId !== undefined && smsId !== null && String(smsId).trim() !== '') {
+      return `sms:${type}:${smsId}`;
+    }
+    const ts = new Date(act.timestamp || 0).getTime();
+    const twoMinBucket = Number.isFinite(ts) ? Math.floor(ts / 120000) : 0;
+    return `evt:${type}:${twoMinBucket}:${String(act.description || act.title || '').trim().slice(0, 80)}`;
+  };
+
+  for (const act of local) {
+    byKey.set(makeDedupKey(act), act);
+  }
+
+  try {
+    const token = await getAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const [actRes, smsRes] = await Promise.all([
+      fetch(`/api/activities?leadId=${encodeURIComponent(lead.lead_id)}&limit=100`, { headers }).catch(() => null),
+      token
+        ? fetch(
+            `/api/sms/history/${encodeURIComponent(lead.lead_id)}${
+              lead.phone_e164 || lead.phone
+                ? `?phone=${encodeURIComponent(lead.phone_e164 || lead.phone || '')}`
+                : ''
+            }`,
+            { headers }
+          ).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (actRes && actRes.ok) {
+      const actData = await actRes.json().catch(() => ({}));
+      const dbActs: any[] = Array.isArray(actData?.activities) ? actData.activities : [];
+      for (const r of dbActs) {
+        const type = (r.activityType || r.activity_type || 'sms_sent') as ActivityEvent['type'];
+        const ts = r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString();
+        const evt: ActivityEvent = {
+          id: `db-act-${r.id}`,
+          activity_id: `db-act-${r.id}`,
+          lead_id: lead.lead_id,
+          lead_name: lead.business_name,
+          timestamp: ts,
+          type,
+          activity_type: type,
+          channel:
+            type.includes('sms') || type === 'contact_opted_out'
+              ? 'SMS'
+              : type.includes('email')
+              ? 'EMAIL'
+              : type.includes('call')
+              ? 'CALL'
+              : type.includes('stage')
+              ? 'PIPELINE'
+              : 'SYSTEM',
+          title: r.title || 'CRM Activity',
+          description: r.description || '',
+          author: r.metadata?.author || 'CRM Automation',
+          source: 'Neon PostgreSQL',
+          metadata: r.metadata || undefined,
+        };
+        const key = makeDedupKey(evt);
+        if (!byKey.has(key)) {
+          byKey.set(key, evt);
+        }
+      }
+    }
+
+    if (smsRes && smsRes.ok) {
+      const smsData = await smsRes.json().catch(() => ({}));
+      const smsRows: any[] = Array.isArray(smsData?.messages) ? smsData.messages : [];
+      for (const m of smsRows) {
+        const isInbound = String(m.direction || '').toLowerCase() === 'inbound';
+        const stUpper = String(m.status || 'SENT').toUpperCase();
+        const isFailed =
+          stUpper === 'FAILED' ||
+          stUpper === 'ERROR' ||
+          stUpper === 'UNDELIVERED' ||
+          stUpper === 'DELIVERY_FAILED' ||
+          stUpper === 'SENDING_FAILED';
+        const isOptOut = stUpper === 'OPTED_OUT';
+        const type: ActivityEvent['type'] = isFailed
+          ? 'sms_failed'
+          : isInbound
+          ? isOptOut
+            ? 'contact_opted_out'
+            : 'sms_received'
+          : 'sms_sent';
+        const ts = new Date(m.sentAt || m.createdAt || Date.now()).toISOString();
+        const evt: ActivityEvent = {
+          id: `db-sms-${m.id}`,
+          activity_id: `db-sms-${m.id}`,
+          lead_id: lead.lead_id,
+          lead_name: lead.business_name,
+          timestamp: ts,
+          type,
+          activity_type: type,
+          channel: 'SMS',
+          title: isFailed
+            ? `SMS Failed to ${m.phone || lead.phone || ''}`
+            : isInbound
+            ? isOptOut
+              ? `Contact Opted Out via SMS (${m.phone || ''})`
+              : `Inbound SMS Received from ${m.phone || ''}`
+            : `SMS Sent to ${m.phone || lead.phone || ''}`,
+          description: String(m.message || '').slice(0, 120),
+          author: isInbound ? lead.contact_name || lead.business_name || 'Prospect' : 'Sophia (AI Sales Rep)',
+          source: 'Neon PostgreSQL',
+          metadata: {
+            smsId: m.id,
+            externalMessageId: m.externalMessageId,
+            phone: m.phone,
+            status: m.status,
+            direction: isInbound ? 'INBOUND' : 'OUTBOUND',
+            method: 'SMS',
+          },
+        };
+        const key = makeDedupKey(evt);
+        if (!byKey.has(key)) {
+          byKey.set(key, evt);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('fetchLeadTimelineActivities server fetch warning:', err);
+  }
+
+  return Array.from(byKey.values()).sort(
+    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+  );
 }
 
 export function getImportHistory(): ImportHistoryItem[] {
