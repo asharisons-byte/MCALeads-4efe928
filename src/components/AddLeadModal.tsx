@@ -1,20 +1,36 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { COUNTRIES } from '../data/countries';
-import { X, Plus, Sparkles, Building, Phone, Mail, Globe, MapPin, ShieldCheck, DollarSign, Star, FileText } from 'lucide-react';
+import { X, Plus, Sparkles, Building, Phone, Mail, Globe, MapPin, ShieldCheck, DollarSign, Star, FileText, AlertTriangle, ExternalLink } from 'lucide-react';
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from '../services/scoringService';
 import { validateYelpUrl, YELP_URL_PLACEHOLDER } from '../utils/yelpUrl';
+import { findDuplicateMatches } from '../utils/leadDeduplication';
+import { checkLeadDuplicateRemote, LeadDuplicateError } from '../services/leadService';
 
 interface AddLeadModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onAddLead: (lead: Lead) => Promise<any> | void;
+  existingLeads?: Lead[];
+  onAddLead: (lead: Lead, options?: { allowPossibleDuplicate?: boolean }) => Promise<any> | void;
+  onOpenExistingLead?: (leadRef: { id?: number | string; lead_id?: string }) => void;
+}
+
+interface DuplicateAlertState {
+  classification: 'confirmed' | 'possible';
+  businessName: string;
+  serialNo: string;
+  leadId: string;
+  pipelineStage: string;
+  matchReason: string;
+  existingLeadRef: { id?: number | string; lead_id?: string };
 }
 
 export const AddLeadModal: React.FC<AddLeadModalProps> = ({
   isOpen,
   onClose,
+  existingLeads = [],
   onAddLead,
+  onOpenExistingLead,
 }) => {
   // Core Business Info
   const [businessName, setBusinessName] = useState('');
@@ -58,24 +74,29 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [yelpUrlError, setYelpUrlError] = useState<string | null>(null);
+  const [duplicateAlert, setDuplicateAlert] = useState<DuplicateAlertState | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setDuplicateAlert(null);
+      setErrorMessage(null);
+      setYelpUrlError(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!businessName.trim() || isSubmitting) return;
-
+  const buildCompleteLead = (): Lead | null => {
     const yelpCheck = validateYelpUrl(yelpUrl);
     if (!yelpCheck.valid) {
       const msg = yelpCheck.error || 'Please enter a valid HTTPS Yelp business URL.';
       setYelpUrlError(msg);
       setErrorMessage(msg);
-      return;
+      return null;
     }
 
     setYelpUrlError(null);
     setErrorMessage(null);
-    setIsSubmitting(true);
 
     const rating = parseFloat(gmbRating) || 4.5;
     const reviews = parseInt(gmbReviews, 10) || 12;
@@ -93,7 +114,6 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
     if (reviews < 10) gaps.push('Thin Reviews');
     if (gmbStatus === 'No GMB' || gmbStatus === 'Unclaimed') gaps.push('Unclaimed GMB Profile');
 
-    // Auto-calculate service and angle if not manually specified
     let effectiveService = recommendedService;
     if (!effectiveService || effectiveService === 'SEO & GMB Optimization') {
       if (gaps.includes('No Website')) {
@@ -182,22 +202,126 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
     };
 
     const scoring = calculateLeadScore(partialLead);
-    const completeLead: Lead = {
+    return {
       ...partialLead,
       lead_score: scoring.score,
       score_breakdown: scoring.breakdown,
       is_hot_target: isHotTarget || scoring.isHot,
     } as Lead;
+  };
+
+  const submitLead = async (allowPossibleDuplicate: boolean) => {
+    if (!businessName.trim() || isSubmitting) return;
+    const completeLead = buildCompleteLead();
+    if (!completeLead) return;
+
+    setDuplicateAlert(null);
+    setIsSubmitting(true);
 
     try {
-      await onAddLead(completeLead);
+      // 1. Check entire loaded database locally first for instant feedback
+      const localCheck = findDuplicateMatches(completeLead, existingLeads);
+      if (localCheck.hasConfirmedDuplicate && localCheck.confirmedMatch) {
+        const m = localCheck.confirmedMatch;
+        setDuplicateAlert({
+          classification: 'confirmed',
+          businessName: m.businessName || 'Existing Lead',
+          serialNo: m.serialNo || String(m.leadId || 'N/A'),
+          leadId: m.leadId || m.serialNo || '',
+          pipelineStage: m.leadStatus || 'New Lead',
+          matchReason: m.reason,
+          existingLeadRef: {
+            id: m.existingLead?.id ?? undefined,
+            lead_id: m.leadId,
+          },
+        });
+        return;
+      }
+
+      if (!allowPossibleDuplicate && localCheck.hasPossibleDuplicate && localCheck.possibleMatches[0]) {
+        const m = localCheck.possibleMatches[0];
+        setDuplicateAlert({
+          classification: 'possible',
+          businessName: m.businessName || 'Existing Lead',
+          serialNo: m.serialNo || String(m.leadId || 'N/A'),
+          leadId: m.leadId || m.serialNo || '',
+          pipelineStage: m.leadStatus || 'New Lead',
+          matchReason: m.reason,
+          existingLeadRef: {
+            id: m.existingLead?.id ?? undefined,
+            lead_id: m.leadId,
+          },
+        });
+        return;
+      }
+
+      // 2. Global server-side check against full database
+      try {
+        const remoteCheck = await checkLeadDuplicateRemote(completeLead);
+        if (remoteCheck?.isDuplicate && remoteCheck.classification === 'confirmed' && remoteCheck.existingLead) {
+          const ex = remoteCheck.existingLead;
+          setDuplicateAlert({
+            classification: 'confirmed',
+            businessName: ex.business_name || ex.businessName || 'Existing Lead',
+            serialNo: String(remoteCheck.serialNo || ex.id || ex.lead_id || ex.leadId || 'N/A'),
+            leadId: ex.lead_id || ex.leadId || '',
+            pipelineStage: ex.pipeline_stage || ex.status || 'New Lead',
+            matchReason: remoteCheck.matchReason || 'Matches existing record in database',
+            existingLeadRef: { id: ex.id, lead_id: ex.lead_id || ex.leadId },
+          });
+          return;
+        }
+        if (
+          !allowPossibleDuplicate &&
+          remoteCheck?.isDuplicate &&
+          remoteCheck.classification === 'possible' &&
+          remoteCheck.existingLead
+        ) {
+          const ex = remoteCheck.existingLead;
+          setDuplicateAlert({
+            classification: 'possible',
+            businessName: ex.business_name || ex.businessName || 'Existing Lead',
+            serialNo: String(remoteCheck.serialNo || ex.id || ex.lead_id || ex.leadId || 'N/A'),
+            leadId: ex.lead_id || ex.leadId || '',
+            pipelineStage: ex.pipeline_stage || ex.status || 'New Lead',
+            matchReason: remoteCheck.matchReason || 'Possible shared contact identifier',
+            existingLeadRef: { id: ex.id, lead_id: ex.lead_id || ex.leadId },
+          });
+          return;
+        }
+      } catch {
+        // Proceed to POST /api/leads which enforces atomic DB-level duplicate rejection
+      }
+
+      await onAddLead(completeLead, { allowPossibleDuplicate });
       onClose();
     } catch (err: any) {
-      setErrorMessage(err.message || 'Failed to persist lead to Neon database.');
+      const dupErr = err as LeadDuplicateError;
+      if (dupErr?.duplicate && dupErr.existingLead) {
+        const ex = dupErr.existingLead;
+        setDuplicateAlert({
+          classification: dupErr.classification === 'possible' ? 'possible' : 'confirmed',
+          businessName: ex.business_name || ex.businessName || 'Existing Lead',
+          serialNo: String(dupErr.serialNo || ex.id || ex.lead_id || ex.leadId || 'N/A'),
+          leadId: ex.lead_id || ex.leadId || '',
+          pipelineStage: ex.pipeline_stage || ex.status || 'New Lead',
+          matchReason: dupErr.matchReason || dupErr.message,
+          existingLeadRef: { id: ex.id, lead_id: ex.lead_id || ex.leadId },
+        });
+      } else {
+        setErrorMessage(err?.message || 'Failed to persist lead to Neon database.');
+      }
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitLead(false);
+  };
+
+
 
   return (
     <div
@@ -639,6 +763,66 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
               />
             </div>
           </div>
+
+          {duplicateAlert && (
+            <div
+              id="add-lead-duplicate-alert"
+              className={`p-4 rounded-xl border space-y-2.5 text-xs ${
+                duplicateAlert.classification === 'confirmed'
+                  ? 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                  : 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    duplicateAlert.classification === 'confirmed' ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                <div className="space-y-1 flex-1">
+                  <div className="font-bold text-white">
+                    {duplicateAlert.classification === 'confirmed'
+                      ? 'Duplicate Lead Blocked — Business Already Exists'
+                      : 'Possible Duplicate Detected — Manual Review Required'}
+                  </div>
+                  <div className="text-[11px] opacity-90">
+                    Existing Record: <span className="font-semibold text-white">{duplicateAlert.businessName}</span> • Serial No.{' '}
+                    <span className="font-mono font-bold text-white">{duplicateAlert.serialNo}</span>
+                    {duplicateAlert.leadId && duplicateAlert.leadId !== duplicateAlert.serialNo
+                      ? ` (${duplicateAlert.leadId})`
+                      : ''}{' '}
+                    • Stage: <span className="font-semibold">{duplicateAlert.pipelineStage}</span>
+                  </div>
+                  <div className="text-[11px] opacity-80">Reason: {duplicateAlert.matchReason}</div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                {onOpenExistingLead && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenExistingLead(duplicateAlert.existingLeadRef);
+                      onClose();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold flex items-center gap-1.5 border border-slate-700"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Existing Lead</span>
+                  </button>
+                )}
+                {duplicateAlert.classification === 'possible' && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => submitLead(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold disabled:opacity-50"
+                  >
+                    Create Distinct Business Anyway
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {errorMessage && (
             <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs font-medium">

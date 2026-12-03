@@ -12,6 +12,7 @@ import {
   checkLeadDuplicate,
   createDbLead,
   updateDbLead,
+  LeadDuplicateConflictError,
   archiveOrDeleteDbLead,
   bulkArchiveOrDeleteAuthorizedDbLeads,
   canUserAccessLead,
@@ -31,6 +32,11 @@ import {
   updateDbAgencySettings,
   getDbSystemHealth,
   batchImportDbLeads,
+  bulkSaveNewDbLeads,
+  generateDbDuplicateReport,
+  executeDbDuplicateCleanup,
+  restoreDbDuplicateCleanup,
+  listDbDuplicateBackups,
   truncateAllLeads,
   deleteAllDbLeads,
   getDbTeamPerformance,
@@ -575,36 +581,159 @@ router.get('/leads', async (req: Request, res: Response) => {
   }
 });
 
-// 3. Leads: Check Duplicates
+// 3. Leads: Check Duplicates across ENTIRE database
 router.post('/leads/check-duplicate', async (req: Request, res: Response) => {
   try {
-    const { businessName, phone, email, website } = req.body;
-    const result = await checkLeadDuplicate({ businessName, phone, email, website });
+    const body = req.body || {};
+    const result = await checkLeadDuplicate({
+      leadId: body.leadId || body.lead_id,
+      ccbLicenseNumber: body.ccbLicenseNumber || body.ccb_license_number,
+      businessName: body.businessName || body.business_name || '',
+      phone: body.phone,
+      phoneE164: body.phoneE164 || body.phone_e164,
+      email: body.email,
+      website: body.website,
+      googleMapsUrl: body.googleMapsUrl || body.google_maps_url,
+      googlePlaceId: body.googlePlaceId || body.google_place_id,
+      address: body.address,
+      city: body.city,
+      state: body.state || body.stateRegion,
+      postalCode: body.postalCode || body.postal_code,
+      excludeId: body.excludeId,
+    });
     return res.json(result);
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// 4. Leads: Batch Import
+// 3b. Leads: Dry-Run Duplicate Audit Report across ENTIRE database
+router.get('/leads/duplicates/report', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required for database duplicate audit' });
+    }
+
+    const report = await generateDbDuplicateReport();
+    return res.json({ success: true, report });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3c. Leads: List Reversible Duplicate Cleanup Backups
+router.get('/leads/duplicates/backups', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
+    }
+
+    const backups = await listDbDuplicateBackups();
+    return res.json({ success: true, backups });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3d. Leads: Execute Transactional Backup + Consolidation + Cleanup
+router.post('/leads/duplicates/cleanup', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to consolidate duplicate leads' });
+    }
+
+    const { groupKeys } = req.body || {};
+    const result = await executeDbDuplicateCleanup({
+      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+      groupKeys: Array.isArray(groupKeys) ? groupKeys : undefined,
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3e. Leads: Rollback / Restore a Duplicate Cleanup Backup Batch
+router.post('/leads/duplicates/restore', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to restore duplicate cleanup backups' });
+    }
+
+    const { batchId } = req.body || {};
+    if (!batchId || typeof batchId !== 'string') {
+      return res.status(400).json({ success: false, error: 'batchId is required' });
+    }
+
+    const result: any = await restoreDbDuplicateCleanup(batchId);
+    return res.status(result.status || (result.success ? 200 : 400)).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. Leads: Batch Import (server-side dedup strictly enforced; skipDuplicateCheck bypass disallowed)
 router.post('/leads/batch-import', async (req: Request, res: Response) => {
   try {
-    const { rows, meta } = req.body;
+    const { rows, meta, allowPossibleRowIndices, allowPossible } = req.body;
     if (!Array.isArray(rows)) {
       return res.status(400).json({ error: 'rows must be an array' });
     }
-    const result = await batchImportDbLeads(rows, { 
-        ...meta, 
-        fileName: meta?.fileName || 'upload.csv',
-        skipDuplicateCheck: req.body.skipDuplicateCheck === true 
+    const result = await batchImportDbLeads(rows, {
+      ...meta,
+      fileName: meta?.fileName || 'upload.csv',
+      allowPossibleRowIndices: Array.isArray(allowPossibleRowIndices)
+        ? allowPossibleRowIndices
+        : meta?.allowPossibleRowIndices,
+      allowPossible: Boolean(allowPossible ?? meta?.allowPossible),
     });
     return res.json({
       success: result.success,
       validCount: result.validCount,
-      duplicatesCount: result.duplicatesCount,
-      failedCount: result.failedCount || 0,
       insertedCount: result.insertedCount,
+      skippedCount: result.skippedCount,
+      mergedCount: result.mergedCount,
+      duplicatesCount: result.duplicatesCount,
+      skippedConfirmedCount: result.skippedConfirmedCount,
+      possibleDuplicatesCount: result.possibleDuplicatesCount,
+      failedCount: result.failedCount || 0,
       leads: result.leads || [],
+      mergedLeads: result.mergedLeads || [],
+      skippedDuplicates: result.skippedDuplicates || [],
+      possibleDuplicates: result.possibleDuplicates || [],
       failures: result.failures || [],
     });
   } catch (err: any) {
@@ -625,27 +754,22 @@ router.get('/leads/:id', async (req: Request, res: Response) => {
   }
 });
 
-// 6. Leads: Create
+// 6. Leads: Create (blocks duplicates with HTTP 409 Conflict + existing Serial No.)
 router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const firebaseUid = req.user?.uid;
-    const [dbUser] = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid!))
-      .limit(1);
-    
+    const dbUser = req.user ? await resolveDbUserByAuth(req.user) : null;
+
     let assignment = undefined;
     if (dbUser) {
-        const canonicalRole = normalizeAppRole(dbUser.role);
-        const salesRoles = ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST'];
-        if (canonicalRole && salesRoles.includes(canonicalRole)) {
-            assignment = {
-                userId: dbUser.id,
-                displayName: dbUser.displayName,
-                role: dbUser.role
-            };
-        }
+      const canonicalRole = normalizeAppRole(dbUser.role);
+      const salesRoles = ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST'];
+      if (canonicalRole && salesRoles.includes(canonicalRole)) {
+        assignment = {
+          userId: dbUser.id,
+          displayName: dbUser.displayName,
+          role: dbUser.role,
+        };
+      }
     }
 
     if (hasYelpUrlField(req.body)) {
@@ -659,7 +783,23 @@ router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
       req.body.yelp_url = yelpCheck.normalized ?? null;
     }
 
-    const lead = await createDbLead(req.body, assignment);
+    const allowPossibleDuplicate = req.body?.allowPossibleDuplicate === true;
+    const lead: any = await createDbLead(req.body, assignment, { allowPossibleDuplicate });
+
+    if (lead?._duplicate) {
+      return res.status(409).json({
+        success: false,
+        duplicate: true,
+        classification: lead.classification,
+        matchReason: lead.matchReason,
+        matchedFields: lead.matchedFields,
+        serialNo: lead.serialNo,
+        existingLead: lead.existingLead,
+        possibleMatches: lead.possibleMatches || [],
+        error: `Duplicate lead detected (${lead.matchReason}). Existing Serial No.: ${lead.serialNo}`,
+      });
+    }
+
     if (lead._dbSource === 'failed') {
       return res.status(500).json({
         success: false,
@@ -679,17 +819,25 @@ router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
-// 6b. Leads: Bulk Create/Update
+// 6b. Leads: Bulk Create (strictly deduplicated against entire DB + batch)
 router.post('/leads/bulk', async (req: Request, res: Response) => {
   try {
     const { leads } = req.body;
     if (!Array.isArray(leads)) {
       return res.status(400).json({ error: 'leads must be an array' });
     }
-    for (const lead of leads) {
-      await createDbLead(lead);
-    }
-    return res.status(200).json({ success: true });
+    const result = await bulkSaveNewDbLeads(leads);
+    return res.status(200).json({
+      success: result.success,
+      insertedCount: result.insertedCount,
+      skippedCount: result.skippedCount,
+      mergedCount: result.mergedCount,
+      duplicatesCount: result.duplicatesCount,
+      mergedLeads: result.mergedLeads,
+      skippedDuplicates: result.skippedDuplicates,
+      possibleDuplicates: result.possibleDuplicates,
+      leads: result.leads,
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -861,9 +1009,24 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
       };
     }
     
-    const updated = await updateDbLead(req.params.id, updates);
+    const updated = await updateDbLead(req.params.id, updates, {
+      allowPossibleDuplicate: req.body?.allowPossibleDuplicate === true,
+    });
     return res.json({ lead: updated });
   } catch (err: any) {
+    if (err instanceof LeadDuplicateConflictError) {
+      return res.status(409).json({
+        success: false,
+        duplicate: true,
+        classification: err.classification,
+        matchReason: err.matchReason,
+        matchedFields: err.matchedFields,
+        serialNo: err.serialNo,
+        existingLead: err.existingLead,
+        possibleMatches: err.possibleMatches,
+        error: err.message,
+      });
+    }
     console.error('PUT /leads/:id error:', err);
     return res.status(500).json({ error: err.message });
   }

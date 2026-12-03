@@ -14,6 +14,94 @@ import {
   getPaginatedPageLeads,
   verifyAllSelectedIdsBelongToPage,
 } from '../utils/leadSelection.js';
+import {
+  findDuplicateMatches,
+  buildDuplicateAuditReport,
+  choosePrimaryAndMergePayload,
+  extractLeadDedupSnapshot,
+  normalizePhoneForDedup,
+  isMeaningfulValue,
+  computeLeadDedupKeys,
+  computeNonDestructiveEnrichment,
+} from '../utils/leadDeduplication.js';
+
+export class LeadDuplicateConflictError extends Error {
+  statusCode = 409;
+  duplicate = true;
+  classification: 'confirmed' | 'possible';
+  matchReason: string;
+  matchedFields: string[];
+  serialNo: string | null;
+  existingLead: any;
+  possibleMatches: any[];
+
+  constructor(params: {
+    classification: 'confirmed' | 'possible';
+    matchReason: string;
+    matchedFields?: string[];
+    serialNo?: string | null;
+    existingLead?: any;
+    possibleMatches?: any[];
+  }) {
+    super(`Duplicate lead detected (${params.matchReason}). Existing Serial No.: ${params.serialNo || 'N/A'}`);
+    this.name = 'LeadDuplicateConflictError';
+    this.classification = params.classification;
+    this.matchReason = params.matchReason;
+    this.matchedFields = params.matchedFields || [];
+    this.serialNo = params.serialNo ?? null;
+    this.existingLead = params.existingLead || null;
+    this.possibleMatches = params.possibleMatches || [];
+  }
+}
+
+let inMemoryLeadWriteQueue: Promise<any> = Promise.resolve();
+function withInMemoryLeadWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = inMemoryLeadWriteQueue.then(fn, fn);
+  inMemoryLeadWriteQueue = run.catch(() => {});
+  return run;
+}
+
+function resolveSafeDedupKeys(
+  rawKeys: {
+    normalizedPhone: string | null;
+    normalizedDomain: string | null;
+    normalizedNameCity: string | null;
+  },
+  activeLeads: any[],
+  excludeLeadId?: number | string
+): {
+  normalizedPhone: string | null;
+  normalizedDomain: string | null;
+  normalizedNameCity: string | null;
+} {
+  const exStr = excludeLeadId !== undefined && excludeLeadId !== null ? String(excludeLeadId) : null;
+  let normalizedPhone = rawKeys.normalizedPhone;
+  let normalizedDomain = rawKeys.normalizedDomain;
+
+  for (const row of activeLeads || []) {
+    if (!row || row.deletedAt) continue;
+    if (exStr && (String(row.id) === exStr || String(row.leadId || '') === exStr)) continue;
+    const rowKeys =
+      row.normalizedPhone !== undefined || row.normalizedDomain !== undefined
+        ? {
+            normalizedPhone: row.normalizedPhone ?? null,
+            normalizedDomain: row.normalizedDomain ?? null,
+          }
+        : computeLeadDedupKeys(row);
+    if (normalizedPhone && rowKeys.normalizedPhone === normalizedPhone) {
+      normalizedPhone = null;
+    }
+    if (normalizedDomain && rowKeys.normalizedDomain === normalizedDomain) {
+      normalizedDomain = null;
+    }
+  }
+
+  return {
+    normalizedPhone,
+    normalizedDomain,
+    normalizedNameCity: rawKeys.normalizedNameCity,
+  };
+}
 
 // ==========================================
 // IN-MEMORY RESILIENT STATE STORAGE
@@ -50,13 +138,24 @@ let nextInMemorySmsReadStateId = 1;
 let smsReadInitPromise: Promise<void> | null = null;
 let cachedTrackingStartedAt: Date | null = null;
 let leadsYelpColumnInitPromise: Promise<void> | null = null;
+let leadDedupBackupsInitPromise: Promise<void> | null = null;
+let leadDedupProtectionInitPromise: Promise<void> | null = null;
+let inMemoryDedupBackups: any[] = [];
 
 export async function ensureLeadsYelpUrlColumn(): Promise<void> {
   if (!isDbConfigured || !db) return;
   if (!leadsYelpColumnInitPromise) {
     leadsYelpColumnInitPromise = (async () => {
       try {
-        await db.execute(sql.raw(`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "yelp_url" text;`));
+        await db.execute(
+          sql.raw(`
+            ALTER TABLE "leads"
+              ADD COLUMN IF NOT EXISTS "yelp_url" text,
+              ADD COLUMN IF NOT EXISTS "normalized_phone" text,
+              ADD COLUMN IF NOT EXISTS "normalized_domain" text,
+              ADD COLUMN IF NOT EXISTS "normalized_name_city" text;
+          `)
+        );
       } catch (err: any) {
         console.warn('[Leads Schema] ensureLeadsYelpUrlColumn warning:', err?.message);
         leadsYelpColumnInitPromise = null;
@@ -64,6 +163,117 @@ export async function ensureLeadsYelpUrlColumn(): Promise<void> {
     })();
   }
   await leadsYelpColumnInitPromise;
+}
+
+export async function ensureLeadDedupBackupsTable(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!leadDedupBackupsInitPromise) {
+    leadDedupBackupsInitPromise = (async () => {
+      try {
+        await db.execute(
+          sql.raw(`
+            CREATE TABLE IF NOT EXISTS "lead_dedup_backups" (
+              "id" serial PRIMARY KEY,
+              "batch_id" text NOT NULL UNIQUE,
+              "executed_by" text,
+              "total_scanned" integer DEFAULT 0,
+              "groups_count" integer DEFAULT 0,
+              "removed_count" integer DEFAULT 0,
+              "snapshot" jsonb NOT NULL,
+              "restored_at" timestamp,
+              "created_at" timestamp DEFAULT now()
+            );
+          `)
+        );
+      } catch (err: any) {
+        console.warn('[Leads Schema] ensureLeadDedupBackupsTable warning:', err?.message);
+        leadDedupBackupsInitPromise = null;
+      }
+    })();
+  }
+  await leadDedupBackupsInitPromise;
+}
+
+export async function ensureLeadDeduplicationProtection(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!leadDedupProtectionInitPromise) {
+    leadDedupProtectionInitPromise = (async () => {
+      try {
+        await ensureLeadsYelpUrlColumn();
+        await ensureLeadDedupBackupsTable();
+
+        // Consolidate any pre-existing confirmed duplicates first with reversible backup
+        await executeDbDuplicateCleanup({ executedBy: 'system-auto-dedup' });
+
+        await db.transaction(async (tx: any) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+          const activeRows: any[] = await tx
+            .select()
+            .from(schema.leads)
+            .where(sql`${schema.leads.deletedAt} IS NULL`)
+            .orderBy(asc(schema.leads.id));
+
+          const seenPhones = new Set<string>();
+          const seenDomains = new Set<string>();
+
+          for (const row of activeRows) {
+            const rawKeys = computeLeadDedupKeys(row);
+            let safePhone = rawKeys.normalizedPhone;
+            let safeDomain = rawKeys.normalizedDomain;
+
+            if (safePhone) {
+              if (seenPhones.has(safePhone)) {
+                safePhone = null;
+              } else {
+                seenPhones.add(safePhone);
+              }
+            }
+            if (safeDomain) {
+              if (seenDomains.has(safeDomain)) {
+                safeDomain = null;
+              } else {
+                seenDomains.add(safeDomain);
+              }
+            }
+
+            if (
+              (row.normalizedPhone ?? null) !== safePhone ||
+              (row.normalizedDomain ?? null) !== safeDomain ||
+              (row.normalizedNameCity ?? null) !== rawKeys.normalizedNameCity
+            ) {
+              await tx
+                .update(schema.leads)
+                .set({
+                  normalizedPhone: safePhone,
+                  normalizedDomain: safeDomain,
+                  normalizedNameCity: rawKeys.normalizedNameCity,
+                })
+                .where(eq(schema.leads.id, row.id));
+            }
+          }
+
+          await tx.execute(
+            sql.raw(`
+              CREATE UNIQUE INDEX IF NOT EXISTS "leads_unique_active_phone_idx"
+                ON "leads" ("normalized_phone")
+                WHERE "deleted_at" IS NULL AND "normalized_phone" IS NOT NULL AND "normalized_phone" <> '';
+              CREATE UNIQUE INDEX IF NOT EXISTS "leads_unique_active_domain_idx"
+                ON "leads" ("normalized_domain")
+                WHERE "deleted_at" IS NULL AND "normalized_domain" IS NOT NULL AND "normalized_domain" <> '';
+              CREATE INDEX IF NOT EXISTS "leads_normalized_name_city_idx"
+                ON "leads" ("normalized_name_city")
+                WHERE "deleted_at" IS NULL AND "normalized_name_city" IS NOT NULL AND "normalized_name_city" <> '';
+            `)
+          );
+        });
+      } catch (err: any) {
+        console.warn('[Leads Dedup] ensureLeadDeduplicationProtection warning:', err?.message);
+        leadDedupProtectionInitPromise = null;
+      }
+    })();
+  }
+  await leadDedupProtectionInitPromise;
 }
 
 let inMemoryOrphanSms: any[] = [];
@@ -905,10 +1115,19 @@ export function __resetInMemorySmsTestState() {
   inMemoryUsers = [];
   inMemorySmsReadStates = [];
   inMemoryActivities = [];
+  inMemoryAuditLogs = [];
+  inMemoryClients = [];
+  inMemoryAiContent = [];
   inMemoryOrphanSms = [];
+  inMemoryDedupBackups = [];
+  leadDedupProtectionInitPromise = null;
+  leadsYelpColumnInitPromise = null;
+  leadDedupBackupsInitPromise = null;
   nextInMemorySmsId = 100001;
   nextInMemorySmsReadStateId = 1;
 }
+
+export const __resetInMemoryTestState = __resetInMemorySmsTestState;
 
 let isInitialized = false;
 
@@ -937,7 +1156,7 @@ export async function initDatabaseDefaults() {
   }
 
   try {
-    await ensureLeadsYelpUrlColumn();
+    await ensureLeadDeduplicationProtection();
     await reconcileDbContactedFromSms(true);
 
     // 1. Organization
@@ -1054,7 +1273,7 @@ export async function getDbLeads(params: {
   // Try Cloud SQL if configured
   if (isDbConfigured) {
     try {
-      await ensureLeadsYelpUrlColumn();
+      await ensureLeadDeduplicationProtection();
       await reconcileDbContactedFromSms();
 
       const conditions = [];
@@ -1228,72 +1447,102 @@ export async function getDbLeadById(leadIdentifier: string | number) {
 }
 
 export async function checkLeadDuplicate(params: {
+  leadId?: string;
+  lead_id?: string;
+  ccbLicenseNumber?: string;
+  ccb_license_number?: string;
   businessName: string;
+  business_name?: string;
   phone?: string;
+  phoneE164?: string;
+  phone_e164?: string;
   email?: string;
   website?: string;
+  googleMapsUrl?: string;
+  google_maps_url?: string;
+  googlePlaceId?: string;
+  google_place_id?: string;
+  address?: string;
+  city?: string;
+  state?: string;
+  stateRegion?: string;
+  postalCode?: string;
+  postal_code?: string;
+  excludeId?: number | string;
 }) {
-  // NEON-ONLY duplicate check - no in-memory fallback to prevent false positives from fake seed data
-  if (isDbConfigured) {
+  let activeLeads: any[] = [];
+  if (isDbConfigured && db) {
     try {
-      if (params.businessName) {
-        const businessCheck = ilike(schema.leads.businessName, params.businessName.trim());
-        const otherChecks = [];
-        
-        if (params.phone && params.phone.replace(/\D/g, '').length >= 10) {
-            const cleanPhone = params.phone.replace(/\D/g, '');
-            otherChecks.push(eq(schema.leads.phone, cleanPhone));
-        }
-        if (params.email && params.email.includes('@') && !params.email.toLowerCase().includes('not provided')) {
-            otherChecks.push(ilike(schema.leads.email, params.email.trim()));
-        }
-        if (params.website && params.website.length > 5 && !params.website.toLowerCase().includes('not provided')) {
-            otherChecks.push(ilike(schema.leads.website, `%${params.website.replace(/https?:\/\//, '').replace(/\/$/, '')}%`));
-        }
-
-        if (otherChecks.length > 0) {
-            checks.push(and(businessCheck, or(...otherChecks)));
-        } else {
-            checks.push(businessCheck);
-        }
-      } else {
-        // If no business name, only use other identifiers if they are very strong.
-        // For now, don't flag as duplicate if no business name is present to be safe.
-      }
-
-      if (checks.length > 0) {
-        const matches = await db
-          .select({
-            id: schema.leads.id,
-            leadId: schema.leads.leadId,
-            businessName: schema.leads.businessName,
-            phone: schema.leads.phone,
-            email: schema.leads.email,
-            leadStatus: schema.leads.leadStatus,
-          })
-          .from(schema.leads)
-          .where(and(sql`${schema.leads.deletedAt} IS NULL`, or(...checks)))
-          .limit(5);
-
-        return { isDuplicate: matches.length > 0, matches };
-      }
+      await ensureLeadsYelpUrlColumn();
+      activeLeads = await db
+        .select()
+        .from(schema.leads)
+        .where(sql`${schema.leads.deletedAt} IS NULL`);
     } catch (error: any) {
       console.error('checkLeadDuplicate DB query failed:', error?.message);
-      // On DB error, assume NOT a duplicate to avoid blocking legitimate imports
-      return { isDuplicate: false, matches: [] };
+      return {
+        isDuplicate: false,
+        hasConfirmedDuplicate: false,
+        hasPossibleDuplicate: false,
+        classification: 'none' as const,
+        status: 'clear' as const,
+        serialNo: null,
+        matchReason: null,
+        existingLead: null,
+        confirmedMatch: null,
+        possibleMatches: [],
+        matches: [],
+      };
     }
+  } else {
+    activeLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
   }
 
-  // Database not configured - cannot perform duplicate check
-  // Return NOT a duplicate to avoid blocking legitimate imports
-  console.warn('checkLeadDuplicate: Database not configured, skipping duplicate check');
-  return { isDuplicate: false, matches: [] };
+  if (params.excludeId !== undefined && params.excludeId !== null && params.excludeId !== '') {
+    const exStr = String(params.excludeId);
+    activeLeads = activeLeads.filter(
+      (l) => String(l.id) !== exStr && String(l.leadId || '') !== exStr
+    );
+  }
+
+  const summary = findDuplicateMatches(params, activeLeads);
+  return {
+    isDuplicate: summary.isDuplicate,
+    hasConfirmedDuplicate: summary.hasConfirmedDuplicate,
+    hasPossibleDuplicate: summary.hasPossibleDuplicate,
+    classification: summary.classification,
+    status: summary.status,
+    serialNo: summary.existingLead?.serialNo || null,
+    matchReason: summary.confirmedMatch?.reason || summary.possibleMatches[0]?.reason || null,
+    existingLead: summary.existingLead,
+    confirmedMatch: summary.confirmedMatch,
+    possibleMatches: summary.possibleMatches,
+    matches: summary.matches.map((m) => ({
+      id: m.existingLead.id,
+      serialNo: m.serialNo,
+      leadId: m.leadId,
+      businessName: m.businessName,
+      phone: m.existingLead.phone,
+      email: m.existingLead.email,
+      website: m.existingLead.website,
+      googleMapsUrl: m.existingLead.googleMapsUrl,
+      googlePlaceId: m.existingLead.googlePlaceId,
+      address: m.existingLead.address,
+      city: m.existingLead.city,
+      state: m.existingLead.state,
+      leadStatus: m.leadStatus,
+      classification: m.classification,
+      confidence: m.confidence,
+      reason: m.reason,
+      matchedFields: m.matchedFields,
+    })),
+  };
 }
 
-
-export async function createDbLead(leadData: any, assignment?: { userId: number; displayName: string; role: string }) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
+function buildLeadPersistencePayload(
+  leadData: any,
+  assignment?: { userId: number; displayName: string; role: string }
+) {
   const rawBusinessName =
     leadData.business_name ||
     leadData.businessName ||
@@ -1320,17 +1569,14 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
     leadData['Phone Number'] ||
     '';
 
+  const normPhone = normalizePhoneForDedup(rawPhone);
   const rawEmail =
     leadData.email ||
     leadData['Email'] ||
     leadData['Email Address'] ||
     '';
 
-  const rawCity =
-    leadData.city ||
-    leadData.City ||
-    null;
-
+  const rawCity = leadData.city || leadData.City || null;
   const rawState =
     leadData.state ||
     leadData.State ||
@@ -1369,16 +1615,44 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
     leadData.lead_id ||
     leadData.leadId ||
     `MCA-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const numericId = inMemoryLeads.length + 101;
 
-  const inMemoryRecord = {
-    id: numericId,
-    leadId: uniqueLeadId,
-    organizationId: 1,
+  const ownerFields = assignment
+    ? {
+        ownershipType: 'HUMAN',
+        assignedTo: `${assignment.displayName} (${ROLE_DISPLAY_TITLES[assignment.role as AppRole] || assignment.role})`,
+        assignedUserId: assignment.userId,
+      }
+    : leadData.assignedUserId
+    ? {
+        ownershipType: 'HUMAN',
+        assignedTo: leadData.owner || 'Assigned Rep',
+        assignedUserId: Number(leadData.assignedUserId),
+      }
+    : getDefaultLeadOwner();
+
+  const googleMapsUrl =
+    leadData.google_maps_url ||
+    leadData.googleMapsUrl ||
+    leadData.gmbMapsUrl ||
+    '';
+  const googlePlaceId =
+    leadData.google_place_id ||
+    leadData.googlePlaceId ||
+    leadData.place_id ||
+    leadData.placeId ||
+    null;
+
+  const phoneE164 =
+    leadData.phone_e164 ||
+    leadData.phoneE164 ||
+    (normPhone.e164 ? normPhone.e164 : rawPhone);
+
+  return {
+    uniqueLeadId,
     businessName: rawBusinessName,
     contactName: rawContactName,
     phone: rawPhone,
-    phoneE164: leadData.phone_e164 || leadData.phoneE164 || rawPhone,
+    phoneE164,
     email: rawEmail,
     website: leadData.website || leadData['Website'] || '',
     yelpUrl: normalizedYelpUrl,
@@ -1391,53 +1665,124 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
     stateRegion: rawState,
     country: leadData.country || 'USA',
     postalCode: rawPostal,
-    googleMapsUrl: leadData.google_maps_url || leadData.googleMapsUrl || '',
-    googlePlaceId: null,
+    googleMapsUrl,
+    googlePlaceId,
     leadSource: leadData.lead_source || leadData.leadSource || 'Manual Intake',
     leadStatus: leadData.pipeline_stage || leadData.lead_status || leadData.leadStatus || 'New Lead',
     leadScore: validatedScore,
     estimatedRetainer: Number(leadData.estimated_retainer || leadData.estimatedRetainer || 2500),
-    estimatedValue: (Number(leadData.estimated_retainer || leadData.estimatedRetainer || 2500)) * 12,
-    ...(assignment
-      ? { ownershipType: 'HUMAN', assignedTo: `${assignment.displayName} (${ROLE_DISPLAY_TITLES[assignment.role as AppRole] || assignment.role})`, assignedUserId: assignment.userId }
-      : leadData.assignedUserId
-      ? { ownershipType: 'HUMAN', assignedTo: leadData.owner || 'Assigned Rep', assignedUserId: Number(leadData.assignedUserId) }
-      : getDefaultLeadOwner()),
-    ccbLicenseNumber: leadData.ccb_license_number || leadData.licenseNumber || (uniqueLeadId.startsWith('CCB-') ? uniqueLeadId.replace('CCB-', '') : null),
-    isHotTarget: leadData.is_hot_target !== undefined ? Boolean(leadData.is_hot_target) : (validatedScore >= 80),
+    estimatedValue: Number(leadData.estimated_retainer || leadData.estimatedRetainer || 2500) * 12,
+    ...ownerFields,
+    ccbLicenseNumber:
+      leadData.ccb_license_number ||
+      leadData.ccbLicenseNumber ||
+      leadData.licenseNumber ||
+      (uniqueLeadId.startsWith('CCB-') ? uniqueLeadId.replace('CCB-', '') : null),
+    isHotTarget:
+      leadData.is_hot_target !== undefined
+        ? Boolean(leadData.is_hot_target)
+        : validatedScore >= 80,
     doNotContact: false,
-    opportunityAngle: leadData.opportunity_angle || leadData.opportunityAngle || 'Immediate Local Growth Optimization',
-    recommendedService: leadData.recommended_service || leadData.recommendedService || 'SEO & GMB Optimization',
+    opportunityAngle:
+      leadData.opportunity_angle || leadData.opportunityAngle || 'Immediate Local Growth Optimization',
+    recommendedService:
+      leadData.recommended_service || leadData.recommendedService || 'SEO & GMB Optimization',
     rawPayload: leadData.original_data || leadData.rawPayload || leadData,
+    firstConnectionAttempt: leadData.first_connection_attempt || null,
+    gmbStatus: leadData.gmb_status || null,
+    gmbRating: leadData.gmb_rating,
+    gmbReviewCount: leadData.gmb_review_count,
+    websiteStatus: leadData.website_status || 'Active',
+    ...computeLeadDedupKeys({
+      businessName: rawBusinessName,
+      phone: rawPhone,
+      phoneE164,
+      website: leadData.website || leadData['Website'] || '',
+      address: leadData.address || leadData.Address || '',
+      city: rawCity,
+      state: rawState,
+      postalCode: rawPostal,
+    }),
+  };
+}
+
+export async function createDbLead(
+  leadData: any,
+  assignment?: { userId: number; displayName: string; role: string },
+  options?: { allowPossibleDuplicate?: boolean }
+) {
+  const prepared = buildLeadPersistencePayload(leadData, assignment);
+  const nextMemId =
+    inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
+
+  const inMemoryRecord = {
+    id: nextMemId,
+    leadId: prepared.uniqueLeadId,
+    organizationId: 1,
+    businessName: prepared.businessName,
+    contactName: prepared.contactName,
+    phone: prepared.phone,
+    phoneE164: prepared.phoneE164,
+    email: prepared.email,
+    website: prepared.website,
+    yelpUrl: prepared.yelpUrl,
+    industry: prepared.industry,
+    serviceCategory: prepared.serviceCategory,
+    niche: prepared.niche,
+    address: prepared.address,
+    city: prepared.city,
+    county: prepared.county,
+    stateRegion: prepared.stateRegion,
+    country: prepared.country,
+    postalCode: prepared.postalCode,
+    googleMapsUrl: prepared.googleMapsUrl,
+    googlePlaceId: prepared.googlePlaceId,
+    leadSource: prepared.leadSource,
+    leadStatus: prepared.leadStatus,
+    leadScore: prepared.leadScore,
+    estimatedRetainer: prepared.estimatedRetainer,
+    estimatedValue: prepared.estimatedValue,
+    ownershipType: prepared.ownershipType,
+    assignedTo: prepared.assignedTo,
+    assignedUserId: prepared.assignedUserId,
+    ccbLicenseNumber: prepared.ccbLicenseNumber,
+    isHotTarget: prepared.isHotTarget,
+    doNotContact: prepared.doNotContact,
+    opportunityAngle: prepared.opportunityAngle,
+    recommendedService: prepared.recommendedService,
+    rawPayload: prepared.rawPayload,
+    normalizedPhone: prepared.normalizedPhone,
+    normalizedDomain: prepared.normalizedDomain,
+    normalizedNameCity: prepared.normalizedNameCity,
     createdAt: new Date(),
     updatedAt: new Date(),
-    firstConnectionAttempt: leadData.first_connection_attempt || null,
+    firstConnectionAttempt: prepared.firstConnectionAttempt,
     archivedAt: null,
     deletedAt: null,
     audits: [
       {
-        id: numericId,
-        leadId: numericId,
-        gmbStatus: leadData.gmb_status || null,
-        googleRating: leadData.gmb_rating ? String(leadData.gmb_rating) : null,
-        reviewCount: leadData.gmb_review_count || null,
-        websiteStatus: leadData.website_status || 'Active',
+        id: nextMemId,
+        leadId: nextMemId,
+        gmbStatus: prepared.gmbStatus,
+        googleRating: prepared.gmbRating ? String(prepared.gmbRating) : null,
+        reviewCount: prepared.gmbReviewCount || null,
+        websiteStatus: prepared.websiteStatus,
         mobileScore: 45,
         desktopScore: 68,
         performanceScore: 55,
         cms: 'WordPress',
-        auditSummary: leadData.opportunity_angle || 'Newly registered contractor profile.',
+        auditSummary: prepared.opportunityAngle || 'Newly registered contractor profile.',
         createdAt: new Date(),
-      }
+      },
     ],
     scores: [
       {
-        id: numericId,
-        leadId: numericId,
-        totalScore: validatedScore,
-        reasoning: leadData.opportunity_angle || 'Initial intake assessment score.',
+        id: nextMemId,
+        leadId: nextMemId,
+        totalScore: prepared.leadScore,
+        reasoning: prepared.opportunityAngle || 'Initial intake assessment score.',
         createdAt: new Date(),
-      }
+      },
     ],
     notes: [],
     calls: [],
@@ -1446,83 +1791,147 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
     tasks: [],
     statusHistory: [
       {
-        id: numericId * 1000 + 1,
-        leadId: numericId,
+        id: nextMemId * 1000 + 1,
+        leadId: nextMemId,
         previousStatus: 'None',
-        newStatus: leadData.pipeline_stage || leadData.leadStatus || 'New Lead',
+        newStatus: prepared.leadStatus,
         changedBy: 'Sophia (AI Sales Rep)',
         reason: 'Initial intake',
         createdAt: new Date(),
-      }
+      },
     ],
   };
 
-  // If database is configured, attempt INSERT directly to Neon public.leads
-  if (isDbConfigured) {
+  if (isDbConfigured && db) {
     try {
-      await ensureLeadsYelpUrlColumn();
+      await ensureLeadDeduplicationProtection();
 
-      const [newLead] = await db
-        .insert(schema.leads)
-        .values({
-          leadId: uniqueLeadId,
-          businessName: inMemoryRecord.businessName,
-          contactName: inMemoryRecord.contactName,
-          phone: inMemoryRecord.phone,
-          phoneE164: inMemoryRecord.phoneE164,
-          email: inMemoryRecord.email,
-          website: inMemoryRecord.website,
-          yelpUrl: inMemoryRecord.yelpUrl,
-          industry: inMemoryRecord.industry,
-          serviceCategory: inMemoryRecord.serviceCategory,
-          niche: inMemoryRecord.niche,
-          address: inMemoryRecord.address,
-          city: inMemoryRecord.city,
-          county: inMemoryRecord.county,
-          stateRegion: inMemoryRecord.stateRegion,
-          country: inMemoryRecord.country,
-          postalCode: inMemoryRecord.postalCode,
-          googleMapsUrl: inMemoryRecord.googleMapsUrl,
-          leadSource: inMemoryRecord.leadSource,
-          leadStatus: inMemoryRecord.leadStatus,
-          leadScore: inMemoryRecord.leadScore,
-          estimatedRetainer: inMemoryRecord.estimatedRetainer,
-          estimatedValue: inMemoryRecord.estimatedValue,
-          ownershipType: inMemoryRecord.ownershipType,
-          assignedTo: inMemoryRecord.assignedTo,
-          assignedUserId: inMemoryRecord.assignedUserId,
-          ccbLicenseNumber: inMemoryRecord.ccbLicenseNumber,
-          isHotTarget: inMemoryRecord.isHotTarget,
-          opportunityAngle: inMemoryRecord.opportunityAngle,
-          recommendedService: inMemoryRecord.recommendedService,
-          rawPayload: inMemoryRecord.rawPayload,
-        })
-        .onConflictDoUpdate({
-          target: schema.leads.leadId,
-          set: {
-            businessName: inMemoryRecord.businessName,
-            contactName: inMemoryRecord.contactName,
-            phone: inMemoryRecord.phone,
-            phoneE164: inMemoryRecord.phoneE164,
-            email: inMemoryRecord.email,
-            website: inMemoryRecord.website,
-            yelpUrl: inMemoryRecord.yelpUrl,
-            address: inMemoryRecord.address,
-            city: inMemoryRecord.city,
-            stateRegion: inMemoryRecord.stateRegion,
-            postalCode: inMemoryRecord.postalCode,
-            niche: inMemoryRecord.niche,
-            leadScore: inMemoryRecord.leadScore,
-            leadStatus: sql`CASE WHEN ${schema.leads.leadStatus} IS NOT NULL AND LOWER(REGEXP_REPLACE(TRIM(${schema.leads.leadStatus}), '[-_\\s]+', ' ', 'g')) NOT IN ('', 'new', 'new lead', 'new leads') THEN ${schema.leads.leadStatus} ELSE ${inMemoryRecord.leadStatus} END`,
-            ownershipType: inMemoryRecord.ownershipType,
-            assignedTo: inMemoryRecord.assignedTo,
-            assignedUserId: inMemoryRecord.assignedUserId,
-            updatedAt: new Date(),
+      const txResult = await db.transaction(async (tx: any) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+        const activeDbLeads = await tx
+          .select()
+          .from(schema.leads)
+          .where(sql`${schema.leads.deletedAt} IS NULL`);
+
+        const dupSummary = findDuplicateMatches(prepared, activeDbLeads);
+        if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+          return {
+            _dbSource: 'duplicate' as const,
+            _duplicate: true,
+            classification: 'confirmed' as const,
+            matchReason: dupSummary.confirmedMatch.reason,
+            matchedFields: dupSummary.confirmedMatch.matchedFields,
+            existingLead: dupSummary.existingLead,
+            serialNo: dupSummary.existingLead?.serialNo,
+            possibleMatches: dupSummary.possibleMatches,
+          };
+        }
+        if (
+          dupSummary.hasPossibleDuplicate &&
+          dupSummary.possibleMatches.length > 0 &&
+          !options?.allowPossibleDuplicate
+        ) {
+          return {
+            _dbSource: 'duplicate' as const,
+            _duplicate: true,
+            classification: 'possible' as const,
+            matchReason: dupSummary.possibleMatches[0].reason,
+            matchedFields: dupSummary.possibleMatches[0].matchedFields,
+            existingLead: dupSummary.existingLead,
+            serialNo: dupSummary.existingLead?.serialNo,
+            possibleMatches: dupSummary.possibleMatches,
+          };
+        }
+
+        const safeKeys = resolveSafeDedupKeys(
+          {
+            normalizedPhone: prepared.normalizedPhone,
+            normalizedDomain: prepared.normalizedDomain,
+            normalizedNameCity: prepared.normalizedNameCity,
           },
-        })
-        .returning();
+          activeDbLeads
+        );
 
-      // Only synchronize in-memory cache once Neon INSERT has succeeded
+        await tx.execute(sql.raw('SAVEPOINT sp_create_lead'));
+        try {
+          const [newLead] = await tx
+            .insert(schema.leads)
+            .values({
+              leadId: prepared.uniqueLeadId,
+              businessName: prepared.businessName,
+              contactName: prepared.contactName,
+              phone: prepared.phone,
+              phoneE164: prepared.phoneE164,
+              email: prepared.email,
+              website: prepared.website,
+              yelpUrl: prepared.yelpUrl,
+              industry: prepared.industry,
+              serviceCategory: prepared.serviceCategory,
+              niche: prepared.niche,
+              address: prepared.address,
+              city: prepared.city,
+              county: prepared.county,
+              stateRegion: prepared.stateRegion,
+              country: prepared.country,
+              postalCode: prepared.postalCode,
+              googleMapsUrl: prepared.googleMapsUrl,
+              googlePlaceId: prepared.googlePlaceId,
+              leadSource: prepared.leadSource,
+              leadStatus: prepared.leadStatus,
+              leadScore: prepared.leadScore,
+              estimatedRetainer: prepared.estimatedRetainer,
+              estimatedValue: prepared.estimatedValue,
+              ownershipType: prepared.ownershipType,
+              assignedTo: prepared.assignedTo,
+              assignedUserId: prepared.assignedUserId,
+              ccbLicenseNumber: prepared.ccbLicenseNumber,
+              isHotTarget: prepared.isHotTarget,
+              opportunityAngle: prepared.opportunityAngle,
+              recommendedService: prepared.recommendedService,
+              rawPayload: prepared.rawPayload,
+              normalizedPhone: safeKeys.normalizedPhone,
+              normalizedDomain: safeKeys.normalizedDomain,
+              normalizedNameCity: safeKeys.normalizedNameCity,
+            })
+            .returning();
+
+          await tx.execute(sql.raw('RELEASE SAVEPOINT sp_create_lead'));
+          return { _dbSource: 'neon' as const, newLead };
+        } catch (insertErr: any) {
+          await tx.execute(sql.raw('ROLLBACK TO SAVEPOINT sp_create_lead'));
+          if (
+            insertErr?.code === '23505' ||
+            insertErr?.message?.includes('unique') ||
+            insertErr?.message?.includes('duplicate key')
+          ) {
+            const matchedFallback =
+              activeDbLeads.find(
+                (l: any) =>
+                  (safeKeys.normalizedPhone && l.normalizedPhone === safeKeys.normalizedPhone) ||
+                  (safeKeys.normalizedDomain && l.normalizedDomain === safeKeys.normalizedDomain)
+              ) || activeDbLeads[0];
+            const snap = matchedFallback ? extractLeadDedupSnapshot(matchedFallback) : null;
+            return {
+              _dbSource: 'duplicate' as const,
+              _duplicate: true,
+              classification: 'confirmed' as const,
+              matchReason: 'Database unique constraint match',
+              matchedFields: ['database_unique_index'],
+              existingLead: snap,
+              serialNo: snap?.serialNo || null,
+              possibleMatches: [],
+            };
+          }
+          throw insertErr;
+        }
+      });
+
+      if ((txResult as any)._duplicate) {
+        return txResult;
+      }
+
+      const newLead = (txResult as any).newLead;
       const mergedPersistedRecord = { ...inMemoryRecord, ...newLead, id: newLead.id };
       inMemoryLeads.unshift(mergedPersistedRecord);
       inMemoryActivities.unshift({
@@ -1535,33 +1944,77 @@ export async function createDbLead(leadData: any, assignment?: { userId: number;
         createdAt: new Date(),
       });
 
-      // SUCCESS: Return the actual database-created record with DB-generated fields
-      return { ...newLead, _dbSource: 'neon' };
+      return { ...newLead, serialNo: String(newLead.id), _dbSource: 'neon' };
     } catch (error: any) {
-      // FAILURE: Database INSERT failed - return explicit failure indicator
-      // Do NOT add to inMemoryLeads or pretend it was saved
       console.error('createDbLead DB insert FAILED:', error?.message);
       return { _dbSource: 'failed', _error: error?.message };
     }
   }
 
-  // Database not configured - return in-memory record with clear indicator
-  inMemoryLeads.unshift(inMemoryRecord);
-  return { ...inMemoryRecord, _dbSource: 'memory_only' };
+  // In-memory mode duplicate check against entire active dataset (concurrency-safe)
+  return await withInMemoryLeadWriteLock(async () => {
+    const activeMemoryLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+    const dupSummary = findDuplicateMatches(prepared, activeMemoryLeads);
+    if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+      return {
+        _dbSource: 'duplicate' as const,
+        _duplicate: true,
+        classification: 'confirmed' as const,
+        matchReason: dupSummary.confirmedMatch.reason,
+        matchedFields: dupSummary.confirmedMatch.matchedFields,
+        existingLead: dupSummary.existingLead,
+        serialNo: dupSummary.existingLead?.serialNo,
+        possibleMatches: dupSummary.possibleMatches,
+      };
+    }
+    if (
+      dupSummary.hasPossibleDuplicate &&
+      dupSummary.possibleMatches.length > 0 &&
+      !options?.allowPossibleDuplicate
+    ) {
+      return {
+        _dbSource: 'duplicate' as const,
+        _duplicate: true,
+        classification: 'possible' as const,
+        matchReason: dupSummary.possibleMatches[0].reason,
+        matchedFields: dupSummary.possibleMatches[0].matchedFields,
+        existingLead: dupSummary.existingLead,
+        serialNo: dupSummary.existingLead?.serialNo,
+        possibleMatches: dupSummary.possibleMatches,
+      };
+    }
+
+    const safeMemKeys = resolveSafeDedupKeys(
+      {
+        normalizedPhone: prepared.normalizedPhone,
+        normalizedDomain: prepared.normalizedDomain,
+        normalizedNameCity: prepared.normalizedNameCity,
+      },
+      activeMemoryLeads
+    );
+    const freshMemId =
+      inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
+    const lockedRecord = {
+      ...inMemoryRecord,
+      id: freshMemId,
+      normalizedPhone: safeMemKeys.normalizedPhone,
+      normalizedDomain: safeMemKeys.normalizedDomain,
+      normalizedNameCity: safeMemKeys.normalizedNameCity,
+      audits: inMemoryRecord.audits.map((a) => ({ ...a, id: freshMemId, leadId: freshMemId })),
+      scores: inMemoryRecord.scores.map((s) => ({ ...s, id: freshMemId, leadId: freshMemId })),
+      statusHistory: inMemoryRecord.statusHistory.map((h) => ({ ...h, id: freshMemId * 1000 + 1, leadId: freshMemId })),
+    };
+
+    inMemoryLeads.unshift(lockedRecord);
+    return { ...lockedRecord, serialNo: String(lockedRecord.id), _dbSource: 'memory_only' };
+  });
 }
 
-export async function updateDbLead(leadId: string | number, updates: any) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
-  const idNum = Number(leadId);
-  const target = inMemoryLeads.find(
-    (l) => (!isNaN(idNum) && l.id === idNum) || String(l.leadId) === String(leadId)
-  );
-  
-  if (!target) {
-    console.log('[DEBUG] updateDbLead: Target lead not found in memory for ID:', leadId);
-  }
-
+export async function updateDbLead(
+  leadId: string | number,
+  updates: any,
+  options?: { allowPossibleDuplicate?: boolean; skipDuplicateCheck?: boolean }
+) {
   let validatedYelpUpdate: { provided: boolean; value: string | null } = { provided: false, value: null };
   if (hasYelpUrlField(updates)) {
     const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(updates));
@@ -1571,7 +2024,96 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     validatedYelpUpdate = { provided: true, value: yelpCheck.normalized ?? null };
   }
 
-  if (target) {
+  const touchesIdentityFields =
+    !options?.skipDuplicateCheck &&
+    [
+      'business_name',
+      'businessName',
+      'phone',
+      'phone_e164',
+      'phoneE164',
+      'email',
+      'website',
+      'googleMapsUrl',
+      'google_maps_url',
+      'googlePlaceId',
+      'google_place_id',
+      'ccbLicenseNumber',
+      'ccb_license_number',
+      'address',
+      'city',
+      'state',
+      'stateRegion',
+      'state_region',
+      'postalCode',
+      'postal_code',
+    ].some((k) => updates[k] !== undefined);
+
+  const runMemoryUpdate = async () => {
+    const idNum = Number(leadId);
+    const target = inMemoryLeads.find(
+      (l) => (!isNaN(idNum) && l.id === idNum) || String(l.leadId) === String(leadId)
+    );
+
+    if (!target) {
+      console.log('[DEBUG] updateDbLead: Target lead not found in memory for ID:', leadId);
+      return null;
+    }
+
+    if (touchesIdentityFields) {
+      const candidate = {
+        ...target,
+        ...(updates.business_name !== undefined ? { businessName: updates.business_name } : {}),
+        ...(updates.businessName !== undefined ? { businessName: updates.businessName } : {}),
+        ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
+        ...(updates.phone_e164 !== undefined ? { phoneE164: updates.phone_e164 } : {}),
+        ...(updates.phoneE164 !== undefined ? { phoneE164: updates.phoneE164 } : {}),
+        ...(updates.email !== undefined ? { email: updates.email } : {}),
+        ...(updates.website !== undefined ? { website: updates.website } : {}),
+        ...(updates.googleMapsUrl !== undefined ? { googleMapsUrl: updates.googleMapsUrl } : {}),
+        ...(updates.google_maps_url !== undefined ? { googleMapsUrl: updates.google_maps_url } : {}),
+        ...(updates.googlePlaceId !== undefined ? { googlePlaceId: updates.googlePlaceId } : {}),
+        ...(updates.google_place_id !== undefined ? { googlePlaceId: updates.google_place_id } : {}),
+        ...(updates.ccbLicenseNumber !== undefined ? { ccbLicenseNumber: updates.ccbLicenseNumber } : {}),
+        ...(updates.ccb_license_number !== undefined ? { ccbLicenseNumber: updates.ccb_license_number } : {}),
+        ...(updates.address !== undefined ? { address: updates.address } : {}),
+        ...(updates.city !== undefined ? { city: updates.city } : {}),
+        ...(updates.state !== undefined ? { stateRegion: updates.state } : {}),
+        ...(updates.stateRegion !== undefined ? { stateRegion: updates.stateRegion } : {}),
+        ...(updates.state_region !== undefined ? { stateRegion: updates.state_region } : {}),
+        ...(updates.postalCode !== undefined ? { postalCode: updates.postalCode } : {}),
+        ...(updates.postal_code !== undefined ? { postalCode: updates.postal_code } : {}),
+      };
+      const others = inMemoryLeads.filter(
+        (l) => l && !l.deletedAt && l.id !== target.id && String(l.leadId || '') !== String(target.leadId || '')
+      );
+      const dupSummary = findDuplicateMatches(candidate, others);
+      if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+        throw new LeadDuplicateConflictError({
+          classification: 'confirmed',
+          matchReason: dupSummary.confirmedMatch.reason,
+          matchedFields: dupSummary.confirmedMatch.matchedFields,
+          serialNo: dupSummary.existingLead?.serialNo,
+          existingLead: dupSummary.existingLead,
+          possibleMatches: dupSummary.possibleMatches,
+        });
+      }
+      if (
+        dupSummary.hasPossibleDuplicate &&
+        dupSummary.possibleMatches[0] &&
+        !options?.allowPossibleDuplicate
+      ) {
+        throw new LeadDuplicateConflictError({
+          classification: 'possible',
+          matchReason: dupSummary.possibleMatches[0].reason,
+          matchedFields: dupSummary.possibleMatches[0].matchedFields,
+          serialNo: dupSummary.existingLead?.serialNo,
+          existingLead: dupSummary.existingLead,
+          possibleMatches: dupSummary.possibleMatches,
+        });
+      }
+    }
+
     const prevStatus = target.leadStatus;
     if (updates.business_name !== undefined) target.businessName = updates.business_name;
     if (updates.businessName !== undefined) target.businessName = updates.businessName;
@@ -1579,11 +2121,16 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     if (updates.contactName !== undefined) target.contactName = updates.contactName;
     if (updates.phone !== undefined) target.phone = updates.phone;
     if (updates.phone_e164 !== undefined) target.phoneE164 = updates.phone_e164;
+    if (updates.phoneE164 !== undefined) target.phoneE164 = updates.phoneE164;
     if (updates.email !== undefined) target.email = updates.email;
     if (updates.website !== undefined) target.website = updates.website;
     if (validatedYelpUpdate.provided) target.yelpUrl = validatedYelpUpdate.value;
     if (updates.niche !== undefined) target.niche = updates.niche;
     if (updates.city !== undefined) target.city = updates.city;
+    if (updates.state !== undefined) target.stateRegion = updates.state;
+    if (updates.stateRegion !== undefined) target.stateRegion = updates.stateRegion;
+    if (updates.postalCode !== undefined) target.postalCode = updates.postalCode;
+    if (updates.postal_code !== undefined) target.postalCode = updates.postal_code;
     if (updates.address !== undefined) target.address = updates.address;
     if (updates.lead_score !== undefined) target.leadScore = Number(updates.lead_score);
     if (updates.leadScore !== undefined) target.leadScore = Number(updates.leadScore);
@@ -1594,28 +2141,17 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     if (updates.is_hot_target !== undefined) target.isHotTarget = Boolean(updates.is_hot_target);
     if (updates.isHotTarget !== undefined) target.isHotTarget = Boolean(updates.isHotTarget);
     if (updates.assigned_user !== undefined) {
-      // Server-side validation: assigned_user must come from authenticated context
-      // The API layer should have already validated this, but we add defense-in-depth
       const dbUser = updates.assigned_user;
-      
-      // If selfClaim flag is set or no ID provided, this indicates server should resolve identity
-      // This should have been handled by the API layer, but we validate here too
       if (dbUser.selfClaim === true || !dbUser.id) {
-        // This case should not reach here if API layer did its job - log warning
         console.warn('updateDbLead: assigned_user without ID detected, skipping assignment');
-      } else {
-        // Validate that the user data looks legitimate (has required fields)
-        if (dbUser.id && dbUser.firstName) {
-          const roleTitle = ROLE_DISPLAY_TITLES[dbUser.role as AppRole] || dbUser.role;
-          target.assignedTo = `${dbUser.firstName} (${roleTitle})`;
-          target.assignedUserId = dbUser.id;
-        }
+      } else if (dbUser.id && dbUser.firstName) {
+        const roleTitle = ROLE_DISPLAY_TITLES[dbUser.role as AppRole] || dbUser.role;
+        target.assignedTo = `${dbUser.firstName} (${roleTitle})`;
+        target.assignedUserId = dbUser.id;
       }
     } else if (updates.assigned_to !== undefined) {
-      // Legacy field - blocked for security; ownership must come from validated assigned_user
       console.warn('updateDbLead: Direct assigned_to assignment blocked for security');
     } else if (updates.assignedTo !== undefined) {
-      // Direct assignedTo field - blocked for security; ownership must come from validated assigned_user
       console.warn('updateDbLead: Direct assignedTo assignment blocked for security');
     }
     if (updates.opportunity_angle !== undefined) target.opportunityAngle = updates.opportunity_angle;
@@ -1623,6 +2159,15 @@ export async function updateDbLead(leadId: string | number, updates: any) {
     if (updates.recommended_service !== undefined) target.recommendedService = updates.recommended_service;
     if (updates.recommendedService !== undefined) target.recommendedService = updates.recommendedService;
     if (updates.first_connection_attempt !== undefined) target.firstConnectionAttempt = updates.first_connection_attempt;
+
+    const updatedKeys = resolveSafeDedupKeys(
+      computeLeadDedupKeys(target),
+      inMemoryLeads,
+      target.id
+    );
+    target.normalizedPhone = updatedKeys.normalizedPhone;
+    target.normalizedDomain = updatedKeys.normalizedDomain;
+    target.normalizedNameCity = updatedKeys.normalizedNameCity;
     target.updatedAt = new Date();
 
     if (target.leadStatus !== prevStatus) {
@@ -1645,11 +2190,13 @@ export async function updateDbLead(leadId: string | number, updates: any) {
         createdAt: new Date(),
       });
     }
-  }
+
+    return target;
+  };
 
   if (isDbConfigured) {
     try {
-      await ensureLeadsYelpUrlColumn();
+      await ensureLeadDeduplicationProtection();
 
       const updateFields: any = { updatedAt: new Date() };
       if (updates.business_name !== undefined) updateFields.businessName = updates.business_name;
@@ -1658,12 +2205,24 @@ export async function updateDbLead(leadId: string | number, updates: any) {
       if (updates.contactName !== undefined) updateFields.contactName = updates.contactName;
       if (updates.phone !== undefined) updateFields.phone = updates.phone;
       if (updates.phone_e164 !== undefined) updateFields.phoneE164 = updates.phone_e164;
+      if (updates.phoneE164 !== undefined) updateFields.phoneE164 = updates.phoneE164;
       if (updates.email !== undefined) updateFields.email = updates.email;
       if (updates.website !== undefined) updateFields.website = updates.website;
       if (validatedYelpUpdate.provided) updateFields.yelpUrl = validatedYelpUpdate.value;
       if (updates.niche !== undefined) updateFields.niche = updates.niche;
       if (updates.city !== undefined) updateFields.city = updates.city;
+      if (updates.state !== undefined) updateFields.stateRegion = updates.state;
+      if (updates.stateRegion !== undefined) updateFields.stateRegion = updates.stateRegion;
+      if (updates.state_region !== undefined) updateFields.stateRegion = updates.state_region;
+      if (updates.postalCode !== undefined) updateFields.postalCode = updates.postalCode;
+      if (updates.postal_code !== undefined) updateFields.postalCode = updates.postal_code;
       if (updates.address !== undefined) updateFields.address = updates.address;
+      if (updates.googleMapsUrl !== undefined) updateFields.googleMapsUrl = updates.googleMapsUrl;
+      if (updates.google_maps_url !== undefined) updateFields.googleMapsUrl = updates.google_maps_url;
+      if (updates.googlePlaceId !== undefined) updateFields.googlePlaceId = updates.googlePlaceId;
+      if (updates.google_place_id !== undefined) updateFields.googlePlaceId = updates.google_place_id;
+      if (updates.ccbLicenseNumber !== undefined) updateFields.ccbLicenseNumber = updates.ccbLicenseNumber;
+      if (updates.ccb_license_number !== undefined) updateFields.ccbLicenseNumber = updates.ccb_license_number;
       if (updates.lead_score !== undefined) updateFields.leadScore = Number(updates.lead_score);
       if (updates.leadScore !== undefined) updateFields.leadScore = Number(updates.leadScore);
       if (updates.estimated_retainer !== undefined) updateFields.estimatedRetainer = Number(updates.estimated_retainer);
@@ -1690,7 +2249,6 @@ export async function updateDbLead(leadId: string | number, updates: any) {
 
       if (updates.assigned_user !== undefined) {
         const dbUser = updates.assigned_user;
-        // Handle Sophia case specially
         if (dbUser.firstName === 'Sophia') {
           updateFields.assignedTo = 'Sophia (AI Sales Rep)';
           updateFields.assignedUserId = null;
@@ -1700,17 +2258,29 @@ export async function updateDbLead(leadId: string | number, updates: any) {
           updateFields.assignedUserId = dbUser.id;
         }
       }
-      // Do not accept direct assigned_to or assignedTo - these must come through validated assigned_user
 
       const numId = Number(leadId);
       const whereClause = isNaN(numId)
         ? eq(schema.leads.leadId, String(leadId))
         : or(eq(schema.leads.id, numId), eq(schema.leads.leadId, String(leadId)));
 
-      if (updates.ai_enrichment !== undefined || updates.rawPayload !== undefined || updates.score_breakdown !== undefined || updates.gaps !== undefined || updates.estimated_revenue_lift !== undefined) {
-        try {
-          const existingRow = await db.select({ rawPayload: schema.leads.rawPayload }).from(schema.leads).where(whereClause).limit(1);
-          const existingPayload = (existingRow[0]?.rawPayload as any) || {};
+      const updated = await db.transaction(async (tx: any) => {
+        if (touchesIdentityFields) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+        }
+
+        const existingRows = await tx.select().from(schema.leads).where(whereClause).limit(1);
+        const existingRow = existingRows[0];
+        if (!existingRow) return null;
+
+        if (
+          updates.ai_enrichment !== undefined ||
+          updates.rawPayload !== undefined ||
+          updates.score_breakdown !== undefined ||
+          updates.gaps !== undefined ||
+          updates.estimated_revenue_lift !== undefined
+        ) {
+          const existingPayload = (existingRow.rawPayload as any) || {};
           updateFields.rawPayload = {
             ...existingPayload,
             ...(updates.rawPayload || {}),
@@ -1722,24 +2292,72 @@ export async function updateDbLead(leadId: string | number, updates: any) {
             ...(updates.estimated_retainer ? { estimated_retainer: updates.estimated_retainer } : {}),
             ...(updates.estimated_revenue_lift ? { estimated_revenue_lift: updates.estimated_revenue_lift } : {}),
           };
-        } catch (payloadErr) {
-          console.warn('Could not merge rawPayload in updateDbLead:', payloadErr);
         }
-      }
 
-      const [updated] = await db
-        .update(schema.leads)
-        .set(updateFields)
-        .where(whereClause)
-        .returning();
+        if (touchesIdentityFields) {
+          const activeDbLeads = await tx
+            .select()
+            .from(schema.leads)
+            .where(sql`${schema.leads.deletedAt} IS NULL`);
+          const others = activeDbLeads.filter((l: any) => l.id !== existingRow.id);
+          const candidate = { ...existingRow, ...updateFields };
+          const dupSummary = findDuplicateMatches(candidate, others);
+
+          if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+            throw new LeadDuplicateConflictError({
+              classification: 'confirmed',
+              matchReason: dupSummary.confirmedMatch.reason,
+              matchedFields: dupSummary.confirmedMatch.matchedFields,
+              serialNo: dupSummary.existingLead?.serialNo,
+              existingLead: dupSummary.existingLead,
+              possibleMatches: dupSummary.possibleMatches,
+            });
+          }
+          if (
+            dupSummary.hasPossibleDuplicate &&
+            dupSummary.possibleMatches[0] &&
+            !options?.allowPossibleDuplicate
+          ) {
+            throw new LeadDuplicateConflictError({
+              classification: 'possible',
+              matchReason: dupSummary.possibleMatches[0].reason,
+              matchedFields: dupSummary.possibleMatches[0].matchedFields,
+              serialNo: dupSummary.existingLead?.serialNo,
+              existingLead: dupSummary.existingLead,
+              possibleMatches: dupSummary.possibleMatches,
+            });
+          }
+
+          const safeKeys = resolveSafeDedupKeys(computeLeadDedupKeys(candidate), others, existingRow.id);
+          updateFields.normalizedPhone = safeKeys.normalizedPhone;
+          updateFields.normalizedDomain = safeKeys.normalizedDomain;
+          updateFields.normalizedNameCity = safeKeys.normalizedNameCity;
+        }
+
+        const [row] = await tx
+          .update(schema.leads)
+          .set(updateFields)
+          .where(eq(schema.leads.id, existingRow.id))
+          .returning();
+        return row;
+      });
+
+      const memTarget = inMemoryLeads.find(
+        (l) => (!isNaN(numId) && l.id === numId) || String(l.leadId) === String(leadId)
+      );
+      if (memTarget && updated) {
+        Object.assign(memTarget, updated);
+      }
 
       if (updated) return { ...updated, _dbSource: 'neon' };
     } catch (error: any) {
+      if (error instanceof LeadDuplicateConflictError) throw error;
       console.error('updateDbLead DB update failed:', error?.message);
-      throw error; // Re-throw to ensure API layer handles failure
+      throw error;
     }
   }
 
+  const target = await withInMemoryLeadWriteLock(runMemoryUpdate);
   return target ? { ...target, _dbSource: 'in_memory' } : { success: true };
 }
 
@@ -3439,153 +4057,487 @@ export async function getDbSystemHealth() {
 // ==========================================
 export async function batchImportDbLeads(
   rows: any[],
-  importMeta: { fileName: string; importedBy?: string }
+  importMeta: {
+    fileName: string;
+    importedBy?: string;
+    allowPossibleRowIndices?: number[];
+    allowPossible?: boolean;
+  }
 ) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-  
   let validCount = 0;
   let duplicatesCount = 0;
-  const insertedIds: number[] = [];
+  let skippedCount = 0;
+  let mergedCount = 0;
+  let skippedConfirmedCount = 0;
+  let possibleDuplicatesCount = 0;
+  const insertedIds: (number | string)[] = [];
   const insertedLeads: any[] = [];
+  const mergedLeads: any[] = [];
+  const skippedDuplicates: any[] = [];
+  const possibleDuplicates: any[] = [];
   const failedInserts: any[] = [];
 
-  if (isDbConfigured) {
-    await ensureLeadsYelpUrlColumn();
-  }
+  const allowAllPossible = importMeta?.allowPossible === true && !Array.isArray(importMeta?.allowPossibleRowIndices);
+  const allowPossibleSet = new Set<number>(
+    Array.isArray(importMeta?.allowPossibleRowIndices)
+      ? importMeta.allowPossibleRowIndices.map((n) => Number(n))
+      : []
+  );
 
-  // Get current lead count to determine starting index
-  const existingCount = isDbConfigured 
-    ? await db.select({ count: sql<number>`count(*)` }).from(schema.leads) 
-    : [{ count: 0 }];
-  
-
-  for (const row of rows) {
-    const bizName = row.business_name || row.Business_Name || row['Business Name'] || row.businessName;
-    if (!bizName) continue;
-
-    const phone = row.phone || row.Phone || '';
-    const email = row.email || row.Email || '';
-    const website = row.website || row.Website || '';
+  const buildRowPayload = (row: any, bizName: string) => {
+    const ownerData = getDefaultLeadOwner();
     const rawYelp = resolveYelpUrlAlias(row);
     const yelpValidation = validateYelpUrl(rawYelp);
-    const yelpUrl = yelpValidation.valid ? (yelpValidation.normalized ?? null) : null;
-
-    // Marking as duplicate if found but not skipping, to allow UI review.
-    // The UI should handle displaying these duplicates.
-    const dupCheck = importMeta.skipDuplicateCheck ? { isDuplicate: false } : await checkLeadDuplicate({ businessName: bizName, phone, email, website });
-    const isDuplicate = dupCheck.isDuplicate;
-    if (isDuplicate) {
-      duplicatesCount++;
-      // Do not continue, just tag this lead as duplicate in the result
-    }
-
-    // Determine assignee (ALWAYS Sophia)
-    const ownerData = getDefaultLeadOwner();
-    
-    const leadData = {
-      ...row,
-      assigned_user: undefined, // Sophia doesn't have a user ID in this context
-      assignedTo: ownerData.assignedTo,
-      ownershipType: ownerData.ownershipType
-    };
-
-    // Use existing lead_id from frontend if supplied, otherwise generate unique ID
+    const yelpUrl = yelpValidation.valid ? yelpValidation.normalized ?? null : null;
     const leadId =
       row.lead_id ||
       row.leadId ||
       `MCA-LEAD-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    let result: any = { _dbSource: 'skipped_as_duplicate' };
-    if (!isDuplicate) {
-        result = await createDbLead({
-          lead_id: leadId,
-          business_name: bizName,
-          contact_name: row.contact_name || row['Contact Name'] || row.contactName || bizName,
-          phone,
-          phone_e164: row.phone_e164 || row.phoneE164 || phone,
-          email,
-          website,
-          yelp_url: yelpUrl,
-          address: row.address || row.Address || '',
-          city: row.city || row.City || null,
-          state: row.state || row.State || row.stateRegion || null,
-          postal_code: row.postal_code || row.postalCode || row.zip || row.Zip || '',
-          niche: row.niche || row.Trade || row.Industry || 'General Contractor',
-          gmb_status: 
-            row.gmb_status === 'GMB Found - Website Available' ? 'Established' : 
-            (row.gmb_status || row.gmbStatus || null),
-          gmb_rating: (row.gmb_rating !== undefined && row.gmb_rating !== null && row.gmb_rating !== '') ? Number(row.gmb_rating) : null,
-          gmb_review_count: (row.gmb_review_count !== undefined && row.gmb_review_count !== null && row.gmb_review_count !== '') ? Number(row.gmb_review_count) : null,
-          google_maps_url: row.google_maps_url || row.googleMapsUrl || '',
-          website_status: row.website_status || row.websiteStatus || 'Active',
-          pagespeed_score: row.pagespeed_score !== undefined ? Number(row.pagespeed_score) : 60,
-          google_ads_status: row.google_ads_status || 'No Ads',
-          meta_pixel_status: row.meta_pixel_status || 'No Pixel',
-          lead_score: Number(row.lead_score || row.leadScore || row.Score || 65),
-          score_breakdown: row.score_breakdown || {},
-          is_hot_target: row.is_hot_target !== undefined ? Boolean(row.is_hot_target) : (Number(row.lead_score || row.Score || 65) >= 80),
-          opportunity_angle: row.opportunity_angle || row.opportunityAngle || 'Immediate Local Growth Optimization',
-          recommended_service: row.recommended_service || row.recommendedService || 'SEO & GMB Optimization',
-          estimated_retainer: Number(row.estimated_retainer || row.estimatedRetainer || 2500),
-          pipeline_stage: row.pipeline_stage || row.leadStatus || 'New Lead',
-          owner: leadData.assignedTo,
-          notes: row.notes || [],
-          original_data: row.original_data || row.rawPayload || row,
-        });
-    }
-    
-    if (result._dbSource === 'neon') {
-      // SUCCESS: Valid record created and confirmed in Neon PostgreSQL
-      const dbRecord = ((result as any)._inMemoryRecord ? { ...(result as any)._inMemoryRecord, ...result } : result) as any;
-      validCount++;
-      insertedIds.push(dbRecord.id);
-      insertedLeads.push(dbRecord);
-    } else if (result._dbSource === 'failed') {
-      // FAILURE: Database INSERT failed
-      // Check if failure is due to unique key constraint (e.g. duplicate lead_id)
-      if (
-        result._error?.includes('unique') ||
-        result._error?.includes('duplicate key') ||
-        result._error?.includes('23505')
-      ) {
-        duplicatesCount++;
-      } else {
-        failedInserts.push({
-          lead_id: leadId,
-          business_name: bizName,
-          error: result._error,
-        });
+    return {
+      ...row,
+      lead_id: leadId,
+      business_name: bizName,
+      contact_name: row.contact_name || row['Contact Name'] || row.contactName || bizName,
+      phone: row.phone || row.Phone || '',
+      phone_e164: row.phone_e164 || row.phoneE164 || row.phone || row.Phone || '',
+      email: row.email || row.Email || '',
+      website: row.website || row.Website || '',
+      yelp_url: yelpUrl,
+      address: row.address || row.Address || '',
+      city: row.city || row.City || null,
+      state: row.state || row.State || row.stateRegion || null,
+      postal_code: row.postal_code || row.postalCode || row.zip || row.Zip || '',
+      google_maps_url: row.google_maps_url || row.googleMapsUrl || row.gmbMapsUrl || '',
+      google_place_id: row.google_place_id || row.googlePlaceId || row.place_id || row.placeId || null,
+      ccb_license_number: row.ccb_license_number || row.ccbLicenseNumber || row.licenseNumber || null,
+      niche: row.niche || row.Trade || row.Industry || 'General Contractor',
+      gmb_status:
+        row.gmb_status === 'GMB Found - Website Available'
+          ? 'Established'
+          : row.gmb_status || row.gmbStatus || null,
+      gmb_rating:
+        row.gmb_rating !== undefined && row.gmb_rating !== null && row.gmb_rating !== ''
+          ? Number(row.gmb_rating)
+          : null,
+      gmb_review_count:
+        row.gmb_review_count !== undefined &&
+        row.gmb_review_count !== null &&
+        row.gmb_review_count !== ''
+          ? Number(row.gmb_review_count)
+          : null,
+      website_status: row.website_status || row.websiteStatus || 'Active',
+      lead_score: Number(row.lead_score || row.leadScore || row.Score || 65),
+      is_hot_target:
+        row.is_hot_target !== undefined
+          ? Boolean(row.is_hot_target)
+          : Number(row.lead_score || row.Score || 65) >= 80,
+      opportunity_angle:
+        row.opportunity_angle || row.opportunityAngle || 'Immediate Local Growth Optimization',
+      recommended_service:
+        row.recommended_service || row.recommendedService || 'SEO & GMB Optimization',
+      estimated_retainer: Number(row.estimated_retainer || row.estimatedRetainer || 2500),
+      pipeline_stage: row.pipeline_stage || row.leadStatus || 'New Lead',
+      owner: ownerData.assignedTo,
+      assignedTo: ownerData.assignedTo,
+      ownershipType: ownerData.ownershipType,
+      lead_source: row.lead_source || row.leadSource || `Import: ${importMeta.fileName}`,
+      original_data: row.original_data || row.rawPayload || row,
+    };
+  };
+
+  const resolveBizName = (row: any) =>
+    row?.business_name ||
+    row?.Business_Name ||
+    row?.['Business Name'] ||
+    row?.businessName ||
+    row?.company_name ||
+    row?.companyName ||
+    row?.['Company Name'] ||
+    row?.name;
+
+  if (isDbConfigured && db) {
+    await ensureLeadDeduplicationProtection();
+
+    await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+      const sessionActiveLeads: any[] = await tx
+        .select()
+        .from(schema.leads)
+        .where(sql`${schema.leads.deletedAt} IS NULL`);
+
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const bizName = resolveBizName(row);
+        if (!bizName) continue;
+
+        const payload = buildRowPayload(row, bizName);
+        const dupSummary = findDuplicateMatches(payload, sessionActiveLeads);
+
+        if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+          const matchedMeta = dupSummary.confirmedMatch.existingLead;
+          const existingRow = sessionActiveLeads.find(
+            (l) =>
+              (matchedMeta?.id !== undefined && String(l.id) === String(matchedMeta.id)) ||
+              (matchedMeta?.leadId && String(l.leadId) === String(matchedMeta.leadId))
+          );
+
+          const rawEnrichment = existingRow ? computeNonDestructiveEnrichment(existingRow, payload) : {};
+          if (existingRow && Object.keys(rawEnrichment).length > 0) {
+            const candidateMerged = { ...existingRow, ...rawEnrichment };
+            const safeMergedKeys = resolveSafeDedupKeys(
+              computeLeadDedupKeys(candidateMerged),
+              sessionActiveLeads,
+              existingRow.id
+            );
+            const [updatedExisting] = await tx
+              .update(schema.leads)
+              .set({
+                ...rawEnrichment,
+                normalizedPhone: safeMergedKeys.normalizedPhone,
+                normalizedDomain: safeMergedKeys.normalizedDomain,
+                normalizedNameCity: safeMergedKeys.normalizedNameCity,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.leads.id, existingRow.id))
+              .returning();
+
+            if (updatedExisting) {
+              Object.assign(existingRow, updatedExisting);
+              const memMatch = inMemoryLeads.find((l) => String(l.id) === String(existingRow.id));
+              if (memMatch) Object.assign(memMatch, updatedExisting);
+            }
+
+            duplicatesCount++;
+            mergedCount++;
+            mergedLeads.push({
+              rowIndex: idx,
+              businessName: bizName,
+              existingLeadId: existingRow.leadId,
+              serialNo: String(existingRow.id ?? existingRow.leadId),
+              existingBusinessName: existingRow.businessName,
+              mergedFields: Object.keys(rawEnrichment),
+              reason: dupSummary.confirmedMatch.reason,
+              existingLead: dupSummary.existingLead,
+            });
+          } else {
+            duplicatesCount++;
+            skippedCount++;
+            skippedConfirmedCount++;
+            skippedDuplicates.push({
+              rowIndex: idx,
+              businessName: bizName,
+              classification: 'confirmed',
+              reason: dupSummary.confirmedMatch.reason,
+              matchedFields: dupSummary.confirmedMatch.matchedFields,
+              existingLead: dupSummary.existingLead,
+              serialNo: dupSummary.existingLead?.serialNo,
+            });
+          }
+          continue;
+        }
+
+        if (
+          dupSummary.hasPossibleDuplicate &&
+          dupSummary.possibleMatches.length > 0 &&
+          !allowAllPossible &&
+          !allowPossibleSet.has(idx)
+        ) {
+          duplicatesCount++;
+          skippedCount++;
+          possibleDuplicatesCount++;
+          possibleDuplicates.push({
+            rowIndex: idx,
+            businessName: bizName,
+            classification: 'possible',
+            reason: dupSummary.possibleMatches[0].reason,
+            matchedFields: dupSummary.possibleMatches[0].matchedFields,
+            existingLead: dupSummary.existingLead,
+            serialNo: dupSummary.existingLead?.serialNo,
+          });
+          continue;
+        }
+
+        const spName = `sp_lead_row_${idx}`;
+        await tx.execute(sql.raw(`SAVEPOINT ${spName}`));
+        try {
+          const prepared = buildLeadPersistencePayload(payload);
+          const safeKeys = resolveSafeDedupKeys(
+            {
+              normalizedPhone: prepared.normalizedPhone,
+              normalizedDomain: prepared.normalizedDomain,
+              normalizedNameCity: prepared.normalizedNameCity,
+            },
+            sessionActiveLeads
+          );
+
+          const [newLead] = await tx
+            .insert(schema.leads)
+            .values({
+              leadId: prepared.uniqueLeadId,
+              businessName: prepared.businessName,
+              contactName: prepared.contactName,
+              phone: prepared.phone,
+              phoneE164: prepared.phoneE164,
+              email: prepared.email,
+              website: prepared.website,
+              yelpUrl: prepared.yelpUrl,
+              industry: prepared.industry,
+              serviceCategory: prepared.serviceCategory,
+              niche: prepared.niche,
+              address: prepared.address,
+              city: prepared.city,
+              county: prepared.county,
+              stateRegion: prepared.stateRegion,
+              country: prepared.country,
+              postalCode: prepared.postalCode,
+              googleMapsUrl: prepared.googleMapsUrl,
+              googlePlaceId: prepared.googlePlaceId,
+              leadSource: prepared.leadSource,
+              leadStatus: prepared.leadStatus,
+              leadScore: prepared.leadScore,
+              estimatedRetainer: prepared.estimatedRetainer,
+              estimatedValue: prepared.estimatedValue,
+              ownershipType: prepared.ownershipType,
+              assignedTo: prepared.assignedTo,
+              assignedUserId: prepared.assignedUserId,
+              ccbLicenseNumber: prepared.ccbLicenseNumber,
+              isHotTarget: prepared.isHotTarget,
+              opportunityAngle: prepared.opportunityAngle,
+              recommendedService: prepared.recommendedService,
+              rawPayload: prepared.rawPayload,
+              normalizedPhone: safeKeys.normalizedPhone,
+              normalizedDomain: safeKeys.normalizedDomain,
+              normalizedNameCity: safeKeys.normalizedNameCity,
+            })
+            .returning();
+
+          await tx.execute(sql.raw(`RELEASE SAVEPOINT ${spName}`));
+          sessionActiveLeads.push(newLead);
+          inMemoryLeads.unshift({ ...newLead, notes: [], calls: [], emails: [], sms: [], tasks: [], statusHistory: [] });
+          validCount++;
+          insertedIds.push(newLead.id);
+          insertedLeads.push({ ...newLead, serialNo: String(newLead.id) });
+        } catch (err: any) {
+          await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${spName}`));
+          if (
+            err?.message?.includes('unique') ||
+            err?.message?.includes('duplicate key') ||
+            err?.code === '23505'
+          ) {
+            duplicatesCount++;
+            skippedCount++;
+            skippedConfirmedCount++;
+            skippedDuplicates.push({
+              rowIndex: idx,
+              businessName: bizName,
+              classification: 'confirmed',
+              reason: 'Database unique constraint match',
+              matchedFields: ['database_unique_index'],
+            });
+          } else {
+            failedInserts.push({
+              lead_id: payload.lead_id,
+              business_name: bizName,
+              error: err?.message || 'Insert failed',
+            });
+          }
+        }
       }
-      console.error(`Batch import: Failed to insert lead ${leadId} (${bizName}): ${result._error}`);
-    } else {
-      // memory_only: PostgreSQL not configured - MUST NOT report as successfully persisted to Neon
-      failedInserts.push({
-        lead_id: leadId,
-        business_name: bizName,
-        error: 'Database not configured or persistence unavailable; memory records cannot be confirmed as Neon persisted',
-      });
-      console.warn(`Batch import: Lead ${leadId} (${bizName}) not persisted to Neon (source: ${result._dbSource})`);
-    }
+    });
+  } else {
+    await withInMemoryLeadWriteLock(async () => {
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const bizName = resolveBizName(row);
+        if (!bizName) continue;
+
+        const payload = buildRowPayload(row, bizName);
+        const activeMemoryLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+        const dupSummary = findDuplicateMatches(payload, activeMemoryLeads);
+
+        if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+          const matchedMeta = dupSummary.confirmedMatch.existingLead;
+          const existingRow = activeMemoryLeads.find(
+            (l) =>
+              (matchedMeta?.id !== undefined && String(l.id) === String(matchedMeta.id)) ||
+              (matchedMeta?.leadId && String(l.leadId) === String(matchedMeta.leadId))
+          );
+          const rawEnrichment = existingRow ? computeNonDestructiveEnrichment(existingRow, payload) : {};
+
+          if (existingRow && Object.keys(rawEnrichment).length > 0) {
+            Object.assign(existingRow, rawEnrichment, { updatedAt: new Date() });
+            const safeKeys = resolveSafeDedupKeys(
+              computeLeadDedupKeys(existingRow),
+              activeMemoryLeads,
+              existingRow.id
+            );
+            existingRow.normalizedPhone = safeKeys.normalizedPhone;
+            existingRow.normalizedDomain = safeKeys.normalizedDomain;
+            existingRow.normalizedNameCity = safeKeys.normalizedNameCity;
+
+            duplicatesCount++;
+            mergedCount++;
+            mergedLeads.push({
+              rowIndex: idx,
+              businessName: bizName,
+              existingLeadId: existingRow.leadId,
+              serialNo: String(existingRow.id ?? existingRow.leadId),
+              existingBusinessName: existingRow.businessName,
+              mergedFields: Object.keys(rawEnrichment),
+              reason: dupSummary.confirmedMatch.reason,
+              existingLead: dupSummary.existingLead,
+            });
+          } else {
+            duplicatesCount++;
+            skippedCount++;
+            skippedConfirmedCount++;
+            skippedDuplicates.push({
+              rowIndex: idx,
+              businessName: bizName,
+              classification: 'confirmed',
+              reason: dupSummary.confirmedMatch.reason,
+              matchedFields: dupSummary.confirmedMatch.matchedFields,
+              existingLead: dupSummary.existingLead,
+              serialNo: dupSummary.existingLead?.serialNo,
+            });
+          }
+          continue;
+        }
+
+        if (
+          dupSummary.hasPossibleDuplicate &&
+          dupSummary.possibleMatches.length > 0 &&
+          !allowAllPossible &&
+          !allowPossibleSet.has(idx)
+        ) {
+          duplicatesCount++;
+          skippedCount++;
+          possibleDuplicatesCount++;
+          possibleDuplicates.push({
+            rowIndex: idx,
+            businessName: bizName,
+            classification: 'possible',
+            reason: dupSummary.possibleMatches[0].reason,
+            matchedFields: dupSummary.possibleMatches[0].matchedFields,
+            existingLead: dupSummary.existingLead,
+            serialNo: dupSummary.existingLead?.serialNo,
+          });
+          continue;
+        }
+
+        const prepared = buildLeadPersistencePayload(payload);
+        const safeKeys = resolveSafeDedupKeys(
+          {
+            normalizedPhone: prepared.normalizedPhone,
+            normalizedDomain: prepared.normalizedDomain,
+            normalizedNameCity: prepared.normalizedNameCity,
+          },
+          activeMemoryLeads
+        );
+        const nextMemId =
+          inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
+        const newLeadRecord = {
+          id: nextMemId,
+          leadId: prepared.uniqueLeadId,
+          organizationId: 1,
+          businessName: prepared.businessName,
+          contactName: prepared.contactName,
+          phone: prepared.phone,
+          phoneE164: prepared.phoneE164,
+          email: prepared.email,
+          website: prepared.website,
+          yelpUrl: prepared.yelpUrl,
+          industry: prepared.industry,
+          serviceCategory: prepared.serviceCategory,
+          niche: prepared.niche,
+          address: prepared.address,
+          city: prepared.city,
+          county: prepared.county,
+          stateRegion: prepared.stateRegion,
+          country: prepared.country,
+          postalCode: prepared.postalCode,
+          googleMapsUrl: prepared.googleMapsUrl,
+          googlePlaceId: prepared.googlePlaceId,
+          leadSource: prepared.leadSource,
+          leadStatus: prepared.leadStatus,
+          leadScore: prepared.leadScore,
+          estimatedRetainer: prepared.estimatedRetainer,
+          estimatedValue: prepared.estimatedValue,
+          ownershipType: prepared.ownershipType,
+          assignedTo: prepared.assignedTo,
+          assignedUserId: prepared.assignedUserId,
+          ccbLicenseNumber: prepared.ccbLicenseNumber,
+          isHotTarget: prepared.isHotTarget,
+          doNotContact: prepared.doNotContact,
+          opportunityAngle: prepared.opportunityAngle,
+          recommendedService: prepared.recommendedService,
+          rawPayload: prepared.rawPayload,
+          normalizedPhone: safeKeys.normalizedPhone,
+          normalizedDomain: safeKeys.normalizedDomain,
+          normalizedNameCity: safeKeys.normalizedNameCity,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          firstConnectionAttempt: prepared.firstConnectionAttempt,
+          archivedAt: null,
+          deletedAt: null,
+          audits: [],
+          scores: [],
+          notes: [],
+          calls: [],
+          emails: [],
+          sms: [],
+          tasks: [],
+          statusHistory: [],
+        };
+        inMemoryLeads.unshift(newLeadRecord);
+        validCount++;
+        insertedIds.push(newLeadRecord.id);
+        insertedLeads.push({ ...newLeadRecord, serialNo: String(newLeadRecord.id), _dbSource: 'memory_only' });
+      }
+    });
   }
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
     activityType: 'lead_imported',
     title: `Batch Import Completed: ${importMeta.fileName}`,
-    description: `Successfully imported ${validCount} new contractor leads (${duplicatesCount} duplicates skipped, ${failedInserts.length} failures).`,
-    metadata: { validCount, duplicatesCount, failedCount: failedInserts.length, fileName: importMeta.fileName },
+    description: `Imported ${validCount} new contractor leads (${skippedCount} duplicates skipped, ${mergedCount} merged, ${failedInserts.length} failures).`,
+    metadata: {
+      validCount,
+      insertedCount: insertedIds.length,
+      skippedCount,
+      mergedCount,
+      duplicatesCount,
+      skippedConfirmedCount,
+      possibleDuplicatesCount,
+      failedCount: failedInserts.length,
+      fileName: importMeta.fileName,
+    },
     createdAt: new Date(),
   });
 
   return {
-    success: failedInserts.length === 0 && (validCount > 0 || rows.length === 0),
+    success: failedInserts.length === 0,
     validCount,
-    duplicatesCount,
-    failedCount: failedInserts.length,
     insertedCount: insertedIds.length,
+    skippedCount,
+    mergedCount,
+    duplicatesCount,
+    skippedConfirmedCount,
+    possibleDuplicatesCount,
+    failedCount: failedInserts.length,
     leads: insertedLeads,
+    mergedLeads,
+    skippedDuplicates,
+    possibleDuplicates,
     failures: failedInserts,
   };
+}
+
+export async function bulkSaveNewDbLeads(rows: any[]) {
+  return batchImportDbLeads(rows, { fileName: 'bulk-api-sync' });
 }
 
 // ==========================================
@@ -5178,3 +6130,631 @@ export async function deleteAllDbLeads() {
     return { success: false, error: error?.message };
   }
 }
+
+// ==========================================
+// 11. DUPLICATE LEAD AUDIT, BACKUP & CONSOLIDATION
+// ==========================================
+const STANDARD_LEAD_CHILD_TABLES = [
+  { key: 'leadAudits', table: schema.leadAudits },
+  { key: 'leadScores', table: schema.leadScores },
+  { key: 'googleBusinessProfiles', table: schema.googleBusinessProfiles },
+  { key: 'websiteAudits', table: schema.websiteAudits },
+  { key: 'technologyAudits', table: schema.technologyAudits },
+  { key: 'advertisingAudits', table: schema.advertisingAudits },
+  { key: 'leadOpportunities', table: schema.leadOpportunities },
+  { key: 'aiContent', table: schema.aiContent },
+  { key: 'aiPitches', table: schema.aiPitches },
+  { key: 'emailMessages', table: schema.emailMessages },
+  { key: 'emailThreads', table: schema.emailThreads },
+  { key: 'calls', table: schema.calls },
+  { key: 'smsMessages', table: schema.smsMessages },
+  { key: 'smsReadStates', table: schema.smsReadStates },
+  { key: 'crmNotes', table: schema.crmNotes },
+  { key: 'activities', table: schema.activities },
+  { key: 'leadStatusHistory', table: schema.leadStatusHistory },
+  { key: 'tasks', table: schema.tasks },
+  { key: 'clients', table: schema.clients },
+  { key: 'proposals', table: schema.proposals },
+  { key: 'documents', table: schema.documents },
+] as const;
+
+async function fetchActiveLeadsWithEngagementCounts(txOrDb?: any): Promise<any[]> {
+  if (isDbConfigured && (txOrDb || db)) {
+    const runner = txOrDb || db;
+    await ensureLeadsYelpUrlColumn();
+    const activeRows: any[] = await runner
+      .select()
+      .from(schema.leads)
+      .where(sql`${schema.leads.deletedAt} IS NULL`)
+      .orderBy(asc(schema.leads.id));
+
+    const [smsCounts, callCounts, noteCounts, emailCounts] = await Promise.all([
+      runner
+        .select({ leadId: schema.smsMessages.leadId, cnt: sql<number>`count(*)::int` })
+        .from(schema.smsMessages)
+        .groupBy(schema.smsMessages.leadId),
+      runner
+        .select({ leadId: schema.calls.leadId, cnt: sql<number>`count(*)::int` })
+        .from(schema.calls)
+        .groupBy(schema.calls.leadId),
+      runner
+        .select({ leadId: schema.crmNotes.leadId, cnt: sql<number>`count(*)::int` })
+        .from(schema.crmNotes)
+        .groupBy(schema.crmNotes.leadId),
+      runner
+        .select({ leadId: schema.emailMessages.leadId, cnt: sql<number>`count(*)::int` })
+        .from(schema.emailMessages)
+        .groupBy(schema.emailMessages.leadId),
+    ]);
+
+    const smsMap = new Map<number, number>(smsCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
+    const callMap = new Map<number, number>(callCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
+    const noteMap = new Map<number, number>(noteCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
+    const emailMap = new Map<number, number>(emailCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
+
+    return activeRows.map((row) => ({
+      ...row,
+      notes: Array.from({ length: noteMap.get(row.id) || 0 }),
+      sms: Array.from({ length: smsMap.get(row.id) || 0 }),
+      calls: Array.from({ length: callMap.get(row.id) || 0 }),
+      emails: Array.from({ length: emailMap.get(row.id) || 0 }),
+    }));
+  }
+
+  return inMemoryLeads.filter((l) => l && !l.deletedAt);
+}
+
+export async function generateDbDuplicateReport() {
+  const activeLeads = await fetchActiveLeadsWithEngagementCounts();
+  return buildDuplicateAuditReport(activeLeads);
+}
+
+export async function listDbDuplicateBackups() {
+  if (isDbConfigured && db) {
+    await ensureLeadDedupBackupsTable();
+    const res = await db.execute(
+      sql.raw(
+        `SELECT id, batch_id AS "batchId", executed_by AS "executedBy", total_scanned AS "totalScanned", groups_count AS "groupsCount", removed_count AS "removedCount", restored_at AS "restoredAt", created_at AS "createdAt" FROM "lead_dedup_backups" ORDER BY id DESC LIMIT 20`
+      )
+    );
+    return (res as any)?.rows || [];
+  }
+
+  return [...inMemoryDedupBackups]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map(({ snapshot: _snap, ...rest }) => rest);
+}
+
+export async function executeDbDuplicateCleanup(params?: {
+  executedBy?: string;
+  groupKeys?: string[];
+}) {
+  const executedBy = params?.executedBy || 'Agency Administrator';
+  const filterKeys =
+    Array.isArray(params?.groupKeys) && params!.groupKeys!.length > 0
+      ? new Set(params!.groupKeys!)
+      : null;
+
+  const batchId = `DEDUP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  if (isDbConfigured && db) {
+    await ensureLeadsYelpUrlColumn();
+    await ensureLeadDedupBackupsTable();
+
+    return await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+      const activeLeads = await fetchActiveLeadsWithEngagementCounts(tx);
+      const report = buildDuplicateAuditReport(activeLeads);
+      const targetGroups = filterKeys
+        ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
+        : report.confirmedDuplicateGroups;
+
+      if (targetGroups.length === 0) {
+        return {
+          success: true,
+          batchId: null,
+          totalLeadsScanned: report.totalLeadsScanned,
+          confirmedDuplicateGroupCount: 0,
+          consolidatedGroupsCount: 0,
+          removedCount: 0,
+          uniqueLeadsRetained: report.totalLeadsScanned,
+          possibleDuplicatesCount: report.possibleDuplicatesCount,
+          possibleDuplicatesForReview: report.possibleDuplicatesForReview,
+        };
+      }
+
+      const backupSnapshot: any = {
+        groups: [],
+      };
+      let totalRemoved = 0;
+
+      for (const group of targetGroups) {
+        const primaryId = Number(group.primaryLead.id);
+        const dupIds = group.duplicateLeads
+          .map((d) => Number(d.id))
+          .filter((id) => Number.isFinite(id) && id !== primaryId);
+        if (!Number.isFinite(primaryId) || dupIds.length === 0) continue;
+
+        const [primaryRow] = await tx
+          .select()
+          .from(schema.leads)
+          .where(eq(schema.leads.id, primaryId))
+          .limit(1);
+        if (!primaryRow || primaryRow.deletedAt) continue;
+
+        const dupRows = await tx
+          .select()
+          .from(schema.leads)
+          .where(inArray(schema.leads.id, dupIds));
+        if (dupRows.length === 0) continue;
+
+        const { mergeUpdates } = choosePrimaryAndMergePayload([primaryRow, ...dupRows]);
+
+        const groupBackup: any = {
+          groupKey: group.groupKey,
+          primaryBefore: primaryRow,
+          duplicatesBefore: dupRows,
+          reassignedChildren: [],
+          leadDetailsBackup: {
+            primaryBefore: null,
+            deletedDuplicates: [],
+            reassignedId: null,
+          },
+        };
+
+        // 1. Reassign or merge unique lead_details
+        const [primaryDetails] = await tx
+          .select()
+          .from(schema.leadDetails)
+          .where(eq(schema.leadDetails.leadId, primaryId))
+          .limit(1);
+        groupBackup.leadDetailsBackup.primaryBefore = primaryDetails || null;
+
+        for (const dupId of dupIds) {
+          const [dupDetails] = await tx
+            .select()
+            .from(schema.leadDetails)
+            .where(eq(schema.leadDetails.leadId, dupId))
+            .limit(1);
+          if (!dupDetails) continue;
+
+          if (!groupBackup.leadDetailsBackup.primaryBefore && !groupBackup.leadDetailsBackup.reassignedId) {
+            await tx
+              .update(schema.leadDetails)
+              .set({ leadId: primaryId, updatedAt: new Date() })
+              .where(eq(schema.leadDetails.id, dupDetails.id));
+            groupBackup.leadDetailsBackup.reassignedId = {
+              id: dupDetails.id,
+              originalLeadId: dupId,
+            };
+            groupBackup.leadDetailsBackup.primaryBefore = dupDetails;
+          } else {
+            groupBackup.leadDetailsBackup.deletedDuplicates.push(dupDetails);
+            const curPrimary = groupBackup.leadDetailsBackup.primaryBefore;
+            const detailPatch: any = {};
+            if (!isMeaningfulValue(curPrimary?.description) && isMeaningfulValue(dupDetails.description)) {
+              detailPatch.description = dupDetails.description;
+            }
+            if (!isMeaningfulValue(curPrimary?.businessHours) && isMeaningfulValue(dupDetails.businessHours)) {
+              detailPatch.businessHours = dupDetails.businessHours;
+            }
+            if (!curPrimary?.yearEstablished && dupDetails.yearEstablished) {
+              detailPatch.yearEstablished = dupDetails.yearEstablished;
+            }
+            if (!isMeaningfulValue(curPrimary?.employeeSize) && isMeaningfulValue(dupDetails.employeeSize)) {
+              detailPatch.employeeSize = dupDetails.employeeSize;
+            }
+            if (!isMeaningfulValue(curPrimary?.serviceArea) && isMeaningfulValue(dupDetails.serviceArea)) {
+              detailPatch.serviceArea = dupDetails.serviceArea;
+            }
+            if (isMeaningfulValue(dupDetails.notes)) {
+              if (!isMeaningfulValue(curPrimary?.notes)) {
+                detailPatch.notes = dupDetails.notes;
+              } else if (!String(curPrimary.notes).includes(String(dupDetails.notes))) {
+                detailPatch.notes = `${curPrimary.notes}\n---\n${dupDetails.notes}`;
+              }
+            }
+            if (Object.keys(detailPatch).length > 0 && curPrimary?.id) {
+              detailPatch.updatedAt = new Date();
+              await tx
+                .update(schema.leadDetails)
+                .set(detailPatch)
+                .where(eq(schema.leadDetails.id, curPrimary.id));
+            }
+            await tx.delete(schema.leadDetails).where(eq(schema.leadDetails.id, dupDetails.id));
+          }
+        }
+
+        // 2. Reassign all standard child tables to primaryId
+        for (const childDef of STANDARD_LEAD_CHILD_TABLES) {
+          for (const dupId of dupIds) {
+            const childRows = await tx
+              .select({ id: (childDef.table as any).id })
+              .from(childDef.table as any)
+              .where(eq((childDef.table as any).leadId, dupId));
+            const rowIds = childRows.map((r: any) => Number(r.id)).filter(Number.isFinite);
+            if (rowIds.length > 0) {
+              await tx
+                .update(childDef.table as any)
+                .set({ leadId: primaryId })
+                .where(inArray((childDef.table as any).id, rowIds));
+              groupBackup.reassignedChildren.push({
+                tableKey: childDef.key,
+                rowIds,
+                originalLeadId: dupId,
+              });
+            }
+          }
+        }
+
+        // 3. Soft-delete & archive consolidated duplicate leads FIRST (clears partial unique indexes before primary update)
+        const now = new Date();
+        await tx
+          .update(schema.leads)
+          .set({
+            deletedAt: now,
+            archivedAt: now,
+            leadStatus: 'Archived',
+            normalizedPhone: null,
+            normalizedDomain: null,
+            updatedAt: now,
+          })
+          .where(inArray(schema.leads.id, dupIds));
+
+        // 4. Apply non-destructive field merge & recomputed normalized dedup keys onto primary lead
+        const primaryUpdated = { ...primaryRow, ...mergeUpdates };
+        const primaryKeys = computeLeadDedupKeys(primaryUpdated);
+        await tx
+          .update(schema.leads)
+          .set({
+            ...mergeUpdates,
+            normalizedPhone: primaryKeys.normalizedPhone,
+            normalizedDomain: primaryKeys.normalizedDomain,
+            normalizedNameCity: primaryKeys.normalizedNameCity,
+            updatedAt: now,
+          })
+          .where(eq(schema.leads.id, primaryId));
+
+        totalRemoved += dupIds.length;
+        backupSnapshot.groups.push(groupBackup);
+      }
+
+      // 5. Persist reversible backup snapshot
+      await tx.execute(
+        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
+            VALUES (${batchId}, ${executedBy}, ${report.totalLeadsScanned}, ${backupSnapshot.groups.length}, ${totalRemoved}, ${JSON.stringify(backupSnapshot)}::jsonb)`
+      );
+
+      await tx.insert(schema.auditLogs).values({
+        action: 'leads.deduplication_cleanup',
+        resourceType: 'lead',
+        resourceId: batchId,
+        previousDataReference: { totalScanned: report.totalLeadsScanned, groups: backupSnapshot.groups.length },
+        newDataReference: { removedCount: totalRemoved, uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved },
+      });
+
+      return {
+        success: true,
+        batchId,
+        totalLeadsScanned: report.totalLeadsScanned,
+        confirmedDuplicateGroupCount: report.confirmedDuplicateGroupCount,
+        consolidatedGroupsCount: backupSnapshot.groups.length,
+        removedCount: totalRemoved,
+        uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved,
+        possibleDuplicatesCount: report.possibleDuplicatesCount,
+        possibleDuplicatesForReview: report.possibleDuplicatesForReview,
+      };
+    });
+  }
+
+  // In-memory transactional consolidation & backup
+  const report = await generateDbDuplicateReport();
+  const targetGroups = filterKeys
+    ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
+    : report.confirmedDuplicateGroups;
+
+  if (targetGroups.length === 0) {
+    return {
+      success: true,
+      batchId: null,
+      totalLeadsScanned: report.totalLeadsScanned,
+      confirmedDuplicateGroupCount: 0,
+      consolidatedGroupsCount: 0,
+      removedCount: 0,
+      uniqueLeadsRetained: report.totalLeadsScanned,
+      possibleDuplicatesCount: report.possibleDuplicatesCount,
+      possibleDuplicatesForReview: report.possibleDuplicatesForReview,
+    };
+  }
+
+  const backupGroups: any[] = [];
+  let totalRemoved = 0;
+
+  for (const group of targetGroups) {
+    const primaryMem = inMemoryLeads.find((l) => String(l.id) === String(group.primaryLead.id));
+    if (!primaryMem || primaryMem.deletedAt) continue;
+
+    const dupMems = group.duplicateLeads
+      .map((d) => inMemoryLeads.find((l) => String(l.id) === String(d.id)))
+      .filter((l): l is any => Boolean(l && !l.deletedAt && l.id !== primaryMem.id));
+    if (dupMems.length === 0) continue;
+
+    const primaryBefore = structuredCloneSafe(primaryMem);
+    const duplicatesBefore = dupMems.map((d) => structuredCloneSafe(d));
+    const movedActivities: Array<{ id: number; originalLeadId: number }> = [];
+    const movedClients: Array<{ id: number; originalLeadId: number }> = [];
+    const movedAiContent: Array<{ id: number; originalLeadId: number }> = [];
+    const movedSmsReadStates: Array<{ id: number; originalLeadId: number }> = [];
+
+    const { mergeUpdates } = choosePrimaryAndMergePayload([primaryMem, ...dupMems]);
+    Object.assign(primaryMem, mergeUpdates, { updatedAt: new Date() });
+
+    const mergeChildArray = (key: string) => {
+      if (!Array.isArray(primaryMem[key])) primaryMem[key] = [];
+      const seenIds = new Set(primaryMem[key].map((item: any) => String(item.id ?? JSON.stringify(item))));
+      for (const dup of dupMems) {
+        for (const item of dup[key] || []) {
+          const itemKey = String(item.id ?? JSON.stringify(item));
+          if (!seenIds.has(itemKey)) {
+            seenIds.add(itemKey);
+            primaryMem[key].push({ ...item, leadId: primaryMem.id });
+          }
+        }
+      }
+    };
+
+    for (const arrKey of ['notes', 'calls', 'emails', 'sms', 'tasks', 'audits', 'scores', 'statusHistory']) {
+      mergeChildArray(arrKey);
+    }
+
+    for (const dup of dupMems) {
+      for (const act of inMemoryActivities) {
+        if (act.leadId === dup.id) {
+          movedActivities.push({ id: act.id, originalLeadId: dup.id });
+          act.leadId = primaryMem.id;
+        }
+      }
+      for (const cli of inMemoryClients) {
+        if (cli.leadId === dup.id) {
+          movedClients.push({ id: cli.id, originalLeadId: dup.id });
+          cli.leadId = primaryMem.id;
+        }
+      }
+      for (const ai of inMemoryAiContent) {
+        if (ai.leadId === dup.id) {
+          movedAiContent.push({ id: ai.id, originalLeadId: dup.id });
+          ai.leadId = primaryMem.id;
+        }
+      }
+      for (const rs of inMemorySmsReadStates) {
+        if (rs.leadId === dup.id) {
+          movedSmsReadStates.push({ id: rs.id, originalLeadId: dup.id });
+          rs.leadId = primaryMem.id;
+        }
+      }
+
+      dup.deletedAt = new Date();
+      dup.archivedAt = new Date();
+      dup.leadStatus = 'Archived';
+      dup.updatedAt = new Date();
+      totalRemoved++;
+    }
+
+    backupGroups.push({
+      groupKey: group.groupKey,
+      primaryBefore,
+      duplicatesBefore,
+      movedActivities,
+      movedClients,
+      movedAiContent,
+      movedSmsReadStates,
+    });
+  }
+
+  inMemoryDedupBackups.push({
+    id: inMemoryDedupBackups.length + 1,
+    batchId,
+    executedBy,
+    totalScanned: report.totalLeadsScanned,
+    groupsCount: backupGroups.length,
+    removedCount: totalRemoved,
+    snapshot: { groups: backupGroups },
+    restoredAt: null,
+    createdAt: new Date(),
+  });
+
+  return {
+    success: true,
+    batchId,
+    totalLeadsScanned: report.totalLeadsScanned,
+    confirmedDuplicateGroupCount: report.confirmedDuplicateGroupCount,
+    consolidatedGroupsCount: backupGroups.length,
+    removedCount: totalRemoved,
+    uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved,
+    possibleDuplicatesCount: report.possibleDuplicatesCount,
+    possibleDuplicatesForReview: report.possibleDuplicatesForReview,
+  };
+}
+
+function structuredCloneSafe<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val));
+}
+
+export async function restoreDbDuplicateCleanup(batchId: string) {
+  if (!batchId) {
+    return { success: false, error: 'batchId is required' };
+  }
+
+  if (isDbConfigured && db) {
+    await ensureLeadDedupBackupsTable();
+
+    return await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+      const backupRes = await tx.execute(
+        sql`SELECT id, batch_id AS "batchId", snapshot, restored_at AS "restoredAt" FROM "lead_dedup_backups" WHERE batch_id = ${batchId} LIMIT 1`
+      );
+      const backupRow = (backupRes as any)?.rows?.[0];
+      if (!backupRow) {
+        return { success: false, status: 404, error: 'Backup batch not found' };
+      }
+      if (backupRow.restoredAt) {
+        return { success: false, status: 409, error: 'Backup batch has already been restored' };
+      }
+
+      const snapshot = backupRow.snapshot || { groups: [] };
+      let restoredLeadsCount = 0;
+
+      for (const group of snapshot.groups || []) {
+        const primaryBefore = group.primaryBefore;
+        if (primaryBefore?.id) {
+          await tx
+            .update(schema.leads)
+            .set({
+              contactName: primaryBefore.contactName,
+              phone: primaryBefore.phone,
+              phoneE164: primaryBefore.phoneE164,
+              email: primaryBefore.email,
+              website: primaryBefore.website,
+              yelpUrl: primaryBefore.yelpUrl,
+              address: primaryBefore.address,
+              city: primaryBefore.city,
+              stateRegion: primaryBefore.stateRegion,
+              postalCode: primaryBefore.postalCode,
+              googleMapsUrl: primaryBefore.googleMapsUrl,
+              googlePlaceId: primaryBefore.googlePlaceId,
+              ccbLicenseNumber: primaryBefore.ccbLicenseNumber,
+              opportunityAngle: primaryBefore.opportunityAngle,
+              recommendedService: primaryBefore.recommendedService,
+              leadStatus: primaryBefore.leadStatus,
+              leadScore: primaryBefore.leadScore,
+              isHotTarget: primaryBefore.isHotTarget,
+              doNotContact: primaryBefore.doNotContact,
+              firstConnectionAttempt: primaryBefore.firstConnectionAttempt
+                ? new Date(primaryBefore.firstConnectionAttempt)
+                : null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.leads.id, Number(primaryBefore.id)));
+        }
+
+        for (const dupBefore of group.duplicatesBefore || []) {
+          await tx
+            .update(schema.leads)
+            .set({
+              deletedAt: dupBefore.deletedAt ? new Date(dupBefore.deletedAt) : null,
+              archivedAt: dupBefore.archivedAt ? new Date(dupBefore.archivedAt) : null,
+              leadStatus: dupBefore.leadStatus,
+              normalizedPhone: null,
+              normalizedDomain: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.leads.id, Number(dupBefore.id)));
+          restoredLeadsCount++;
+        }
+
+        for (const childRef of group.reassignedChildren || []) {
+          const tableDef = STANDARD_LEAD_CHILD_TABLES.find((t) => t.key === childRef.tableKey);
+          if (!tableDef || !Array.isArray(childRef.rowIds) || childRef.rowIds.length === 0) continue;
+          await tx
+            .update(tableDef.table as any)
+            .set({ leadId: Number(childRef.originalLeadId) })
+            .where(inArray((tableDef.table as any).id, childRef.rowIds.map(Number)));
+        }
+
+        const ldBackup = group.leadDetailsBackup;
+        if (ldBackup?.reassignedId?.id) {
+          await tx
+            .update(schema.leadDetails)
+            .set({ leadId: Number(ldBackup.reassignedId.originalLeadId), updatedAt: new Date() })
+            .where(eq(schema.leadDetails.id, Number(ldBackup.reassignedId.id)));
+        } else if (ldBackup?.primaryBefore?.id) {
+          await tx
+            .update(schema.leadDetails)
+            .set({
+              description: ldBackup.primaryBefore.description,
+              businessHours: ldBackup.primaryBefore.businessHours,
+              yearEstablished: ldBackup.primaryBefore.yearEstablished,
+              employeeSize: ldBackup.primaryBefore.employeeSize,
+              serviceArea: ldBackup.primaryBefore.serviceArea,
+              notes: ldBackup.primaryBefore.notes,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.leadDetails.id, Number(ldBackup.primaryBefore.id)));
+        }
+
+        for (const delLd of ldBackup?.deletedDuplicates || []) {
+          await tx.insert(schema.leadDetails).values({
+            leadId: Number(delLd.leadId),
+            description: delLd.description,
+            businessHours: delLd.businessHours,
+            yearEstablished: delLd.yearEstablished,
+            employeeSize: delLd.employeeSize,
+            serviceArea: delLd.serviceArea,
+            websiteStatus: delLd.websiteStatus,
+            notes: delLd.notes,
+          });
+        }
+      }
+
+      await tx.execute(
+        sql`UPDATE "lead_dedup_backups" SET restored_at = now() WHERE batch_id = ${batchId}`
+      );
+
+      return {
+        success: true,
+        batchId,
+        restoredLeadsCount,
+      };
+    });
+  }
+
+  // In-memory restore
+  const backup = inMemoryDedupBackups.find((b) => b.batchId === batchId);
+  if (!backup) {
+    return { success: false, status: 404, error: 'Backup batch not found' };
+  }
+  if (backup.restoredAt) {
+    return { success: false, status: 409, error: 'Backup batch has already been restored' };
+  }
+
+  let restoredLeadsCount = 0;
+  for (const group of backup.snapshot?.groups || []) {
+    const pIdx = inMemoryLeads.findIndex((l) => String(l.id) === String(group.primaryBefore.id));
+    if (pIdx >= 0) {
+      inMemoryLeads[pIdx] = structuredCloneSafe(group.primaryBefore);
+    }
+    for (const dupBefore of group.duplicatesBefore || []) {
+      const dIdx = inMemoryLeads.findIndex((l) => String(l.id) === String(dupBefore.id));
+      if (dIdx >= 0) {
+        inMemoryLeads[dIdx] = structuredCloneSafe(dupBefore);
+        restoredLeadsCount++;
+      }
+    }
+    for (const actRef of group.movedActivities || []) {
+      const a = inMemoryActivities.find((x) => x.id === actRef.id);
+      if (a) a.leadId = actRef.originalLeadId;
+    }
+    for (const cliRef of group.movedClients || []) {
+      const c = inMemoryClients.find((x) => x.id === cliRef.id);
+      if (c) c.leadId = cliRef.originalLeadId;
+    }
+    for (const aiRef of group.movedAiContent || []) {
+      const ai = inMemoryAiContent.find((x) => x.id === aiRef.id);
+      if (ai) ai.leadId = aiRef.originalLeadId;
+    }
+    for (const rsRef of group.movedSmsReadStates || []) {
+      const rs = inMemorySmsReadStates.find((x) => x.id === rsRef.id);
+      if (rs) rs.leadId = rsRef.originalLeadId;
+    }
+  }
+
+  backup.restoredAt = new Date();
+  return {
+    success: true,
+    batchId,
+    restoredLeadsCount,
+  };
+}
+

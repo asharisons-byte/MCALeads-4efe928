@@ -55,7 +55,6 @@ import { getFollowUpTasks } from './services/callIntelligenceService';
 import { getAIApprovals, recalculateAndUpdateLeadScore } from './services/aiWorkforceService';
 import {
   getLeads,
-  saveLeads,
   clearAllLeads,
   addLead,
   updateLead,
@@ -646,12 +645,37 @@ export function App() {
   }
 
   // Lead CRUD handlers
-  const handleAddLead = async (newLead: Lead) => {
-    const saved = await addLead(newLead);
+  const handleAddLead = async (
+    newLead: Lead,
+    options?: { allowPossibleDuplicate?: boolean }
+  ) => {
+    const saved = await addLead(newLead, options);
     setLeads(await getLeads());
     setActivities(getActivities());
     setSelectedLead(saved);
     return saved;
+  };
+
+  const handleOpenExistingLead = async (leadRef: { id?: number | string; lead_id?: string }) => {
+    const match = leads.find(
+      (l) =>
+        (leadRef.lead_id && l.lead_id === leadRef.lead_id) ||
+        (leadRef.id !== undefined && String(l.id) === String(leadRef.id))
+    );
+    if (match) {
+      setCurrentTab('leads');
+      setSelectedLead(match);
+      return;
+    }
+    const fresh = await getLeads();
+    setLeads(fresh);
+    const found = fresh.find(
+      (l) =>
+        (leadRef.lead_id && l.lead_id === leadRef.lead_id) ||
+        (leadRef.id !== undefined && String(l.id) === String(leadRef.id))
+    );
+    setCurrentTab('leads');
+    if (found) setSelectedLead(found);
   };
 
   const handleUpdateLead = async (leadId: string, updates: Partial<Lead>) => {
@@ -1030,44 +1054,49 @@ export function App() {
     newLeads: Lead[],
     fileName: string,
     totalCount: number,
-    skipDuplicateCheck?: boolean
+    _skipDuplicateCheck?: boolean,
+    options?: { allowPossible?: boolean; allowPossibleRowIndices?: number[] }
   ) => {
+    let serverResult: any = {
+      insertedCount: 0,
+      validCount: 0,
+      skippedCount: totalCount,
+      mergedCount: 0,
+      duplicatesCount: totalCount,
+      failedCount: 0,
+      mergedLeads: [],
+      skippedDuplicates: [],
+    };
+
     try {
-      // Persist batch import to Neon / Cloud SQL PostgreSQL
-      const response = await fetch('/api/leads/batch-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rows: newLeads,
-          meta: {
-            fileName,
-            rowsCount: totalCount,
-            source: 'Excel / CSV Import Engine',
-          },
-          skipDuplicateCheck,
-        }),
-      });
+      if (newLeads.length > 0) {
+        const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      if (!response.ok) {
-        throw new Error(`Batch import failed with HTTP status ${response.status}`);
-      }
+        // Persist batch import to Neon / Cloud SQL PostgreSQL with strict global duplicate detection
+        const response = await fetch('/api/leads/batch-import', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            rows: newLeads,
+            meta: {
+              fileName,
+              rowsCount: totalCount,
+              source: 'Excel / CSV Import Engine',
+            },
+            allowPossible: Boolean(options?.allowPossible),
+            allowPossibleRowIndices: options?.allowPossibleRowIndices,
+          }),
+        });
 
-      const result = await response.json();
+        if (!response.ok) {
+          throw new Error(`Batch import failed with HTTP status ${response.status}`);
+        }
 
-      // Read confirmed inserted records returned by the server
-      let confirmedLeads: Lead[] = [];
-      if (result && Array.isArray(result.leads) && result.leads.length > 0) {
-        confirmedLeads = result.leads.map((record: any) => mapDbLeadToModel(record));
-      }
-
-      if (confirmedLeads.length > 0) {
-        const current = await getLeads();
-        const confirmedIds = new Set(confirmedLeads.map((l) => l.lead_id));
-        const remainingCurrent = current.filter((l) => !confirmedIds.has(l.lead_id));
-        const combined = [...confirmedLeads, ...remainingCurrent];
-
-        saveLeads(combined);
-        setLeads(combined);
+        serverResult = await response.json();
+        const freshLeads = await getLeads();
+        setLeads(freshLeads);
       }
 
       addImportHistory({
@@ -1075,11 +1104,17 @@ export function App() {
         file_name: fileName,
         imported_date: new Date().toLocaleDateString(),
         rows_count: totalCount,
-        valid_count: result.validCount !== undefined ? result.validCount : confirmedLeads.length,
-        duplicates_count: result.duplicatesCount !== undefined ? result.duplicatesCount : 0,
-        rejected_count: result.failedCount !== undefined ? result.failedCount : Math.max(0, totalCount - confirmedLeads.length),
+        valid_count: serverResult.validCount !== undefined ? serverResult.validCount : 0,
+        duplicates_count:
+          serverResult.duplicatesCount !== undefined
+            ? serverResult.duplicatesCount
+            : Math.max(0, totalCount - (serverResult.validCount || 0)),
+        rejected_count: serverResult.failedCount !== undefined ? serverResult.failedCount : 0,
         imported_by: 'Sophia (AI Sales Rep)',
-        status: result.failedCount > 0 && confirmedLeads.length === 0 ? 'Failed' : 'Completed',
+        status:
+          serverResult.failedCount > 0 && (serverResult.validCount || 0) === 0
+            ? 'Failed'
+            : 'Completed',
       });
     } catch (err) {
       console.error('[Batch Import Sync Error]:', err);
@@ -1098,6 +1133,7 @@ export function App() {
 
     setActivities(getActivities());
     setCurrentTab('leads');
+    return serverResult;
   };
 
   const handleClearAllLeads = async () => {
@@ -1482,6 +1518,11 @@ export function App() {
               onPageChange={setCurrentPage}
               onTriggerAIEnrichment={handleTriggerAIEnrichment}
               onClearAllLeads={handleClearAllLeads}
+              onRefreshData={async () => {
+                setLeads(await getLeads());
+                setActivities(getActivities());
+                refreshUnreadSms();
+              }}
               onOpenDialer={(lead) => {
                 setDialerLead(lead);
                 setDialerPhoneNumber(lead.phone || '');
@@ -1547,7 +1588,9 @@ export function App() {
       <AddLeadModal
         isOpen={addLeadModalOpen}
         onClose={() => setAddLeadModalOpen(false)}
+        existingLeads={leads}
         onAddLead={handleAddLead}
+        onOpenExistingLead={handleOpenExistingLead}
       />
 
       {/* Sophia AI Assistant Modal */}

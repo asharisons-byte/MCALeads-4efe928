@@ -1,0 +1,684 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import * as XLSX from 'xlsx';
+import {
+  __resetInMemoryTestState,
+  createDbLead,
+  updateDbLead,
+  LeadDuplicateConflictError,
+  getDbLeads,
+  getDbLeadById,
+  batchImportDbLeads,
+  bulkSaveNewDbLeads,
+  checkLeadDuplicate,
+  addDbLeadSms,
+  addDbLeadNote,
+  addDbLeadCall,
+  addDbLeadEmail,
+  addDbLeadTask,
+  getDbLeadSmsHistory,
+  getDbActivities,
+  generateDbDuplicateReport,
+  executeDbDuplicateCleanup,
+  restoreDbDuplicateCleanup,
+  listDbDuplicateBackups,
+} from '../src/db/repository.js';
+import {
+  normalizePhoneForDedup,
+  normalizeWebsiteForDedup,
+  extractGoogleMapsIdentity,
+  evaluateLeadDuplicatePair,
+  buildDuplicateAuditReport,
+  computeLeadDedupKeys,
+} from '../src/utils/leadDeduplication.js';
+import {
+  parseTextToRawData,
+  detectColumnMapping,
+  analyzeImportRows,
+  convertRowsToLeads,
+} from '../src/services/importService.js';
+import { app } from '../server.js';
+
+async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
+  return await new Promise((resolve) => {
+    const server = app.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+test('Scenario 6, 7, 8: Normalizers handle phone formats, area-code safety, websites, subdomains, and Google Maps IDs', () => {
+  // Phone normalization across formats
+  const p1 = normalizePhoneForDedup('(713) 641-6738');
+  const p2 = normalizePhoneForDedup('+1 713-641-6738');
+  const p3 = normalizePhoneForDedup('17136416738');
+  const p4 = normalizePhoneForDedup('713.641.6738');
+  const p5 = normalizePhoneForDedup('7136416738 x102');
+  const p6 = normalizePhoneForDedup('7.136416738E+09');
+  const pDiff = normalizePhoneForDedup('(713) 641-6739');
+
+  assert.equal(p1.valid, true);
+  assert.equal(p1.key, 'us:7136416738');
+  assert.equal(p2.key, p1.key);
+  assert.equal(p3.key, p1.key);
+  assert.equal(p4.key, p1.key);
+  assert.equal(p5.key, p1.key);
+  assert.equal(p6.key, p1.key);
+  assert.notEqual(pDiff.key, p1.key);
+
+  // Website normalization ignores http/https/www/trailing slash/tracking params, preserves subdomains & social paths
+  const w1 = normalizeWebsiteForDedup('http://www.acmeplumbing.com/');
+  const w2 = normalizeWebsiteForDedup('https://acmeplumbing.com/contact?utm_source=ig&fbclid=xyz');
+  const wShop = normalizeWebsiteForDedup('https://shop.acmeplumbing.com');
+  const wBlog = normalizeWebsiteForDedup('https://blog.acmeplumbing.com');
+  const wFb1 = normalizeWebsiteForDedup('https://www.facebook.com/acmeplumbing');
+  const wFb2 = normalizeWebsiteForDedup('https://facebook.com/othercontractor');
+
+  assert.equal(w1.identityKey, 'acmeplumbing.com');
+  assert.equal(w2.identityKey, 'acmeplumbing.com');
+  assert.notEqual(wShop.identityKey, wBlog.identityKey);
+  assert.notEqual(wFb1.identityKey, wFb2.identityKey);
+
+  // Google Maps identity matches real place_id/CID/ftid and ignores synthetic ?q= search fallback
+  const m1 = extractGoogleMapsIdentity(
+    'https://www.google.com/maps/search/?api=1&query=Acme&query_place_id=ChIJN1t_tDeuEmsRUsoyG83frY4'
+  );
+  const m2 = extractGoogleMapsIdentity(undefined, 'ChIJN1t_tDeuEmsRUsoyG83frY4');
+  const mSynth1 = extractGoogleMapsIdentity('https://maps.google.com/?q=Acme+Portland');
+  const mSynth2 = extractGoogleMapsIdentity('https://maps.google.com/?q=Acme+Portland');
+
+  assert.equal(m1.valid, true);
+  assert.equal(m1.profileKey, 'place_id:ChIJN1t_tDeuEmsRUsoyG83frY4');
+  assert.equal(m2.profileKey, m1.profileKey);
+  assert.equal(mSynth1.valid, false);
+  assert.equal(mSynth1.isSyntheticFallback, true);
+  assert.equal(mSynth2.valid, false);
+});
+
+test('Scenarios 1, 2, 3, 4, 5, 11: Repeated Excel/CSV/pasted imports, intra-batch duplicates, manual-vs-import cross-checks, and pagination global checks', async () => {
+  __resetInMemoryTestState();
+
+  // Seed a manually created lead first (Scenario 4)
+  const manual: any = await createDbLead({
+    lead_id: 'MANUAL-1001',
+    business_name: 'Cascade Summit Roofing',
+    phone: '(503) 555-0199',
+    website: 'https://cascadesummit.com',
+    address: '1420 SE Powell Blvd',
+    city: 'Portland',
+    state: 'OR',
+    postal_code: '97202',
+  });
+  assert.equal(manual.businessName, 'Cascade Summit Roofing');
+
+  // Seed >105 unique leads so Page 1 vs Page 2+ pagination boundary is exercised (Scenario 11)
+  const pagedBatch = Array.from({ length: 105 }, (_, i) => ({
+    business_name: `Unique Contractor ${i + 1}`,
+    phone: `(503) 400-${String(1000 + i).padStart(4, '0')}`,
+    website: `https://uniquecontractor${i + 1}.com`,
+    city: 'Portland',
+    state: 'OR',
+  }));
+  const pagedRes = await batchImportDbLeads(pagedBatch, { fileName: 'page_seed.csv' });
+  assert.equal(pagedRes.insertedCount, 105);
+
+  // Scenario 1: Excel workbook round-trip + repeated import
+  const ws = XLSX.utils.json_to_sheet([
+    {
+      'Business Name': 'Apex Pacific HVAC',
+      Phone: '713-641-6738',
+      Website: 'http://www.apexpacifichvac.com/',
+      City: 'Houston',
+      State: 'TX',
+    },
+    {
+      'Business Name': 'Cascade Summit Roofing LLC',
+      Phone: '5035550199',
+      Website: 'https://cascadesummit.com?utm_medium=cpc',
+      City: 'Portland',
+      State: 'OR',
+    },
+    // Duplicate of Page 1 lead (Unique Contractor 1)
+    {
+      'Business Name': 'Unique Contractor 1',
+      Phone: '1-503-400-1000',
+      Website: 'https://www.uniquecontractor1.com/',
+      City: 'Portland',
+      State: 'OR',
+    },
+  ]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Leads');
+  const xlsxRows = XLSX.utils.sheet_to_json<Record<string, any>>(wb.Sheets['Leads']);
+  const excelMappings = Object.keys(xlsxRows[0]).map((col) => {
+    const det = detectColumnMapping(col);
+    return { rawColumn: col, mappedField: det.field, confidence: det.confidence };
+  });
+
+  const existingDb = await getDbLeads({});
+  const analysis1 = analyzeImportRows(xlsxRows, existingDb, excelMappings);
+  assert.equal(analysis1.newRowIndices.length, 1); // Only Apex Pacific HVAC is new
+  assert.equal(analysis1.confirmedDuplicates.length, 2); // Cascade Summit + Unique Contractor 1
+
+  const leadsToImport1 = convertRowsToLeads(
+    xlsxRows.filter((_, idx) => analysis1.newRowIndices.includes(idx)),
+    excelMappings
+  );
+  const excelImport1 = await batchImportDbLeads(leadsToImport1, { fileName: 'leads.xlsx' });
+  assert.equal(excelImport1.insertedCount, 1);
+
+  // Re-import the exact same Excel rows directly at repository layer -> 0 inserted, 3 skipped
+  const excelImportRepeat = await batchImportDbLeads(
+    convertRowsToLeads(xlsxRows, excelMappings),
+    { fileName: 'leads_repeat.xlsx' }
+  );
+  assert.equal(excelImportRepeat.insertedCount, 0);
+  assert.equal(excelImportRepeat.duplicatesCount, 3);
+
+  // Scenario 2 & 3: Repeated CSV / pasted lead list with intra-batch duplicates
+  const pastedCsv = [
+    'Business Name,Phone,Website,City,State',
+    'Northwind Solar LLC,(541) 555-7700,https://northwindsolar.io,Bend,OR',
+    'Northwind Solar,541.555.7700,http://www.northwindsolar.io/,Bend,OR', // intra-batch dup!
+    'Apex Pacific HVAC,(713) 641-6738 x204,https://apexpacifichvac.com,Houston,TX', // already in DB!
+  ].join('\n');
+  const { headers: pasteHeaders, rows: pasteRows } = parseTextToRawData(pastedCsv);
+  const pasteMappings = pasteHeaders.map((col) => {
+    const det = detectColumnMapping(col);
+    return { rawColumn: col, mappedField: det.field, confidence: det.confidence };
+  });
+  const pasteAnalysis = analyzeImportRows(pasteRows, await getDbLeads({}), pasteMappings);
+  assert.equal(pasteAnalysis.newRowIndices.length, 1);
+  assert.equal(pasteAnalysis.confirmedDuplicates.length, 2);
+  assert.equal(pasteAnalysis.confirmedDuplicates.some((d) => d.isIntraBatch), true);
+
+  // Even without UI pre-filtering, backend batchImportDbLeads blocks intra-batch & DB duplicates
+  const pasteServerRes = await batchImportDbLeads(
+    convertRowsToLeads(pasteRows, pasteMappings),
+    { fileName: 'pasted.csv' }
+  );
+  assert.equal(pasteServerRes.insertedCount, 1);
+  assert.equal(pasteServerRes.duplicatesCount, 2);
+
+  // Scenario 5: Manually creating a lead that was already imported is blocked with existing Serial No.
+  const manualDupAttempt: any = await createDbLead({
+    lead_id: 'MANUAL-DUP-999',
+    business_name: 'Northwind Solar Inc',
+    phone: '15415557700',
+    website: 'https://northwindsolar.io/about',
+  });
+  assert.equal(manualDupAttempt._duplicate, true);
+  assert.equal(manualDupAttempt.classification, 'confirmed');
+  assert.ok(manualDupAttempt.serialNo);
+});
+
+test('Scenarios 9 & 10: Similar names at different street addresses are preserved, and distinct businesses sharing a phone are flagged as Possible Duplicates without auto-deletion', async () => {
+  __resetInMemoryTestState();
+
+  // Scenario 9: Similar names at different street addresses
+  const branchA: any = await createDbLead({
+    lead_id: 'BRANCH-A',
+    business_name: 'Acme Plumbing',
+    address: '100 Main Street',
+    city: 'Portland',
+    state: 'OR',
+    postal_code: '97201',
+    phone: '(503) 555-1001',
+  });
+  const branchB: any = await createDbLead({
+    lead_id: 'BRANCH-B',
+    business_name: 'Acme Plumbing',
+    address: '900 Oak Avenue',
+    city: 'Portland',
+    state: 'OR',
+    postal_code: '97205',
+    phone: '(503) 555-1002',
+  });
+  assert.equal(branchA._duplicate, undefined);
+  assert.equal(branchB._duplicate, undefined);
+
+  // Scenario 10: Two clearly different businesses sharing a phone number
+  await createDbLead({
+    lead_id: 'SHARED-PHONE-1',
+    business_name: 'Alpha Electric Services',
+    phone: '(503) 555-8888',
+    city: 'Eugene',
+    state: 'OR',
+  });
+
+  // Attempting manual creation without allowPossibleDuplicate -> flagged as 'possible'
+  const possibleAttempt: any = await createDbLead({
+    lead_id: 'SHARED-PHONE-2',
+    business_name: 'Zeta Gourmet Catering',
+    phone: '503.555.8888',
+    city: 'Eugene',
+    state: 'OR',
+  });
+  assert.equal(possibleAttempt._duplicate, true);
+  assert.equal(possibleAttempt.classification, 'possible');
+
+  // If user explicitly confirms it is a distinct business, both exist and cleanup MUST NOT delete either
+  const allowedDistinct: any = await createDbLead(
+    {
+      lead_id: 'SHARED-PHONE-2',
+      business_name: 'Zeta Gourmet Catering',
+      phone: '503.555.8888',
+      city: 'Eugene',
+      state: 'OR',
+    },
+    undefined,
+    { allowPossibleDuplicate: true }
+  );
+  assert.equal(allowedDistinct._duplicate, undefined);
+
+  const report = await generateDbDuplicateReport();
+  assert.equal(report.confirmedDuplicateGroupCount, 0);
+  assert.equal(report.possibleDuplicatesCount, 1);
+
+  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-suite' });
+  assert.equal(cleanupRes.removedCount, 0);
+  const allAfter = await getDbLeads({});
+  assert.equal(allAfter.length, 4); // Branch A, Branch B, Alpha Electric, Zeta Catering all preserved
+});
+
+test('Scenarios 12 & 13: Cleanup keeps unique leads untouched, preserves SMS/notes/calls/emails/activities/tasks on primary record, and supports full rollback restore', async () => {
+  __resetInMemoryTestState();
+
+  // Unique lead that must remain untouched
+  await createDbLead({
+    lead_id: 'UNIQUE-KEEP-1',
+    business_name: 'Evergreen Masonry',
+    phone: '(503) 555-3333',
+    website: 'https://evergreenmasonry.com',
+  });
+
+  // Create two duplicate rows directly via bulk/legacy shape or force two confirmed duplicates
+  // We construct a confirmed duplicate pair in-memory by inserting one via createDbLead and one via allowPossible?
+  // Wait: confirmed duplicates are blocked on insert, so let's insert a lead with only name, then a second with matching phone+name? No, createDbLead blocks that too!
+  // Let's seed two pre-existing historical rows directly using repository's inMemoryLeads via bulk? No, bulk blocks too!
+  // Let's test buildDuplicateAuditReport + historical DB consolidation by inserting one with phone only ("Rowan Alterations")
+  // and one with different initial phone that later shares normalized website, OR using inMemoryLeads via createDbLead + mutating the 2nd row to simulate pre-existing legacy duplicates in Neon.
+  const primary: any = await createDbLead({
+    lead_id: 'HIST-PRIMARY',
+    business_name: 'Rowan Alterations',
+    phone: '(503) 555-9000',
+    email: '',
+    website: '',
+    pipeline_stage: 'New Lead',
+  });
+  const dupRow: any = await createDbLead({
+    lead_id: 'HIST-DUP',
+    business_name: 'Rowan Alterations LLC',
+    phone: '(503) 555-9001',
+    email: 'owner@rowanalterations.com',
+    website: 'https://rowanalterations.com',
+    address: '450 Burnside St',
+    city: 'Portland',
+    state: 'OR',
+    postal_code: '97209',
+    pipeline_stage: 'Contacted',
+  });
+  // Simulate pre-existing legacy duplicate phone in database before deduplication rules were added
+  const liveDup = await getDbLeadById('HIST-DUP');
+  assert.ok(liveDup);
+  liveDup.phone = '+1 503-555-9000';
+  liveDup.phoneE164 = '+15035559000';
+
+  // Attach SMS, Note, Call, Email, Task, and Activity to HIST-DUP (the secondary or whichever gets consolidated)
+  await addDbLeadSms('HIST-DUP', {
+    phone: '+15035559000',
+    message: 'Hi Rowan Alterations, following up!',
+    direction: 'Outbound',
+    status: 'SENT',
+    externalMessageId: 'sms_hist_1',
+  });
+  await addDbLeadNote('HIST-DUP', {
+    content: 'Owner prefers afternoon callbacks.',
+    activityType: 'Note',
+    author: 'Tester',
+  });
+  await addDbLeadCall('HIST-DUP', {
+    phone: '+15035559000',
+    outcome: 'Voicemail',
+    durationSeconds: 32,
+  });
+  await addDbLeadEmail('HIST-DUP', {
+    to: 'owner@rowanalterations.com',
+    subject: 'Website Demo',
+    body: 'Here is your demo.',
+  });
+  await addDbLeadTask('HIST-DUP', {
+    title: 'Follow up Friday',
+    priority: 'High',
+  });
+
+  // Also attach an SMS on primary so both histories combine
+  await addDbLeadSms('HIST-PRIMARY', {
+    phone: '+15035559000',
+    message: 'Initial intro text',
+    direction: 'Outbound',
+    status: 'SENT',
+    externalMessageId: 'sms_hist_2',
+  });
+
+  // Dry-run report detects 1 confirmed duplicate group
+  const dryRun = await generateDbDuplicateReport();
+  assert.equal(dryRun.totalLeadsScanned, 3);
+  assert.equal(dryRun.confirmedDuplicateGroupCount, 1);
+  assert.equal(dryRun.totalDuplicateRecordsToRemove, 1);
+
+  const retainedId = dryRun.confirmedDuplicateGroups[0].primaryLead.leadId;
+  const removedId = dryRun.confirmedDuplicateGroups[0].duplicateLeads[0].leadId;
+
+  // Execute reversible cleanup
+  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'admin@mca.test' });
+  assert.equal(cleanup.success, true);
+  assert.equal(cleanup.removedCount, 1);
+  assert.ok(cleanup.batchId);
+
+  const activeAfter = await getDbLeads({});
+  assert.equal(activeAfter.length, 2); // Unique + 1 consolidated Rowan Alterations
+  assert.ok(activeAfter.some((l) => l.leadId === 'UNIQUE-KEEP-1'));
+
+  const retainedLead = await getDbLeadById(retainedId);
+  assert.ok(retainedLead);
+  assert.equal(retainedLead?.email, 'owner@rowanalterations.com');
+  assert.equal(retainedLead?.website, 'https://rowanalterations.com');
+  assert.equal(retainedLead?.leadStatus, 'Contacted'); // Never downgraded from Contacted to New Lead
+  assert.equal((retainedLead?.sms || []).length, 2);
+  assert.equal((retainedLead?.notes || []).length, 1);
+  assert.equal((retainedLead?.calls || []).length, 1);
+  assert.equal((retainedLead?.emails || []).length, 1);
+  assert.equal((retainedLead?.tasks || []).length, 1);
+  const retainedActivities = await getDbActivities(retainedLead!.id);
+  assert.ok(retainedActivities.length >= 1);
+
+  const backups = await listDbDuplicateBackups();
+  assert.equal(backups.length, 1);
+  assert.equal(backups[0].batchId, cleanup.batchId);
+
+  // Restore backup batch -> all 3 leads restored, removed lead un-archived
+  const restored: any = await restoreDbDuplicateCleanup(cleanup.batchId!);
+  assert.equal(restored.success, true);
+  assert.equal(restored.restoredLeadsCount, 1);
+
+  const activeRestored = await getDbLeads({});
+  assert.equal(activeRestored.length, 3);
+  const restoredDup = await getDbLeadById(removedId);
+  assert.ok(restoredDup);
+  assert.equal(restoredDup?.deletedAt, null);
+});
+
+test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipDuplicateCheck bypass), /api/leads/bulk, and auth guard on /api/leads/duplicates/*', async () => {
+  __resetInMemoryTestState();
+  const { server, baseUrl } = await startTestServer();
+
+  try {
+    // 1. Batch import creates 1 unique lead and blocks repeat even if skipDuplicateCheck=true is sent
+    const import1Res = await fetch(`${baseUrl}/api/leads/batch-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rows: [
+          {
+            business_name: 'Summit Roofers',
+            phone: '(503) 555-4411',
+            website: 'https://summitroofers.com',
+          },
+        ],
+        meta: { fileName: 'http_test.csv' },
+      }),
+    });
+    assert.equal(import1Res.status, 200);
+    const import1Data = await import1Res.json();
+    assert.equal(import1Data.insertedCount, 1);
+
+    const import2Res = await fetch(`${baseUrl}/api/leads/batch-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rows: [
+          {
+            business_name: 'Summit Roofers LLC',
+            phone: '+1 503-555-4411',
+            website: 'http://www.summitroofers.com/?utm_source=test',
+          },
+        ],
+        meta: { fileName: 'http_test_repeat.csv' },
+        skipDuplicateCheck: true, // MUST BE IGNORED
+      }),
+    });
+    assert.equal(import2Res.status, 200);
+    const import2Data = await import2Res.json();
+    assert.equal(import2Data.insertedCount, 0);
+    assert.equal(import2Data.duplicatesCount, 1);
+
+    // 2. /api/leads/check-duplicate detects normalized match and returns serialNo
+    const chkRes = await fetch(`${baseUrl}/api/leads/check-duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessName: 'Summit Roofers',
+        phone: '503.555.4411',
+      }),
+    });
+    assert.equal(chkRes.status, 200);
+    const chkData = await chkRes.json();
+    assert.equal(chkData.isDuplicate, true);
+    assert.equal(chkData.classification, 'confirmed');
+    assert.ok(chkData.serialNo);
+
+    // 3. /api/leads/bulk cannot insert duplicates
+    const bulkRes = await fetch(`${baseUrl}/api/leads/bulk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leads: [
+          { business_name: 'Summit Roofers', phone: '5035554411' },
+          { business_name: 'Fresh Paint Pros', phone: '(503) 555-7722' },
+        ],
+      }),
+    });
+    assert.equal(bulkRes.status, 200);
+    const bulkData = await bulkRes.json();
+    assert.equal(bulkData.insertedCount, 1);
+    assert.equal(bulkData.duplicatesCount, 1);
+
+    // 4. Duplicate report/cleanup/restore endpoints require authentication
+    const unauthReport = await fetch(`${baseUrl}/api/leads/duplicates/report`);
+    assert.equal(unauthReport.status, 401);
+    const unauthCleanup = await fetch(`${baseUrl}/api/leads/duplicates/cleanup`, { method: 'POST' });
+    assert.equal(unauthCleanup.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('6th Sense historical cleanup (3 records -> 1), missing-state same-city detection, normalized keys, and updateDbLead duplicate guard', async () => {
+  __resetInMemoryTestState();
+
+  // Seed 3 historical records simulating 6th Sense (IDs 48722, 48726, 48728)
+  await createDbLead({
+    lead_id: '48722',
+    business_name: '6th Sense',
+    city: 'Houston',
+    phone: '(713) 498-0001', // temporarily distinct to simulate legacy un-deduped rows
+    pipeline_stage: 'New Lead',
+  });
+  await createDbLead({
+    lead_id: '48726',
+    business_name: '6th Sense',
+    city: 'Houston',
+    state: 'TX',
+    phone: '(713) 498-0002',
+    email: 'hello@6thsensehouston.com',
+    pipeline_stage: 'New Lead',
+  });
+  await createDbLead({
+    lead_id: '48728',
+    business_name: '6th Sense LLC',
+    city: 'Houston',
+    phone: '(713) 498-0003',
+    website: 'https://www.6thsensehouston.com/?utm_source=import',
+    pipeline_stage: 'Contacted',
+  });
+
+  // Mutate to exact conflicting legacy phone 7134980033 as reported in Neon
+  for (const [id, phoneVal] of [
+    ['48722', '7134980033'],
+    ['48726', '(713) 498-0033'],
+    ['48728', '+1 713-498-0033'],
+  ] as const) {
+    const rec = await getDbLeadById(id);
+    assert.ok(rec);
+    rec.phone = phoneVal;
+    rec.phoneE164 = '+17134980033';
+  }
+
+  await addDbLeadSms('48722', {
+    phone: '+17134980033',
+    message: 'Hi, is this 6th Sense?',
+    direction: 'Outbound',
+    status: 'SENT',
+    externalMessageId: 'sms_6thsense_1',
+  });
+  await addDbLeadNote('48726', {
+    content: 'Verified Houston owner number.',
+    activityType: 'Note',
+    author: 'System',
+  });
+
+  const report = await generateDbDuplicateReport();
+  assert.equal(report.confirmedDuplicateGroupCount, 1);
+  assert.equal(report.totalDuplicateRecordsToRemove, 2);
+
+  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'system-auto-dedup' });
+  assert.equal(cleanup.removedCount, 2);
+  assert.equal(cleanup.uniqueLeadsRetained, 1);
+
+  const remaining = await getDbLeads({});
+  assert.equal(remaining.length, 1);
+  const kept = remaining[0];
+  assert.equal(kept.email, 'hello@6thsensehouston.com');
+  assert.equal(kept.website, 'https://www.6thsensehouston.com/?utm_source=import');
+  assert.equal(kept.leadStatus, 'Contacted');
+  assert.equal((kept.sms || []).length, 1);
+  assert.equal((kept.notes || []).length, 1);
+
+  const keys = computeLeadDedupKeys(kept);
+  assert.equal(keys.normalizedPhone, 'us:7134980033');
+  assert.equal(keys.normalizedDomain, '6thsensehouston.com');
+  assert.equal(keys.normalizedNameCity, '6th sense|houston');
+
+  // Same business name + same city WITHOUT state -> caught as possible duplicate
+  const sameNameCityCheck = await checkLeadDuplicate({
+    businessName: '6th Sense',
+    city: 'Houston',
+  });
+  assert.equal(sameNameCityCheck.isDuplicate, true);
+  assert.equal(sameNameCityCheck.classification, 'possible');
+
+  // updateDbLead blocks editing another lead's phone/website to collide with 6th Sense
+  const secondLead: any = await createDbLead({
+    lead_id: 'OTHER-BIZ-1',
+    business_name: 'Other Houston Builder',
+    city: 'Houston',
+    phone: '(713) 555-9999',
+  });
+  await assert.rejects(
+    () => updateDbLead(secondLead.id, { phone: '713-498-0033' }),
+    (err: any) => err instanceof LeadDuplicateConflictError && err.statusCode === 409
+  );
+});
+
+test('Simultaneous concurrent requests prevent race-condition duplicates and batchImport reports exact Imported / Skipped / Merged counts', async () => {
+  __resetInMemoryTestState();
+  const { server, baseUrl } = await startTestServer();
+
+  try {
+    // 1. Fire 6 simultaneous createDbLead calls + 3 simultaneous batch-import HTTP calls for the same business
+    const parallelCreates = Array.from({ length: 6 }, (_, i) =>
+      createDbLead({
+        lead_id: `RACE-C-${i}`,
+        business_name: 'Concurrent Plumbing LLC',
+        phone: '(503) 555-3131',
+        website: 'https://concurrentplumbing.com',
+        city: 'Portland',
+        state: 'OR',
+      })
+    );
+    const parallelImports = Array.from({ length: 3 }, (_, i) =>
+      fetch(`${baseUrl}/api/leads/batch-import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: [
+            {
+              business_name: 'Concurrent Plumbing',
+              phone: '+1 503-555-3131',
+              website: `http://www.concurrentplumbing.com/?utm_campaign=race${i}`,
+              city: 'Portland',
+            },
+          ],
+          meta: { fileName: `race_${i}.csv` },
+        }),
+      }).then((r) => r.json())
+    );
+
+    await Promise.all([...parallelCreates, ...parallelImports]);
+    const allAfterRace = await getDbLeads({});
+    assert.equal(allAfterRace.length, 1);
+    assert.equal(allAfterRace[0].normalizedPhone, 'us:5035553131');
+    assert.equal(allAfterRace[0].normalizedDomain, 'concurrentplumbing.com');
+
+    // 2. Non-destructive enrichment & exact Imported / Skipped / Merged breakdown
+    await createDbLead({
+      lead_id: 'ENRICH-BASE',
+      business_name: 'Horizon Solar',
+      phone: '(503) 555-6100',
+      city: 'Bend',
+      state: 'OR',
+    });
+
+    const mixedRes = await fetch(`${baseUrl}/api/leads/batch-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rows: [
+          {
+            business_name: 'Horizon Solar LLC',
+            phone: '5035556100',
+            email: 'owner@horizonsolar.com',
+            website: 'https://horizonsolar.com',
+          },
+          {
+            business_name: 'Horizon Solar',
+            phone: '+1 (503) 555-6100',
+          },
+          {
+            business_name: 'Fresh Crest Builders',
+            phone: '(503) 555-6200',
+            city: 'Salem',
+          },
+        ],
+        meta: { fileName: 'mixed_enrichment.csv' },
+      }),
+    });
+    assert.equal(mixedRes.status, 200);
+    const mixedData = await mixedRes.json();
+    assert.equal(mixedData.insertedCount, 1); // Fresh Crest Builders
+    assert.equal(mixedData.mergedCount, 1); // Horizon Solar enriched with email + website
+    assert.equal(mixedData.skippedCount, 1); // Second Horizon Solar row skipped cleanly
+    assert.equal(mixedData.mergedLeads.length, 1);
+    assert.equal(mixedData.skippedDuplicates.length, 1);
+
+    const enrichedLead = await getDbLeadById('ENRICH-BASE');
+    assert.equal(enrichedLead?.email, 'owner@horizonsolar.com');
+    assert.equal(enrichedLead?.website, 'https://horizonsolar.com');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

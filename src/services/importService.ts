@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from './scoringService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
+import { findDuplicateMatches, DuplicateClassification } from '../utils/leadDeduplication.js';
 
 export interface ColumnMapping {
   rawColumn: string;
@@ -10,9 +11,14 @@ export interface ColumnMapping {
 }
 
 export interface DuplicateDetectionResult {
+  rowIndex: number;
   existingLead: Lead;
+  serialNo: string;
+  isIntraBatch?: boolean;
+  classification: 'confirmed' | 'possible';
   incomingRow: Record<string, any>;
   matchReason: string;
+  matchedFields: string[];
   similarity: number;
   action: 'keep_both' | 'merge' | 'ignore';
 }
@@ -20,6 +26,9 @@ export interface DuplicateDetectionResult {
 export interface ImportPreviewResult {
   totalRows: number;
   validRows: number;
+  newRowIndices: number[];
+  confirmedDuplicates: DuplicateDetectionResult[];
+  possibleDuplicates: DuplicateDetectionResult[];
   potentialDuplicates: DuplicateDetectionResult[];
   missingContactCount: number;
   missingWebsiteCount: number;
@@ -454,21 +463,37 @@ export function analyzeImportRows(
   let missingWebsiteCount = 0;
   let missingGmbCount = 0;
   let fatalErrorCount = 0;
-  let validRows = 0;
 
-  const duplicates: DuplicateDetectionResult[] = [];
+  const confirmedDuplicates: DuplicateDetectionResult[] = [];
+  const possibleDuplicates: DuplicateDetectionResult[] = [];
+  const newRowIndices: number[] = [];
 
-  // Map each row to inspect
+  const findCol = (field: keyof Lead) =>
+    mappings.find((m) => m.mappedField === field)?.rawColumn;
+
+  const businessNameCol = findCol('business_name');
+  const phoneCol = findCol('phone');
+  const emailCol = findCol('email');
+  const websiteCol = findCol('website');
+  const addressCol = findCol('address');
+  const cityCol = findCol('city');
+  const stateCol = findCol('state');
+  const postalCol = findCol('postal_code');
+  const mapsCol = findCol('google_maps_url');
+  const placeIdCol = findCol('google_place_id');
+  const leadIdCol = findCol('lead_id');
+  const ccbCol = findCol('ccb_license_number');
+
+  // Seed with ALL existing DB leads, then append accepted rows to catch intra-batch duplicates
+  const sessionPool: any[] = [...(existingLeads || [])];
+
   rows.forEach((row, idx) => {
-    const businessNameCol = mappings.find((m) => m.mappedField === 'business_name')?.rawColumn;
-    const phoneCol = mappings.find((m) => m.mappedField === 'phone')?.rawColumn;
-    const emailCol = mappings.find((m) => m.mappedField === 'email')?.rawColumn;
-    const websiteCol = mappings.find((m) => m.mappedField === 'website')?.rawColumn;
-
-    const bName = businessNameCol ? String(row[businessNameCol] || '').trim() : '';
-    const phone = phoneCol ? String(row[phoneCol] || '').trim() : '';
-    const email = emailCol ? String(row[emailCol] || '').trim() : '';
-    const website = websiteCol ? String(row[websiteCol] || '').trim() : '';
+    const bName = businessNameCol
+      ? String(row[businessNameCol] || '').trim()
+      : String(row.business_name || row['Business Name'] || row.businessName || '').trim();
+    const phone = phoneCol ? String(row[phoneCol] || '').trim() : String(row.phone || row.Phone || '').trim();
+    const email = emailCol ? String(row[emailCol] || '').trim() : String(row.email || row.Email || '').trim();
+    const website = websiteCol ? String(row[websiteCol] || '').trim() : String(row.website || row.Website || '').trim();
 
     if (!bName) {
       fatalErrorCount++;
@@ -483,37 +508,76 @@ export function analyzeImportRows(
       missingWebsiteCount++;
     }
 
-    // Check duplicate against existing CRM leads
-    for (const existing of existingLeads) {
-      const nameSim = stringSimilarity(existing.business_name, bName);
-      const isExactPhone = phone && existing.phone && phone.replace(/\D/g, '') === existing.phone.replace(/\D/g, '');
-      const isExactEmail = email && existing.email && email.toLowerCase() === existing.email.toLowerCase();
-      const isExactWebsite = website && existing.website && website.toLowerCase().replace(/^https?:\/\//, '') === existing.website.toLowerCase().replace(/^https?:\/\//, '');
+    const candidateObj = {
+      business_name: bName,
+      phone,
+      email,
+      website,
+      address: addressCol ? row[addressCol] : row.address || row.Address,
+      city: cityCol ? row[cityCol] : row.city || row.City,
+      state: stateCol ? row[stateCol] : row.state || row.State,
+      postal_code: postalCol ? row[postalCol] : row.postal_code || row.zip || row.ZIP,
+      google_maps_url: mapsCol ? row[mapsCol] : row.google_maps_url || row.gmbMapsUrl,
+      google_place_id: placeIdCol ? row[placeIdCol] : row.google_place_id || row.place_id,
+      lead_id: leadIdCol ? row[leadIdCol] : row.lead_id,
+      ccb_license_number: ccbCol ? row[ccbCol] : row.ccb_license_number || row.licenseNumber,
+    };
 
-      if (isExactPhone || isExactEmail || isExactWebsite || nameSim > 0.72) {
-        let reason = 'Possible Duplicate (Fuzzy Name Match)';
-        if (isExactPhone) reason = 'Exact Phone Match';
-        else if (isExactEmail) reason = 'Exact Email Match';
-        else if (isExactWebsite) reason = 'Exact Domain Match';
-
-        duplicates.push({
-          existingLead: existing,
-          incomingRow: row,
-          matchReason: reason,
-          similarity: Math.round(nameSim * 100),
-          action: 'keep_both',
-        });
-        break;
-      }
+    const dupSummary = findDuplicateMatches(candidateObj, sessionPool);
+    if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
+      const m = dupSummary.confirmedMatch;
+      const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
+      confirmedDuplicates.push({
+        rowIndex: idx,
+        existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
+        serialNo: m.serialNo,
+        isIntraBatch: isIntra,
+        classification: 'confirmed',
+        incomingRow: row,
+        matchReason: isIntra ? `Intra-Batch Duplicate: ${m.reason}` : m.reason,
+        matchedFields: m.matchedFields,
+        similarity: m.confidence,
+        action: 'ignore',
+      });
+      return;
     }
 
-    validRows++;
+    if (dupSummary.hasPossibleDuplicate && dupSummary.possibleMatches.length > 0) {
+      const m = dupSummary.possibleMatches[0];
+      const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
+      possibleDuplicates.push({
+        rowIndex: idx,
+        existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
+        serialNo: m.serialNo,
+        isIntraBatch: isIntra,
+        classification: 'possible',
+        incomingRow: row,
+        matchReason: isIntra ? `Intra-Batch Possible Match: ${m.reason}` : m.reason,
+        matchedFields: m.matchedFields,
+        similarity: m.confidence,
+        action: 'ignore',
+      });
+      return;
+    }
+
+    newRowIndices.push(idx);
+    sessionPool.push({
+      ...candidateObj,
+      id: `BatchRow-${idx + 1}`,
+      lead_id: candidateObj.lead_id || `BatchRow-${idx + 1}`,
+      _isSessionRow: true,
+    });
   });
+
+  const potentialDuplicates = [...confirmedDuplicates, ...possibleDuplicates];
 
   return {
     totalRows: rows.length,
-    validRows: Math.max(0, validRows - duplicates.length),
-    potentialDuplicates: duplicates,
+    validRows: newRowIndices.length,
+    newRowIndices,
+    confirmedDuplicates,
+    possibleDuplicates,
+    potentialDuplicates,
     missingContactCount,
     missingWebsiteCount,
     missingGmbCount,
@@ -684,6 +748,8 @@ export function convertRowsToLeads(
       gmb_review_count: gmbReviews !== undefined ? gmbReviews : 0,
       gmb_url: leadPartial.gmb_url || mapsUrl,
       google_maps_url: mapsUrl,
+      google_place_id: leadPartial.google_place_id || row['google_place_id'] || row['place_id'] || row['placeId'] || undefined,
+      ccb_license_number: leadPartial.ccb_license_number || row['licenseNumber'] || row['ccb_license_number'] || undefined,
       website_status: gaps.includes('No Website') ? 'No Website' : gaps.includes('Slow / Unreachable Server') ? 'Slow / Unreachable Server' : 'Active',
       pagespeed_score: pageSpeed,
       google_ads_status: googleAds as any,

@@ -274,7 +274,117 @@ export async function clearAllLeads(): Promise<void> {
   }
 }
 
-export async function addLead(lead: Lead): Promise<Lead> {
+export interface LeadDuplicateError extends Error {
+  duplicate?: boolean;
+  classification?: 'confirmed' | 'possible';
+  matchReason?: string;
+  matchedFields?: string[];
+  serialNo?: string | null;
+  existingLead?: {
+    id?: number | string;
+    lead_id?: string;
+    leadId?: string;
+    business_name?: string;
+    businessName?: string;
+    phone?: string;
+    website?: string;
+    pipeline_stage?: string;
+    status?: string;
+  } | null;
+  possibleMatches?: any[];
+}
+
+export async function checkLeadDuplicateRemote(candidate: Partial<Lead> & { excludeId?: string | number }) {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch('/api/leads/check-duplicate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      leadId: candidate.lead_id,
+      ccbLicenseNumber: candidate.ccb_license_number,
+      businessName: candidate.business_name,
+      phone: candidate.phone,
+      phoneE164: candidate.phone_e164 || candidate.phone,
+      email: candidate.email,
+      website: candidate.website,
+      googleMapsUrl: candidate.google_maps_url,
+      googlePlaceId: candidate.google_place_id,
+      address: candidate.address,
+      city: candidate.city,
+      state: candidate.state,
+      postalCode: candidate.postal_code,
+      excludeId: candidate.excludeId,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Duplicate check failed (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function getDuplicateAuditReport(): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/report', { headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to load duplicate audit report (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function getDuplicateBackups(): Promise<any[]> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/backups', { headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to load duplicate backups (HTTP ${res.status})`);
+  }
+  return Array.isArray(data.backups) ? data.backups : [];
+}
+
+export async function executeDuplicateCleanup(groupKeys?: string[]): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/cleanup', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(groupKeys && groupKeys.length > 0 ? { groupKeys } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Duplicate cleanup failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function restoreDuplicateCleanup(batchId: string): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/restore', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ batchId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Restore failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function addLead(
+  lead: Lead,
+  options?: { allowPossibleDuplicate?: boolean }
+): Promise<Lead> {
   const timestamp = new Date().toISOString();
 
   const preparedLead: Lead = {
@@ -335,18 +445,32 @@ export async function addLead(lead: Lead): Promise<Lead> {
       google_ads_status: preparedLead.google_ads_status,
       meta_pixel_status: preparedLead.meta_pixel_status,
       google_maps_url: preparedLead.google_maps_url,
+      google_place_id: preparedLead.google_place_id,
       owner: preparedLead.owner || 'Sophia (AI Sales Rep)',
       original_data: preparedLead.original_data || preparedLead,
+      allowPossibleDuplicate: Boolean(options?.allowPossibleDuplicate),
     }),
   });
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.error || `Failed to save lead (HTTP ${res.status})`);
+    const err = new Error(
+      errorData.error || `Failed to save lead (HTTP ${res.status})`
+    ) as LeadDuplicateError;
+    if (res.status === 409 && errorData.duplicate) {
+      err.duplicate = true;
+      err.classification = errorData.classification;
+      err.matchReason = errorData.matchReason;
+      err.matchedFields = errorData.matchedFields;
+      err.serialNo = errorData.serialNo;
+      err.existingLead = errorData.existingLead;
+      err.possibleMatches = errorData.possibleMatches;
+    }
+    throw err;
   }
 
   const data = await res.json();
-  if (data.lead && data.lead._dbSource === 'neon') {
+  if (data.lead && (data.lead._dbSource === 'neon' || data.lead.id || data.lead.leadId)) {
     const persistedLead = mapDbLeadToModel(data.lead);
 
     addActivity({
@@ -803,7 +927,6 @@ export async function addNoteToLead(
 
   lead.notes = [note, ...(lead.notes || [])];
   lead.updated_at = timestamp;
-  saveLeads(current);
 
   // Background Cloud SQL persistence
   bgApiCall(`/api/leads/${encodeURIComponent(leadId)}/notes`, 'POST', {
@@ -846,7 +969,9 @@ export async function updateNoteInLead(leadId: string, noteId: string, content: 
   note.content = content;
   note.timestamp = new Date().toISOString();
   lead.updated_at = new Date().toISOString();
-  saveLeads(current);
+  await bgApiCall(`/api/leads/${encodeURIComponent(leadId)}`, 'PUT', {
+    notes: lead.notes,
+  });
   return true;
 }
 
@@ -857,7 +982,9 @@ export async function deleteNoteFromLead(leadId: string, noteId: string): Promis
 
   lead.notes = lead.notes.filter((n) => n.id !== noteId);
   lead.updated_at = new Date().toISOString();
-  saveLeads(current);
+  await bgApiCall(`/api/leads/${encodeURIComponent(leadId)}`, 'PUT', {
+    notes: lead.notes,
+  });
   return true;
 }
 
@@ -891,7 +1018,6 @@ export async function scheduleFollowUp(
 
   lead.upcoming_follow_up = followUp;
   lead.updated_at = timestamp;
-  saveLeads(current);
 
   // Background Cloud SQL persistence
   bgApiCall(`/api/leads/${encodeURIComponent(leadId)}/tasks`, 'POST', {
@@ -937,7 +1063,9 @@ export async function completeFollowUp(leadId: string, notes?: string): Promise<
 
   lead.upcoming_follow_up = undefined;
   lead.updated_at = timestamp;
-  saveLeads(current);
+  await bgApiCall(`/api/leads/${encodeURIComponent(leadId)}`, 'PUT', {
+    upcoming_follow_up: null,
+  });
 
   addActivity({
     id: `act-${Date.now()}`,

@@ -180,35 +180,27 @@ export class TelnyxVoiceProvider implements VoiceProvider {
     const fromNumber = params.from || this.defaultFromNumber;
     if (this.apiKey) {
       try {
-        const response = await fetch('https://api.telnyx.com/v2/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.apiKey}`,
-          },
-          body: JSON.stringify({
-            from: fromNumber,
-            to: params.to,
-            text: params.text,
-            messaging_profile_id: getAuthoritativeMessagingProfileId(),
-          }),
+        const { sendTelnyxSmsWithAutoDiscovery } = await import('./src/services/telnyxSmsSender.js');
+        const result = await sendTelnyxSmsWithAutoDiscovery({
+          apiKey: this.apiKey,
+          to: params.to,
+          text: params.text,
+          preferredFromNumber: fromNumber,
+          preferredMessagingProfileId: getAuthoritativeMessagingProfileId(),
         });
-        if (response.ok) {
-          const data = await response.json();
+        if (result.ok) {
           return {
             success: true,
-            messageId: data.data?.id || `telnyx_msg_${Date.now()}`,
-            status: data.data?.to?.[0]?.status || 'DELIVERED',
-          };
-        } else {
-          const errData = await response.json().catch(() => ({}));
-          return {
-            success: false,
-            messageId: `telnyx_err_${Date.now()}`,
-            status: 'FAILED',
-            error: errData?.errors?.[0]?.detail || `Telnyx HTTP ${response.status}`,
+            messageId: result.providerMessageId || `telnyx_msg_${Date.now()}`,
+            status: 'SENT',
           };
         }
+        return {
+          success: false,
+          messageId: `telnyx_err_${Date.now()}`,
+          status: 'FAILED',
+          error: result.errorDetail || `Telnyx HTTP ${result.httpStatus}`,
+        };
       } catch (err: any) {
         return {
           success: false,

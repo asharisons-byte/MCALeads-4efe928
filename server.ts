@@ -28,6 +28,7 @@ import {
   getAuthoritativeOutboundVoiceProfile,
   TELNYX_CONSTANTS,
 } from './src/config/telnyxConfig.js';
+import { sendTelnyxSmsWithAutoDiscovery } from './src/services/telnyxSmsSender.js';
 
 dotenv.config({ override: true });
 
@@ -713,35 +714,29 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
     let deliveryStatus = 'DELIVERED';
 
     const apiKey = process.env.TELNYX_API_KEY;
-    const fromNumber = getAuthoritativeFromNumber();
-    const messagingProfileId = getAuthoritativeMessagingProfileId();
+    let usedFromNumber = getAuthoritativeFromNumber();
+    let usedMessagingProfileId: string | undefined = getAuthoritativeMessagingProfileId();
 
     if (apiKey) {
       try {
-        const telnyxRes = await fetch('https://api.telnyx.com/v2/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            from: fromNumber,
-            to,
-            text: content,
-            messaging_profile_id: messagingProfileId,
-          }),
+        const telnyxResult = await sendTelnyxSmsWithAutoDiscovery({
+          apiKey,
+          to,
+          text: content,
+          preferredFromNumber: usedFromNumber,
+          preferredMessagingProfileId: usedMessagingProfileId,
         });
 
-        if (telnyxRes.ok) {
-          const telnyxData = await telnyxRes.json();
-          providerMessageId = telnyxData.data?.id || providerMessageId;
+        if (telnyxResult.ok) {
+          providerMessageId = telnyxResult.providerMessageId || providerMessageId;
+          usedFromNumber = telnyxResult.fromNumber;
+          usedMessagingProfileId = telnyxResult.messagingProfileId;
           // Telnyx only confirms the message was queued here; real delivery arrives via webhook
           deliveryStatus = 'SENT';
         } else {
           // Telnyx rejected the request — log FAILED in SMS history (never marks Contacted) and report failure
-          const errBody: any = await telnyxRes.json().catch(() => ({}));
-          const detail = errBody?.errors?.[0]?.detail || errBody?.errors?.[0]?.title || `Telnyx HTTP ${telnyxRes.status}`;
-          console.error('[SMS Send] Telnyx rejected message:', telnyxRes.status, JSON.stringify(errBody));
+          const detail = telnyxResult.errorDetail || `Telnyx HTTP ${telnyxResult.httpStatus}`;
+          console.error('[SMS Send] Telnyx rejected message:', telnyxResult.httpStatus, JSON.stringify(telnyxResult.rawError || { error: detail }));
           if (resolvedLeadIdentifier !== null) {
             await addDbLeadSms(resolvedLeadIdentifier, {
               phone: to,
@@ -754,7 +749,12 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
               user: dbUser || undefined,
             }).catch(() => {});
           }
-          return res.status(502).json({ success: false, error: detail });
+          return res.status(telnyxResult.httpStatus || 422).json({
+            success: false,
+            error: detail,
+            code: telnyxResult.telnyxErrorCode,
+            accountId: telnyxResult.accountId,
+          });
         }
       } catch (err: any) {
         console.error('[SMS Send] Telnyx request failed:', err.message);
@@ -819,6 +819,7 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
       status: 'SENT',
       delivered_status: deliveryStatus,
       sent_at: timestamp,
+      from: usedFromNumber,
       recipient: to,
       lead_id: targetLead?.leadId || leadId || null,
       contacted: contactedResult,
@@ -3060,30 +3061,23 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
     }
 
     const apiKey = process.env.TELNYX_API_KEY;
-    const fromNumber = getAuthoritativeFromNumber();
-    const messagingProfileId = getAuthoritativeMessagingProfileId();
+    const preferredFromNumber = getAuthoritativeFromNumber();
+    const preferredMessagingProfileId = getAuthoritativeMessagingProfileId();
 
     if (!apiKey) {
-      return res.status(503).json({ error: 'TELNYX_API_KEY not configured' });
+      return res.status(503).json({ success: false, error: 'TELNYX_API_KEY not configured' });
     }
 
-    const telnyxRes = await fetch('https://api.telnyx.com/v2/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        from: fromNumber,
-        to,
-        text: content,
-        messaging_profile_id: messagingProfileId,
-      }),
+    const telnyxResult = await sendTelnyxSmsWithAutoDiscovery({
+      apiKey,
+      to,
+      text: content,
+      preferredFromNumber,
+      preferredMessagingProfileId,
     });
 
-    const data: any = await telnyxRes.json().catch(() => ({}));
     const nowIso = new Date().toISOString();
-    if (telnyxRes.ok) {
+    if (telnyxResult.ok) {
       let contactedResult: {
         changed: boolean;
         status?: string;
@@ -3102,7 +3096,7 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
             direction: 'Outbound',
             status: 'SENT',
             provider: 'Telnyx Messaging v2',
-            externalMessageId: data.data?.id,
+            externalMessageId: telnyxResult.providerMessageId,
             sentAt: nowIso,
             user: dbUser || undefined,
           });
@@ -3122,14 +3116,14 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
       return res.json({
         success: true,
         dbSynced,
-        messageId: data.data?.id,
-        from: fromNumber,
-        messagingProfileId,
+        messageId: telnyxResult.providerMessageId,
+        from: telnyxResult.fromNumber,
+        messagingProfileId: telnyxResult.messagingProfileId,
         lead_id: targetLead?.leadId || leadId || null,
         contacted: contactedResult,
       });
     } else {
-      const errDetail = data?.errors?.[0]?.detail || `Telnyx error ${telnyxRes.status}`;
+      const errDetail = telnyxResult.errorDetail || `Telnyx error ${telnyxResult.httpStatus}`;
       if (resolvedLeadIdentifier !== null) {
         await addDbLeadSms(resolvedLeadIdentifier, {
           phone: to,
@@ -3137,15 +3131,20 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
           direction: 'Outbound',
           status: 'FAILED',
           provider: 'Telnyx Messaging v2',
-          externalMessageId: data.data?.id || `msg_telnyx_fail_${Date.now()}`,
+          externalMessageId: `msg_telnyx_fail_${Date.now()}`,
           sentAt: nowIso,
           user: dbUser || undefined,
         }).catch(() => {});
       }
-      return res.status(502).json({ success: false, error: errDetail });
+      return res.status(telnyxResult.httpStatus || 422).json({
+        success: false,
+        error: errDetail,
+        code: telnyxResult.telnyxErrorCode,
+        accountId: telnyxResult.accountId,
+      });
     }
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -4490,6 +4489,21 @@ app.post('/api/call-callback/recording', async (req: express.Request, res: expre
     console.error('[call-callback/recording] Error:', error);
     return res.status(500).json({ error: error.message || 'Internal server error' });
   }
+});
+
+// Ensure unknown /api/* routes return JSON 404 instead of falling through to SPA HTML
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
+});
+
+// Ensure unhandled errors on /api/* routes always return JSON instead of HTML error pages
+app.use('/api', (err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err?.status || err?.statusCode) || 500;
+  return res.status(status).json({
+    success: false,
+    error: err?.message || 'Internal server error',
+  });
 });
 
 // Start Server (only for non-Vercel environments)

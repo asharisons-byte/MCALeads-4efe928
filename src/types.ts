@@ -448,6 +448,7 @@ export interface Lead {
   gmb_review_count?: number;
   gmb_url?: string;
   google_maps_url?: string;
+  google_place_id?: string;
   latitude?: number;
   longitude?: number;
   opening_hours?: string;

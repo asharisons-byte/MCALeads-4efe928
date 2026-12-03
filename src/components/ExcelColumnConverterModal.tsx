@@ -23,6 +23,7 @@ import { Lead, PipelineStage } from '../types';
 import {
   parseTextToRawData,
   detectColumnMapping,
+  analyzeImportRows,
   convertRowsToLeads,
   ColumnMapping,
 } from '../services/importService';
@@ -94,11 +95,17 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [approvedPossibleIndices, setApprovedPossibleIndices] = useState<Set<number>>(new Set());
 
   const convertedLeads = useMemo(() => {
     if (rawRows.length === 0 || mappings.length === 0) return [];
     return convertRowsToLeads(rawRows, mappings);
   }, [rawRows, mappings]);
+
+  const dedupAnalysis = useMemo(() => {
+    if (rawRows.length === 0 || mappings.length === 0) return null;
+    return analyzeImportRows(rawRows, existingLeads, mappings);
+  }, [rawRows, existingLeads, mappings]);
 
   if (!isOpen) return null;
 
@@ -114,6 +121,8 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
     const { headers, rows } = parseTextToRawData(text);
     setRawHeaders(headers);
     setRawRows(rows);
+    setApprovedPossibleIndices(new Set());
+    setSaveSuccessMsg(null);
 
     const autoMappings: ColumnMapping[] = headers.map((col) => {
       const det = detectColumnMapping(col);
@@ -182,28 +191,82 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
 
   // Direct persistence into PostgreSQL database
   const handleSaveToDatabase = async () => {
-    if (convertedLeads.length === 0) return;
+    if (rawRows.length === 0 || convertedLeads.length === 0) return;
     setIsSaving(true);
     setSaveSuccessMsg(null);
+
+    const unapprovedPossibleSet = new Set<number>(
+      (dedupAnalysis?.possibleDuplicates || [])
+        .filter((d) => !approvedPossibleIndices.has(d.rowIndex))
+        .map((d) => d.rowIndex)
+    );
+    const fatalSet = new Set<number>(
+      dedupAnalysis
+        ? rawRows
+            .map((_, i) => i)
+            .filter(
+              (i) =>
+                !dedupAnalysis.newRowIndices.includes(i) &&
+                !dedupAnalysis.confirmedDuplicates.some((d) => d.rowIndex === i) &&
+                !dedupAnalysis.possibleDuplicates.some((d) => d.rowIndex === i)
+            )
+        : []
+    );
+
+    const rowsToSubmit: Record<string, any>[] = [];
+    const submitAllowPossibleIndices: number[] = [];
+    rawRows.forEach((row, idx) => {
+      if (fatalSet.has(idx) || unapprovedPossibleSet.has(idx)) return;
+      const submitIdx = rowsToSubmit.length;
+      rowsToSubmit.push(row);
+      if (approvedPossibleIndices.has(idx)) {
+        submitAllowPossibleIndices.push(submitIdx);
+      }
+    });
+
+    const skippedLocally = unapprovedPossibleSet.size;
+    const leadsToSave = rowsToSubmit.length > 0 ? convertRowsToLeads(rowsToSubmit, mappings) : [];
+
+    if (leadsToSave.length === 0) {
+      setSaveSuccessMsg(`Imported 0 • Skipped ${rawRows.length} duplicate(s) • Merged 0.`);
+      setIsSaving(false);
+      return;
+    }
 
     try {
       const res = await fetch('/api/leads/batch-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          rows: convertedLeads,
+          rows: leadsToSave,
           meta: {
             fileName: 'excel_column_converter.xlsx',
             importedBy: 'Excel Column Converter',
           },
+          allowPossible: submitAllowPossibleIndices.length > 0,
+          allowPossibleRowIndices: submitAllowPossibleIndices,
         }),
       });
 
       const data = await res.json();
       if (res.ok) {
-        setSaveSuccessMsg(`Successfully saved ${data.validCount || convertedLeads.length} leads to Neon database!`);
+        const insertedCount = data.insertedCount ?? data.validCount ?? 0;
+        const mergedCount = data.mergedCount ?? 0;
+        const serverSkipped = data.skippedCount ?? Math.max(0, (data.duplicatesCount || 0) - mergedCount);
+        const totalSkipped = skippedLocally + serverSkipped;
+        const matchedRef =
+          (data.mergedLeads?.[0] && `${data.mergedLeads[0].existingBusinessName} (ID #${data.mergedLeads[0].serialNo})`) ||
+          (data.skippedDuplicates?.[0]?.existingLead &&
+            `${data.skippedDuplicates[0].existingLead.businessName} (ID #${data.skippedDuplicates[0].serialNo || data.skippedDuplicates[0].existingLead.serialNo})`);
+        setSaveSuccessMsg(
+          `Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
+        );
         if (onImportComplete) {
-          onImportComplete(convertedLeads, 'Excel Column Converter', data.validCount || convertedLeads.length);
+          onImportComplete(
+            Array.isArray(data.leads) && data.leads.length > 0 ? data.leads : leadsToSave.slice(0, insertedCount),
+            'Excel Column Converter',
+            insertedCount
+          );
         }
       } else {
         alert(data.error || 'Failed to save leads to database');
@@ -532,6 +595,51 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                       </button>
                     </div>
                   </div>
+
+                  {dedupAnalysis && (dedupAnalysis.confirmedDuplicates.length > 0 || dedupAnalysis.possibleDuplicates.length > 0) && (
+                    <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-amber-300 font-semibold">
+                        <span>
+                          Duplicate Check: {dedupAnalysis.confirmedDuplicates.length} Confirmed (Auto-Skipped)
+                          {dedupAnalysis.possibleDuplicates.length > 0
+                            ? ` • ${dedupAnalysis.possibleDuplicates.length} Possible (Manual Review)`
+                            : ''}
+                        </span>
+                        <span className="text-[11px] text-slate-300 font-normal">
+                          {dedupAnalysis.newRowIndices.length + approvedPossibleIndices.size} unique lead(s) will be saved
+                        </span>
+                      </div>
+                      {dedupAnalysis.possibleDuplicates.length > 0 && (
+                        <div className="space-y-1.5 max-h-28 overflow-y-auto pt-1">
+                          {dedupAnalysis.possibleDuplicates.map((dup) => {
+                            const checked = approvedPossibleIndices.has(dup.rowIndex);
+                            return (
+                              <div key={dup.rowIndex} className="flex items-center justify-between gap-2 bg-slate-900/80 px-2.5 py-1.5 rounded border border-slate-800 text-[11px]">
+                                <span className="text-slate-300 truncate">
+                                  Row #{dup.rowIndex + 1} matches Serial No. {dup.serialNo} ({dup.existingLead.business_name}) — {dup.matchReason}
+                                </span>
+                                <label className="flex items-center gap-1 text-slate-200 shrink-0 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setApprovedPossibleIndices((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(dup.rowIndex)) next.delete(dup.rowIndex);
+                                        else next.add(dup.rowIndex);
+                                        return next;
+                                      })
+                                    }
+                                  />
+                                  <span>Include Anyway</span>
+                                </label>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {saveSuccessMsg && (
                     <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">

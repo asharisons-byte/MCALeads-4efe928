@@ -122,6 +122,9 @@ export const leads = pgTable('leads', {
   opportunityAngle: text('opportunity_angle'),
   recommendedService: text('recommended_service'),
   rawPayload: jsonb('raw_payload'), // Preserves original CCB / CSV dataset attributes
+  normalizedPhone: text('normalized_phone'),
+  normalizedDomain: text('normalized_domain'),
+  normalizedNameCity: text('normalized_name_city'),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
   archivedAt: timestamp('archived_at'),

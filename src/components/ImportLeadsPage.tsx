@@ -29,10 +29,27 @@ import { Lead, PipelineStage } from '../types';
 import * as XLSX from 'xlsx';
 import { OREGON_CCB_LEADS } from '../data/ccbLeadsData';
 
+import { findDuplicateMatches } from '../utils/leadDeduplication';
+
 interface ImportLeadsPageProps {
   existingLeads: Lead[];
-  onImportComplete: (newLeads: Lead[], fileName: string, totalCount: number) => void;
+  onImportComplete: (
+    newLeads: Lead[],
+    fileName: string,
+    totalCount: number,
+    skipDuplicateCheck?: boolean,
+    options?: { allowPossible?: boolean; allowPossibleRowIndices?: number[] }
+  ) => Promise<any> | void;
   onNavigateToLeads: () => void;
+}
+
+interface ImportPageResultSummary {
+  insertedCount: number;
+  skippedCount: number;
+  mergedCount: number;
+  duplicatesCount: number;
+  skippedDuplicates: Array<{ businessName?: string; serialNo?: string; reason?: string; existingLead?: any }>;
+  mergedLeads: Array<{ businessName?: string; existingBusinessName?: string; serialNo?: string; mergedFields?: string[] }>;
 }
 
 export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
@@ -47,6 +64,8 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
   const [rawRows, setRawRows] = useState<Record<string, any>[]>([]);
   const [mappings, setMappings] = useState<ColumnMapping[]>([]);
   const [previewResult, setPreviewResult] = useState<ImportPreviewResult | null>(null);
+  const [approvedPossibleIndices, setApprovedPossibleIndices] = useState<Set<number>>(new Set());
+  const [importSummary, setImportSummary] = useState<ImportPageResultSummary | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [importProgress, setImportProgress] = useState<number>(0);
   const [importedLeads, setImportedLeads] = useState<Lead[]>([]);
@@ -63,6 +82,8 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
     setRawRows([]);
     setMappings([]);
     setPreviewResult(null);
+    setApprovedPossibleIndices(new Set());
+    setImportSummary(null);
     setIsProcessing(false);
     setImportProgress(0);
     setImportedLeads([]);
@@ -140,20 +161,65 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
     }
   };
 
-  const handleLoadAttachedCCBLeads = () => {
+  const handleLoadAttachedCCBLeads = async () => {
     setIsProcessing(true);
     setStep(5);
     setImportProgress(25);
-    setTimeout(() => {
-      setImportProgress(65);
-      setTimeout(() => {
-        setImportProgress(100);
-        setImportedLeads(OREGON_CCB_LEADS);
-        setIsProcessing(false);
-        setStep(6);
-        onImportComplete(OREGON_CCB_LEADS, 'raw_ccb_leads.csv (Oregon CCB)', OREGON_CCB_LEADS.length);
-      }, 300);
-    }, 300);
+
+    const uniqueNewLeads: Lead[] = [];
+    const seenPool: Lead[] = [...existingLeads];
+    let skippedDupCount = 0;
+
+    for (const candidate of OREGON_CCB_LEADS) {
+      const check = findDuplicateMatches(candidate, seenPool);
+      if (check.hasConfirmedDuplicate || check.hasPossibleDuplicate) {
+        skippedDupCount++;
+      } else {
+        uniqueNewLeads.push(candidate);
+        seenPool.push(candidate);
+      }
+    }
+
+    setImportProgress(65);
+    try {
+      const serverResult: any =
+        uniqueNewLeads.length > 0
+          ? await onImportComplete(
+              uniqueNewLeads,
+              'raw_ccb_leads.csv (Oregon CCB)',
+              OREGON_CCB_LEADS.length,
+              false,
+              { allowPossible: false }
+            )
+          : { insertedCount: 0, skippedCount: 0, mergedCount: 0, duplicatesCount: 0 };
+      const inserted = serverResult?.insertedCount ?? uniqueNewLeads.length;
+      const merged = serverResult?.mergedCount ?? 0;
+      const serverSkipped = serverResult?.skippedCount ?? Math.max(0, (serverResult?.duplicatesCount ?? 0) - merged);
+      const totalSkipped = skippedDupCount + serverSkipped;
+      setImportedLeads(uniqueNewLeads.slice(0, inserted));
+      setImportSummary({
+        insertedCount: inserted,
+        skippedCount: totalSkipped,
+        mergedCount: merged,
+        duplicatesCount: totalSkipped + merged,
+        skippedDuplicates: Array.isArray(serverResult?.skippedDuplicates) ? serverResult.skippedDuplicates : [],
+        mergedLeads: Array.isArray(serverResult?.mergedLeads) ? serverResult.mergedLeads : [],
+      });
+    } catch {
+      setImportedLeads(uniqueNewLeads);
+      setImportSummary({
+        insertedCount: uniqueNewLeads.length,
+        skippedCount: skippedDupCount,
+        mergedCount: 0,
+        duplicatesCount: skippedDupCount,
+        skippedDuplicates: [],
+        mergedLeads: [],
+      });
+    } finally {
+      setImportProgress(100);
+      setIsProcessing(false);
+      setStep(6);
+    }
   };
 
   const handleDownloadCCBLeads = () => {
@@ -202,29 +268,112 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
     setIsProcessing(true);
     const analysis = analyzeImportRows(rawRows, existingLeads, mappings);
     setPreviewResult(analysis);
+    setApprovedPossibleIndices(new Set());
     setIsProcessing(false);
     setStep(3);
   };
 
-  const handleExecuteImport = () => {
+  const toggleApprovePossibleRow = (rowIndex: number) => {
+    setApprovedPossibleIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowIndex)) next.delete(rowIndex);
+      else next.add(rowIndex);
+      return next;
+    });
+  };
+
+  const handleExecuteImport = async () => {
     setIsProcessing(true);
     setStep(5); // Progress step
-    setImportProgress(10);
+    setImportProgress(15);
 
-    setTimeout(() => {
-      setImportProgress(40);
-      setTimeout(() => {
-        setImportProgress(85);
-        const newLeads = convertRowsToLeads(rawRows, mappings, 'Sophia (AI Sales Rep)');
-        setTimeout(() => {
-          setImportProgress(100);
-          setImportedLeads(newLeads);
-          setIsProcessing(false);
-          setStep(6); // Completion
-          onImportComplete(newLeads, fileName, newLeads.length);
-        }, 300);
-      }, 400);
-    }, 400);
+    const analysis = previewResult || analyzeImportRows(rawRows, existingLeads, mappings);
+    const unapprovedPossible = analysis.possibleDuplicates.filter(
+      (d) => !approvedPossibleIndices.has(d.rowIndex)
+    );
+    const unapprovedPossibleSet = new Set(unapprovedPossible.map((d) => d.rowIndex));
+    const fatalErrorRowSet = new Set(
+      rawRows
+        .map((_, idx) => idx)
+        .filter(
+          (idx) =>
+            !analysis.newRowIndices.includes(idx) &&
+            !analysis.confirmedDuplicates.some((d) => d.rowIndex === idx) &&
+            !analysis.possibleDuplicates.some((d) => d.rowIndex === idx)
+        )
+    );
+
+    const rowsToSubmit: Record<string, any>[] = [];
+    const submitAllowPossibleIndices: number[] = [];
+    rawRows.forEach((row, idx) => {
+      if (fatalErrorRowSet.has(idx) || unapprovedPossibleSet.has(idx)) return;
+      const submitIdx = rowsToSubmit.length;
+      rowsToSubmit.push(row);
+      if (approvedPossibleIndices.has(idx)) {
+        submitAllowPossibleIndices.push(submitIdx);
+      }
+    });
+
+    setImportProgress(50);
+    const leadsPayload = convertRowsToLeads(rowsToSubmit, mappings, 'Sophia (AI Sales Rep)');
+    setImportProgress(85);
+
+    const localSkippedItems = unapprovedPossible.map((d) => ({
+      businessName:
+        d.incomingRow?.business_name ||
+        d.incomingRow?.['Business Name'] ||
+        d.incomingRow?.businessName ||
+        d.incomingRow?.['Company Name'] ||
+        d.existingLead?.business_name ||
+        `Row #${d.rowIndex + 1}`,
+      serialNo: d.serialNo,
+      reason: d.matchReason,
+      existingLead: d.existingLead,
+    }));
+
+    try {
+      const serverResult: any = await onImportComplete(
+        leadsPayload,
+        fileName,
+        rawRows.length,
+        false,
+        {
+          allowPossible: submitAllowPossibleIndices.length > 0,
+          allowPossibleRowIndices: submitAllowPossibleIndices,
+        }
+      );
+      const inserted = serverResult?.insertedCount ?? 0;
+      const merged = serverResult?.mergedCount ?? 0;
+      const serverSkipped = serverResult?.skippedCount ?? Math.max(0, (serverResult?.duplicatesCount ?? 0) - merged);
+      const totalSkipped = serverSkipped + localSkippedItems.length;
+      setImportedLeads(Array.isArray(serverResult?.leads) && serverResult.leads.length > 0 ? serverResult.leads : leadsPayload.slice(0, inserted));
+      setImportSummary({
+        insertedCount: inserted,
+        skippedCount: totalSkipped,
+        mergedCount: merged,
+        duplicatesCount: totalSkipped + merged,
+        skippedDuplicates: [
+          ...(Array.isArray(serverResult?.skippedDuplicates) ? serverResult.skippedDuplicates : []),
+          ...(Array.isArray(serverResult?.possibleDuplicates) ? serverResult.possibleDuplicates : []),
+          ...localSkippedItems,
+        ],
+        mergedLeads: Array.isArray(serverResult?.mergedLeads) ? serverResult.mergedLeads : [],
+      });
+    } catch {
+      setImportedLeads(leadsPayload);
+      setImportSummary({
+        insertedCount: leadsPayload.length,
+        skippedCount: localSkippedItems.length,
+        mergedCount: 0,
+        duplicatesCount: localSkippedItems.length,
+        skippedDuplicates: localSkippedItems,
+        mergedLeads: [],
+      });
+    } finally {
+      setImportProgress(100);
+      setIsProcessing(false);
+      setStep(6);
+    }
   };
 
   return (
@@ -605,8 +754,14 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
               </div>
             </div>
             <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-center">
-              <div className="text-[10px] text-amber-400 uppercase font-semibold">Missing Phone</div>
+              <div className="text-[10px] text-amber-400 uppercase font-semibold">Duplicates</div>
               <div className="text-xl font-bold text-amber-300 font-mono mt-1">
+                {previewResult.potentialDuplicates.length}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-center">
+              <div className="text-[10px] text-slate-400 uppercase font-semibold">Missing Phone</div>
+              <div className="text-xl font-bold text-slate-300 font-mono mt-1">
                 {previewResult.missingContactCount}
               </div>
             </div>
@@ -616,12 +771,6 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                 {previewResult.missingWebsiteCount}
               </div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-center">
-              <div className="text-[10px] text-slate-400 uppercase font-semibold">Missing GMB</div>
-              <div className="text-xl font-bold text-slate-300 font-mono mt-1">
-                {previewResult.missingGmbCount}
-              </div>
-            </div>
             <div className="p-3 rounded-xl bg-rose-950/30 border border-rose-500/30 text-center">
               <div className="text-[10px] text-rose-400 uppercase font-semibold">Fatal Errors</div>
               <div className="text-xl font-bold text-rose-400 font-mono mt-1">
@@ -629,6 +778,84 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Confirmed & Possible Duplicates Breakdown */}
+          {previewResult.confirmedDuplicates.length > 0 && (
+            <div className="p-4 rounded-xl bg-slate-900/90 border border-rose-500/30 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-rose-400 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>
+                    {previewResult.confirmedDuplicates.length} Confirmed Duplicate
+                    {previewResult.confirmedDuplicates.length === 1 ? '' : 's'} (Auto-Skipped)
+                  </span>
+                </span>
+                <span className="text-[11px] text-rose-300/80 font-medium">
+                  Protected — will not be imported
+                </span>
+              </div>
+              <div className="space-y-2 max-h-40 overflow-y-auto">
+                {previewResult.confirmedDuplicates.map((dup, i) => (
+                  <div key={i} className="p-2.5 rounded-lg bg-slate-800/80 flex items-center justify-between text-xs gap-3">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white truncate">
+                        Row #{dup.rowIndex + 1}: {dup.incomingRow[mappings.find((m) => m.mappedField === 'business_name')?.rawColumn || ''] || dup.incomingRow['Business Name'] || 'Lead'}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Matches {dup.isIntraBatch ? 'earlier row in this file' : `Serial No. ${dup.serialNo}`}: <span className="text-slate-200">{dup.existingLead.business_name}</span> • {dup.matchReason}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 shrink-0">
+                      Auto-Skipped
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {previewResult.possibleDuplicates.length > 0 && (
+            <div className="p-4 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>
+                    {previewResult.possibleDuplicates.length} Possible Duplicate
+                    {previewResult.possibleDuplicates.length === 1 ? '' : 's'} (Manual Review)
+                  </span>
+                </span>
+                <span className="text-[11px] text-amber-300/80">
+                  Skipped by default — check to include distinct businesses
+                </span>
+              </div>
+              <div className="space-y-2 max-h-40 overflow-y-auto">
+                {previewResult.possibleDuplicates.map((dup, i) => {
+                  const checked = approvedPossibleIndices.has(dup.rowIndex);
+                  return (
+                    <div key={i} className="p-2.5 rounded-lg bg-slate-800/80 flex items-center justify-between text-xs gap-3">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          Row #{dup.rowIndex + 1}: {dup.incomingRow[mappings.find((m) => m.mappedField === 'business_name')?.rawColumn || ''] || dup.incomingRow['Business Name'] || 'Lead'}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Serial No. {dup.serialNo}: <span className="text-slate-200">{dup.existingLead.business_name}</span> • {dup.matchReason}
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer shrink-0 bg-slate-900 px-2.5 py-1 rounded border border-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleApprovePossibleRow(dup.rowIndex)}
+                          className="rounded border-slate-600 bg-slate-800 text-indigo-500"
+                        />
+                        <span>Include Anyway</span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Sample Data Table */}
           <div className="border border-slate-800 rounded-xl overflow-hidden">
@@ -741,7 +968,9 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
               onClick={handleExecuteImport}
               className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/30"
             >
-              <span>Start CRM Ingestion ({rawRows.length} Leads)</span>
+              <span>
+                Start CRM Ingestion ({previewResult ? previewResult.newRowIndices.length + approvedPossibleIndices.size : rawRows.length} Unique Leads)
+              </span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -756,7 +985,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
           </div>
           <div className="space-y-2">
             <h3 className="text-lg font-bold text-white">
-              Ingesting &amp; Scoring {rawRows.length || OREGON_CCB_LEADS.length} Leads...
+              Ingesting &amp; Scoring {previewResult ? previewResult.newRowIndices.length + approvedPossibleIndices.size : rawRows.length || OREGON_CCB_LEADS.length} Leads...
             </h3>
             <p className="text-xs text-slate-400 max-w-sm mx-auto">
               Calculating 0–100 fit scores, detecting marketing gaps, normalizing phone numbers, and syncing to PostgreSQL.
@@ -781,9 +1010,29 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
           <div className="space-y-2">
             <h3 className="text-xl font-bold text-white">Import Completed Successfully!</h3>
             <p className="text-xs text-slate-300 max-w-md mx-auto">
-              Successfully processed and ingested <span className="font-bold text-white font-mono">{importedLeads.length}</span> contractor leads into your CRM and synced to Cloud SQL storage.
+              Imported <span className="font-bold text-emerald-400 font-mono">{importSummary?.insertedCount ?? importedLeads.length}</span> unique lead{(importSummary?.insertedCount ?? importedLeads.length) === 1 ? '' : 's'},{' '}
+              skipped <span className="font-bold text-amber-300 font-mono">{importSummary?.skippedCount ?? 0}</span> duplicate{(importSummary?.skippedCount ?? 0) === 1 ? '' : 's'}, and{' '}
+              merged <span className="font-bold text-indigo-300 font-mono">{importSummary?.mergedCount ?? 0}</span> update{(importSummary?.mergedCount ?? 0) === 1 ? '' : 's'}.
             </p>
           </div>
+
+          {((importSummary?.skippedDuplicates?.length ?? 0) > 0 || (importSummary?.mergedLeads?.length ?? 0) > 0) && (
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 max-w-lg mx-auto text-left text-xs space-y-1.5 max-h-44 overflow-y-auto">
+              <div className="font-bold text-slate-300">Matched Existing Leads</div>
+              {(importSummary?.mergedLeads || []).map((m, i) => (
+                <div key={`m-${i}`} className="text-indigo-300 truncate">
+                  Merged into <span className="font-semibold text-white">{m.existingBusinessName || m.businessName}</span> (ID #{m.serialNo})
+                </div>
+              ))}
+              {(importSummary?.skippedDuplicates || []).map((d, i) => (
+                <div key={`s-${i}`} className="text-amber-300 truncate">
+                  Skipped <span className="font-semibold text-white">{d.businessName}</span> — matches{' '}
+                  <span className="font-semibold text-white">{d.existingLead?.businessName || d.existingLead?.business_name || 'Existing Lead'}</span>{' '}
+                  {d.serialNo || d.existingLead?.serialNo ? `(ID #${d.serialNo || d.existingLead?.serialNo})` : ''}
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="flex items-center justify-center gap-3 pt-4">
             <button

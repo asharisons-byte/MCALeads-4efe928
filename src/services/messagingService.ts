@@ -26,6 +26,28 @@ async function getAuthToken(): Promise<string | null> {
   }
 }
 
+async function parseJsonResponseSafe<T = any>(
+  res: Response,
+  endpointLabel: string
+): Promise<{ data: T | null; isHtml: boolean; rawText: string }> {
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trim();
+  const isHtml =
+    trimmed.startsWith('<') ||
+    trimmed.toLowerCase().startsWith('<!doctype') ||
+    (res.headers.get('content-type') || '').toLowerCase().includes('text/html');
+
+  if (!trimmed || isHtml) {
+    return { data: null, isHtml, rawText };
+  }
+
+  try {
+    return { data: JSON.parse(trimmed) as T, isHtml: false, rawText };
+  } catch {
+    throw new Error(`${endpointLabel} returned invalid JSON (HTTP ${res.status}).`);
+  }
+}
+
 export interface PhoneValidationResult {
   valid: boolean;
   e164: string;
@@ -1252,8 +1274,18 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       }),
     });
 
+    const parsed = await parseJsonResponseSafe<any>(res, 'SMS send endpoint');
+
     if (res.ok) {
-      const data = await res.json();
+      if (parsed.isHtml || !parsed.data) {
+        throw new Error(
+          `SMS API returned an HTML page instead of JSON (HTTP ${res.status}). Verify the backend server is running and serving /api/sms/send.`
+        );
+      }
+      const data = parsed.data;
+      if (data.success === false) {
+        throw new Error(data.error || 'SMS provider rejected the message.');
+      }
       providerMessageId = data.provider_message_id || providerMessageId;
       serverContacted = data.contacted || null;
       status = 'SENT'; // accepted by Telnyx; final delivery is only known from the carrier report
@@ -1277,8 +1309,12 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         }).catch(() => {});
       }
     } else {
-      const errData = await res.json().catch(() => ({}));
-      const errMsg = errData?.error || `SMS provider rejected the message (HTTP ${res.status})`;
+      const errData = parsed.data || {};
+      const errMsg =
+        errData?.error ||
+        (parsed.isHtml
+          ? `SMS server error (HTTP ${res.status}): unexpected HTML response received.`
+          : `SMS provider rejected the message (HTTP ${res.status})`);
       console.error('SMS provider rejected the message:', errMsg);
       throw new Error(errMsg);
     }

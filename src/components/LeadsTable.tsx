@@ -36,10 +36,12 @@ import {
   Mail,
   RotateCcw,
   MessageSquare,
+  Layers,
 } from 'lucide-react';
 import { Lead, PipelineStage, ViewFilterType, ActivityEvent, LeadSMSUnreadInfo } from '../types';
 import * as XLSX from 'xlsx';
 import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
+import { DuplicateCleanupModal } from './DuplicateCleanupModal';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import {
   ColumnFilters,
@@ -88,6 +90,7 @@ interface LeadsTableProps {
   onOpenDialer?: (lead: Lead) => void;
   onOpenAICall?: (lead: Lead) => void;
   onImportComplete?: (leads: Lead[], source: string, count: number) => void;
+  onRefreshData?: () => Promise<void> | void;
   currentPage?: number;
   onPageChange?: (page: number) => void;
   globalSearchQuery?: string;
@@ -124,6 +127,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   onOpenDialer,
   onOpenAICall,
   onImportComplete,
+  onRefreshData,
   currentPage: propCurrentPage,
   onPageChange,
   globalSearchQuery,
@@ -201,6 +205,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   const scrollRef = propScrollRef || internalScrollRef;
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
   const [showColumnConverter, setShowColumnConverter] = useState(false);
+  const [showDuplicateCleanup, setShowDuplicateCleanup] = useState(false);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
 
 
@@ -677,6 +682,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
             >
               <Download className="w-3.5 h-3.5" />
+            </button>
+            <button
+              id="leads-duplicate-cleanup-btn"
+              onClick={() => setShowDuplicateCleanup(true)}
+              title="Duplicate Audit & Cleanup"
+              className="p-1.5 text-slate-400 hover:text-amber-300 rounded-md hover:bg-slate-800"
+            >
+              <Layers className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -1574,6 +1587,12 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           if (onImportComplete) onImportComplete(imported, source, count);
           setShowColumnConverter(false);
         }}
+      />
+
+      <DuplicateCleanupModal
+        isOpen={showDuplicateCleanup}
+        onClose={() => setShowDuplicateCleanup(false)}
+        onLeadsChanged={onRefreshData}
       />
     </div>
   );
