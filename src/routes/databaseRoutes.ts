@@ -101,7 +101,13 @@ router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
 // ──────────────────────────────────────────────────────────────────────
 
 // ── SMS Read / Unread & Inbound Feed (Authenticated & Role-Scoped) ─────
+function setSmsNoStoreHeaders(res: Response): void {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.set('Pragma', 'no-cache');
+}
+
 router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
   try {
     if (!req.user?.uid) {
       return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
@@ -149,6 +155,7 @@ router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) =
 });
 
 router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
   try {
     if (!req.user?.uid) {
       return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
@@ -254,6 +261,7 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
 });
 
 router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
   try {
     if (!req.user?.uid) {
       return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
@@ -274,6 +282,7 @@ router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) 
 });
 
 router.get('/sms/messages', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
   try {
     if (!req.user?.uid) {
       return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
@@ -303,6 +312,7 @@ router.get('/sms/messages', requireAuth, async (req: AuthRequest, res: Response)
 });
 
 router.get('/sms/history/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
   try {
     if (!req.user?.uid) {
       return res.status(401).json({ error: 'Unauthorized: Missing user identity' });

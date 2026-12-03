@@ -972,15 +972,18 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
         if (existingSetting.length > 0 && existingSetting[0].settingValue) {
           const parsed = new Date(existingSetting[0].settingValue);
           if (!isNaN(parsed.getTime())) {
-            cachedTrackingStartedAt = parsed;
+            // Clamp against clock/timezone skew so a future watermark never hides newly arrived live SMS
+            const nowMs = Date.now();
+            cachedTrackingStartedAt = parsed.getTime() > nowMs ? new Date(nowMs) : parsed;
           }
         } else {
           const maxCreatedRes = await db.execute(
-            sql.raw(`SELECT COALESCE(MAX(created_at), TO_TIMESTAMP(0)) AS max_ts FROM sms_messages`)
+            sql.raw(`SELECT EXTRACT(EPOCH FROM COALESCE(MAX(created_at), TO_TIMESTAMP(0))) AS max_epoch FROM sms_messages`)
           );
-          const maxTsRaw = (maxCreatedRes as any)?.rows?.[0]?.max_ts;
-          const startedAt = maxTsRaw ? new Date(maxTsRaw) : new Date(0);
-          cachedTrackingStartedAt = isNaN(startedAt.getTime()) ? new Date(0) : startedAt;
+          const maxEpochRaw = Number((maxCreatedRes as any)?.rows?.[0]?.max_epoch ?? 0);
+          const maxMs = Number.isFinite(maxEpochRaw) && maxEpochRaw > 0 ? Math.floor(maxEpochRaw * 1000) : 0;
+          const clampedMs = Math.min(maxMs, Date.now());
+          cachedTrackingStartedAt = new Date(clampedMs);
 
           await db.execute(sql`
             INSERT INTO organization_settings (organization_id, setting_key, setting_value, updated_by, updated_at)
@@ -4788,13 +4791,26 @@ export async function getDbAutomationRuns(limit = 50) {
   return inMemoryAutomationRuns.slice(0, limit);
 }
 
+function doesPhoneStringMatchLast10(raw: unknown, last10: string): boolean {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length < 10) return false;
+  if (digits.slice(-10) === last10) return true;
+  if (digits.slice(0, 10) === last10) return true;
+  if (digits.startsWith('1') && digits.slice(1, 11) === last10) return true;
+  return false;
+}
+
 export async function findLeadByPhone(phone: string) {
   if (!phone) return null;
   const digitsOnly = String(phone).replace(/\D/g, '');
   // Prevent malformed/short numbers from matching arbitrary leads via LIKE '%%'
   if (digitsOnly.length < 10) return null;
 
-  const last10 = digitsOnly.slice(-10);
+  const last10 =
+    digitsOnly.length === 11 && digitsOnly.startsWith('1')
+      ? digitsOnly.slice(1)
+      : digitsOnly.slice(-10);
+  const us11 = `1${last10}`;
   const e164Candidate =
     digitsOnly.length === 10
       ? `+1${digitsOnly}`
@@ -4802,17 +4818,7 @@ export async function findLeadByPhone(phone: string) {
       ? `+${digitsOnly}`
       : `+${digitsOnly}`;
 
-  const foundMem = inMemoryLeads.find((l) => {
-    if (!l || l.deletedAt) return false;
-    const rawDigits = String(l.phone || '').replace(/\D/g, '');
-    const e164Digits = String(l.phoneE164 || '').replace(/\D/g, '');
-    return (
-      (rawDigits.length >= 10 && rawDigits.slice(-10) === last10) ||
-      (e164Digits.length >= 10 && e164Digits.slice(-10) === last10)
-    );
-  });
-  if (foundMem) return foundMem;
-
+  // Always query PostgreSQL FIRST when DB is configured so stale in-memory IDs never break FK inserts on live
   if (isDbConfigured && db) {
     try {
       await ensureLeadsYelpUrlColumn();
@@ -4823,21 +4829,54 @@ export async function findLeadByPhone(phone: string) {
           and(
             sql`${schema.leads.deletedAt} IS NULL`,
             or(
+              eq(schema.leads.normalizedPhone, last10),
               eq(schema.leads.phoneE164, e164Candidate),
-              sql`(length(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`,
-              sql`(length(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`
+              sql`(length(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`,
+              sql`(length(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`
             )
           )
         )
         .orderBy(desc(schema.leads.updatedAt))
         .limit(1);
-      return candidates[0] || null;
+      if (candidates[0]) return candidates[0];
+
+      // Secondary DB fallback: match via the most recent SMS sent to/from this number linked to an active lead
+      const smsMatched = await db
+        .select({ lead: schema.leads })
+        .from(schema.smsMessages)
+        .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+        .where(
+          and(
+            sql`${schema.leads.deletedAt} IS NULL`,
+            sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`
+          )
+        )
+        .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
+        .limit(1);
+      if (smsMatched[0]?.lead) return smsMatched[0].lead;
+
+      return null;
     } catch (error: any) {
       console.warn('[findLeadByPhone] DB lookup error:', error?.message);
     }
   }
 
-  return null;
+  // In-memory lookup (emulator / non-DB mode)
+  const foundMem = inMemoryLeads.find((l) => {
+    if (!l || l.deletedAt) return false;
+    return (
+      doesPhoneStringMatchLast10(l.normalizedPhone, last10) ||
+      doesPhoneStringMatchLast10(l.phone, last10) ||
+      doesPhoneStringMatchLast10(l.phoneE164, last10)
+    );
+  });
+  if (foundMem) return foundMem;
+
+  const foundViaMemSms = inMemoryLeads.find((l) => {
+    if (!l || l.deletedAt || !Array.isArray(l.sms)) return false;
+    return l.sms.some((m: any) => doesPhoneStringMatchLast10(m?.phone, last10));
+  });
+  return foundViaMemSms || null;
 }
 
 export async function findLeadByEmail(email: string) {
@@ -4887,6 +4926,7 @@ export async function recordDbInboundSms(params: {
   externalMessageId?: string;
   aiClassification?: any;
   leadId?: string | number;
+  receivedAt?: string | Date;
 }) {
   await ensureSmsReadStatesInitialized();
 
@@ -4928,7 +4968,8 @@ export async function recordDbInboundSms(params: {
   const leadId = lead ? lead.id : null;
   const isOptOut = isInboundOptOutText(params.message);
   const memId = nextInMemorySmsId++;
-  const now = new Date();
+  const parsedReceived = params.receivedAt ? new Date(params.receivedAt) : null;
+  const now = parsedReceived && !isNaN(parsedReceived.getTime()) ? parsedReceived : new Date();
 
   const smsMsg = {
     id: memId,
@@ -4939,6 +4980,7 @@ export async function recordDbInboundSms(params: {
     status: isOptOut ? 'OPTED_OUT' : 'RECEIVED',
     provider: 'Telnyx Messaging v2',
     externalMessageId: params.externalMessageId || `sms_in_${Date.now()}_${memId}`,
+    sentAt: now,
     createdAt: now,
   };
 
@@ -4979,9 +5021,25 @@ export async function recordDbInboundSms(params: {
             status: smsMsg.status,
             provider: 'Telnyx Messaging v2',
             externalMessageId: smsMsg.externalMessageId,
+            sentAt: now,
+            createdAt: now,
           })
           .returning();
-        if (dbSms) persistedSms = dbSms;
+        if (dbSms) {
+          persistedSms = dbSms;
+          // Explicitly seed unread read-state rows for active users so unread badges are immune to DB/Node timezone skew
+          try {
+            await db.execute(sql`
+              INSERT INTO sms_read_states (sms_message_id, lead_id, user_id, is_read, read_at, created_at)
+              SELECT ${dbSms.id}, ${leadId}, u.id, FALSE, NULL, NOW()
+              FROM users u
+              WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
+              ON CONFLICT (sms_message_id, user_id) DO NOTHING
+            `);
+          } catch (readStateErr: any) {
+            console.warn('[Inbound SMS] Explicit unread row seed warning:', readStateErr?.message);
+          }
+        }
       } catch (error: any) {
         console.error('[Inbound SMS] DB insert failed:', error?.message);
       }

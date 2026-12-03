@@ -446,7 +446,7 @@ function mapServerSmsRecord(r: any): SMSMessage {
  */
 async function syncSMSMessagesFromServer(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastSmsSync < 8000) return;
+  if (!force && now - lastSmsSync < 6000) return;
 
   const token = await getAuthToken();
   if (!token) return;
@@ -454,25 +454,40 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   lastSmsSync = now;
   try {
     let res = await fetch('/api/sms/messages?limit=2000', {
+      cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 404) {
       res = await fetch('/api/sms/inbound', {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` },
       });
     }
     if (!res.ok) return;
-    const data = await res.json();
-    const serverRows: any[] = Array.isArray(data?.messages) ? data.messages : [];
+    const parsed = await parseJsonResponseSafe<any>(res, 'SMS messages sync');
+    if (parsed.isHtml || !parsed.data) return;
+    const serverRows: any[] = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
     if (serverRows.length === 0) return;
 
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     const existing: SMSMessage[] = raw ? JSON.parse(raw) : [];
     const byPid = new Map<string, number>();
     const byDbId = new Map<number, number>();
+    const byContentBucket = new Map<string, number>();
+    const makeSyncBucket = (m: SMSMessage): string | null => {
+      const trimmed = String(m.content || '').trim();
+      if (!trimmed) return null;
+      const ts = new Date(m.sent_at || m.received_at || m.created_at).getTime();
+      if (!Number.isFinite(ts) || ts <= 0) return null;
+      const phoneKey = normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone) || String(m.lead_id || '');
+      return `${m.direction}:${phoneKey}:${Math.floor(ts / 120000)}:${trimmed}`;
+    };
+
     existing.forEach((m, idx) => {
       if (m.provider_message_id) byPid.set(m.provider_message_id, idx);
       if (typeof m.db_id === 'number') byDbId.set(m.db_id, idx);
+      const bucket = makeSyncBucket(m);
+      if (bucket && !byContentBucket.has(bucket)) byContentBucket.set(bucket, idx);
     });
 
     const fresh: SMSMessage[] = [];
@@ -481,9 +496,11 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     for (const r of serverRows) {
       const mapped = mapServerSmsRecord(r);
       const pid = mapped.provider_message_id;
+      const bucket = makeSyncBucket(mapped);
       const existingIdx =
         (typeof mapped.db_id === 'number' ? byDbId.get(mapped.db_id) : undefined) ??
-        (pid ? byPid.get(pid) : undefined);
+        (pid ? byPid.get(pid) : undefined) ??
+        (bucket ? byContentBucket.get(bucket) : undefined);
 
       if (existingIdx !== undefined) {
         const cur = existing[existingIdx];
@@ -492,17 +509,20 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         const nextIsRead = typeof mapped.is_read === 'boolean' ? mapped.is_read : cur.is_read;
         const nextReadAt = mapped.read_at ?? cur.read_at ?? null;
         const nextLeadId = mapped.lead_id || cur.lead_id;
+        const nextPid = mapped.provider_message_id || cur.provider_message_id;
         if (
           cur.db_id !== mapped.db_id ||
           cur.status !== nextStatus ||
           cur.delivered_at !== nextDeliveredAt ||
           cur.is_read !== nextIsRead ||
           cur.read_at !== nextReadAt ||
-          cur.lead_id !== nextLeadId
+          cur.lead_id !== nextLeadId ||
+          cur.provider_message_id !== nextPid
         ) {
           existing[existingIdx] = {
             ...cur,
             db_id: mapped.db_id ?? cur.db_id,
+            provider_message_id: nextPid,
             lead_id: nextLeadId,
             business_name: cur.business_name || mapped.business_name,
             contact_name: cur.contact_name || mapped.contact_name,
@@ -524,6 +544,13 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       );
       saveAllSMSMessages(merged);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sms-messages-updated', {
+            detail: { added: fresh.length, updated: mutatedExisting },
+          })
+        );
+      }
     }
   } catch (e) {
     console.warn('Server SMS sync skipped', e);
@@ -544,13 +571,16 @@ export async function reconcileSmsStatusOnServer(): Promise<{
   try {
     const res = await fetch('/api/sms/reconcile', {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
     });
     if (!res.ok) return null;
-    const data = await res.json();
+    const parsed = await parseJsonResponseSafe<any>(res, 'SMS reconcile');
+    if (parsed.isHtml || !parsed.data) return null;
+    const data = parsed.data;
     return {
       ran: Boolean(data?.ran),
       correctedLeads: Number(data?.correctedLeads || 0),
@@ -576,12 +606,17 @@ export async function fetchUnreadSMSSummary(): Promise<{
 
   try {
     const res = await fetch('/api/sms/unread', {
+      cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) {
       return { unreadByLead: {}, totalUnread: 0 };
     }
-    const data = await res.json();
+    const parsed = await parseJsonResponseSafe<any>(res, 'SMS unread summary');
+    if (parsed.isHtml || !parsed.data) {
+      return { unreadByLead: {}, totalUnread: 0 };
+    }
+    const data = parsed.data;
     return {
       unreadByLead: (data?.unreadByLead && typeof data.unreadByLead === 'object' ? data.unreadByLead : {}) as Record<string, LeadSMSUnreadInfo>,
       totalUnread: Number(data?.totalUnread || 0),
@@ -604,6 +639,7 @@ export async function markLeadSMSAsRead(
   try {
     const res = await fetch('/api/sms/read', {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
@@ -618,7 +654,8 @@ export async function markLeadSMSAsRead(
       return { success: false };
     }
 
-    const data = await res.json();
+    const parsed = await parseJsonResponseSafe<any>(res, 'Mark SMS read');
+    const data = parsed.data || {};
 
     // Update local message cache metadata cleanly (never authoritative)
     try {
@@ -752,11 +789,12 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
       try {
         const phoneQuery = lead.phone_e164 || lead.phone ? `?phone=${encodeURIComponent(lead.phone_e164 || lead.phone || '')}` : '';
         const res = await fetch(`/api/sms/history/${encodeURIComponent(lead.lead_id)}${phoneQuery}`, {
+          cache: 'no-store',
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
-          const data = await res.json();
-          const serverRows: any[] = Array.isArray(data?.messages) ? data.messages : [];
+          const parsed = await parseJsonResponseSafe<any>(res, 'Lead SMS history');
+          const serverRows: any[] = !parsed.isHtml && Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
           for (const row of serverRows) {
             addRecord(mapServerSmsRecord(row));
           }
@@ -1385,6 +1423,9 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   };
 
   await saveSMSMessage(message);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { leadId: lead.lead_id } }));
+  }
 
   // 1. Record Lead Activity Timeline before refreshing UI listeners
   const activity: ActivityEvent = {

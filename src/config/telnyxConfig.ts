@@ -23,6 +23,13 @@ export const TELNYX_CONSTANTS = {
   VOICE_API_APPLICATION_ID: '3080171328876053986',
 } as const;
 
+const PLACEHOLDER_NUMBERS = [
+  '+15035550199',
+  '15035550199',
+  '(503) 555-0199',
+  '503-555-0199',
+] as const;
+
 export const DEPRECATED_TELNYX = {
   OLD_NUMBERS: [
     '+14052853816',
@@ -56,11 +63,11 @@ function getEnv(key: string): string | undefined {
 
 /**
  * Resolves the active Telnyx Caller ID / SMS From Number.
- * Automatically discards deprecated account numbers.
+ * Honors explicit real env overrides while discarding fake 555 placeholder numbers.
  */
 export function getAuthoritativeFromNumber(): string {
   const envVal = getEnv('TELNYX_FROM_NUMBER') || getEnv('VITE_TELNYX_FROM_NUMBER');
-  if (envVal && !DEPRECATED_TELNYX.OLD_NUMBERS.includes(envVal.trim() as any)) {
+  if (envVal && !PLACEHOLDER_NUMBERS.includes(envVal.trim() as any)) {
     return envVal.trim();
   }
   return TELNYX_CONSTANTS.FROM_NUMBER;

@@ -17,6 +17,7 @@ import {
   getDbLeadById,
   resolveDbUserByAuth,
   canUserAccessLead,
+  recordDbWebhookEvent,
 } from './src/db/repository.js';
 import {
   getAuthoritativeFromNumber,
@@ -165,11 +166,16 @@ async function generateAiContent(
 export const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '10mb' }));
+app.use(
+  express.json({
+    limit: '10mb',
+    type: ['application/json', 'application/*+json'],
+  })
+);
 
 app.use((req, res, next) => {
-  if (req.path.includes('/sms/webhook')) {
-    console.log('[DEBUG] Incoming request to SMS webhook path:', req.path, req.method);
+  if (req.path.includes('/sms/webhook') || req.path.includes('/webhooks/telnyx')) {
+    console.log('[SMS Webhook] Incoming request:', req.method, req.path, 'content-type:', req.headers['content-type'] || 'none');
   }
   next();
 });
@@ -204,88 +210,216 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Inbound SMS Webhook
-app.post('/api/sms/webhook', async (req, res) => {
+function extractTelnyxPhone(value: any): string | undefined {
+  if (!value) return undefined;
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const extracted = extractTelnyxPhone(item);
+      if (extracted) return extracted;
+    }
+    return undefined;
+  }
+  if (typeof value === 'object') {
+    const candidate = value.phone_number || value.phoneNumber || value.number || value.address;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractTelnyxRecipientStatus(message: any, eventType: string): string {
+  if (Array.isArray(message?.to) && message.to[0]?.status) {
+    return String(message.to[0].status);
+  }
+  if (message?.to && typeof message.to === 'object' && message.to.status) {
+    return String(message.to.status);
+  }
+  if (message?.status) {
+    return String(message.status);
+  }
+  if (eventType === 'message.sent') return 'sent';
+  if (eventType === 'message.delivered') return 'delivered';
+  if (eventType === 'message.failed') return 'delivery_failed';
+  return '';
+}
+
+async function handleTelnyxSmsWebhook(req: express.Request, res: express.Response) {
   try {
-    // 1. Strict JSON check
-    if (!req.is('application/json')) {
-      console.warn('[SMS Webhook] Rejected non-JSON request');
+    let payload: any = req.body;
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+
+    if (Buffer.isBuffer(payload)) {
+      const rawText = payload.toString('utf8').trim();
+      if (!rawText) {
+        return res.status(400).json({ error: 'Empty webhook payload' });
+      }
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        return res.status(400).json({ error: 'Invalid JSON webhook payload' });
+      }
+    } else if (typeof payload === 'string') {
+      const rawText = payload.trim();
+      if (!rawText) {
+        return res.status(400).json({ error: 'Empty webhook payload' });
+      }
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        return res.status(400).json({ error: 'Invalid JSON webhook payload' });
+      }
+    }
+
+    const isJsonContentType =
+      !contentType ||
+      contentType.includes('application/json') ||
+      contentType.includes('+json');
+
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      console.warn('[SMS Webhook] Rejected non-JSON or malformed payload');
+      return res.status(400).json({ error: 'Expected JSON object payload' });
+    }
+
+    if (!isJsonContentType && Object.keys(payload).length === 0) {
+      console.warn('[SMS Webhook] Rejected non-JSON request:', contentType);
       return res.status(400).json({ error: 'Expected application/json' });
     }
 
-    let payload = req.body;
-    
-    // Fallback parsing if needed
-    if (typeof payload === 'string') {
-      try { payload = JSON.parse(payload); } catch (e) {
-        console.error('[SMS Webhook] Failed to parse string payload');
-        return res.status(400).send('Invalid JSON');
-      }
-    }
-    
-    console.log('[SMS Webhook] Received payload:', JSON.stringify(payload));
+    const dataObj = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+    const eventType = String(dataObj?.event_type || payload?.event_type || '').toLowerCase();
+    const eventId = String(dataObj?.id || payload?.id || '');
+    const message =
+      dataObj?.payload && typeof dataObj.payload === 'object'
+        ? dataObj.payload
+        : payload?.payload && typeof payload.payload === 'object'
+        ? payload.payload
+        : null;
 
-    // 1. Verify Signature
-    // In production, use telnyx.webhooks.constructEvent(rawBody, signature, secret)
-    
-    // 2. Parse payload (Inbound SMS vs Outbound Delivery Status)
-    const eventType = String(payload?.data?.event_type || '').toLowerCase();
-    const message = payload?.data?.payload;
     if (!message) {
-      return res.status(200).send('Ignored: empty payload');
+      await recordDbWebhookEvent({
+        provider: 'telnyx_sms',
+        eventType: eventType || 'empty_payload',
+        externalEventId: eventId || undefined,
+        payloadReference: { path: req.path, ignored: true },
+        processingStatus: 'IGNORED',
+      }).catch(() => {});
+      return res.status(200).json({ success: true, received: true, ignored: true, reason: 'empty_payload' });
     }
 
     const direction = String(message.direction || '').toLowerCase();
+    const receivedAt =
+      message.received_at ||
+      message.completed_at ||
+      dataObj?.occurred_at ||
+      payload?.occurred_at ||
+      undefined;
+
     if (direction === 'inbound' || eventType === 'message.received') {
-      const senderPhone = message.from?.phone_number;
-      const destinationPhone = message.to?.[0]?.phone_number;
+      const senderPhone = extractTelnyxPhone(message.from);
+      const destinationPhone = extractTelnyxPhone(message.to);
       if (!senderPhone) {
         console.warn('[SMS Webhook] Inbound event without sender, ignoring');
-        return res.status(200).send('Ignored: no sender');
+        return res.status(200).json({ success: true, received: true, ignored: true, reason: 'no_sender' });
       }
-      const text = message.text || '';
-      const messageId = message.id;
+      const text = typeof message.text === 'string' ? message.text : String(message.text || '');
+      const messageId = message.id ? String(message.id) : undefined;
 
-      console.log(`[SMS Webhook] sender: ${senderPhone}, destination: ${destinationPhone}, msgId: ${messageId}`);
+      console.log(
+        `[SMS Webhook] Inbound SMS path=${req.path} sender=${senderPhone} destination=${destinationPhone || 'n/a'} msgId=${messageId || 'n/a'}`
+      );
 
-      await recordDbInboundSms({
+      const stored = await recordDbInboundSms({
         phone: senderPhone,
         message: text,
         externalMessageId: messageId,
+        receivedAt,
       });
 
-      console.log(`[SMS Webhook] Stored inbound message for lead matched by phone ${senderPhone}`);
-      return res.status(200).send('OK');
+      await recordDbWebhookEvent({
+        provider: 'telnyx_sms',
+        eventType: eventType || 'message.received',
+        externalEventId: eventId || messageId,
+        payloadReference: {
+          path: req.path,
+          direction: 'inbound',
+          from: senderPhone,
+          to: destinationPhone,
+          messageId,
+          matchedLeadId: stored?.leadId ?? null,
+          smsId: stored?.id ?? null,
+        },
+        processingStatus: stored?.leadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
+      }).catch(() => {});
+
+      return res.status(200).json({
+        success: true,
+        received: true,
+        eventType: eventType || 'message.received',
+        matchedLeadId: stored?.leadId ?? null,
+        smsId: stored?.id ?? null,
+      });
     }
 
     if (
       direction === 'outbound' ||
       eventType === 'message.sent' ||
+      eventType === 'message.delivered' ||
+      eventType === 'message.failed' ||
       eventType === 'message.finalized'
     ) {
-      const messageId = message.id;
-      const recipientPhone = message.to?.[0]?.phone_number;
-      const providerStatus =
-        message.to?.[0]?.status ||
-        message.status ||
-        (eventType === 'message.sent' ? 'sent' : '');
+      const messageId = message.id ? String(message.id) : undefined;
+      const recipientPhone = extractTelnyxPhone(message.to);
+      const providerStatus = extractTelnyxRecipientStatus(message, eventType);
+
       if (messageId && providerStatus) {
         await updateDbSmsDeliveryStatus({
           externalMessageId: messageId,
-          providerStatus: String(providerStatus),
+          providerStatus,
           phone: recipientPhone,
         });
       }
-      return res.status(200).send('OK');
+
+      await recordDbWebhookEvent({
+        provider: 'telnyx_sms',
+        eventType: eventType || 'message.status',
+        externalEventId: eventId || messageId,
+        payloadReference: {
+          path: req.path,
+          direction: 'outbound',
+          to: recipientPhone,
+          messageId,
+          providerStatus,
+        },
+        processingStatus: 'PROCESSED',
+      }).catch(() => {});
+
+      return res.status(200).json({
+        success: true,
+        received: true,
+        eventType: eventType || 'message.status',
+        providerStatus: providerStatus || null,
+      });
     }
 
     console.warn('[SMS Webhook] Ignored unhandled event type:', eventType || direction);
-    return res.status(200).send('Ignored unhandled event');
+    return res.status(200).json({
+      success: true,
+      received: true,
+      ignored: true,
+      eventType: eventType || direction || 'unknown',
+    });
   } catch (error: any) {
     console.error('[SMS Webhook] Error processing:', error);
-    res.status(500).send('Internal Server Error');
+    return res.status(500).json({ success: false, error: 'Failed to process SMS webhook' });
   }
-});
+}
+
+// Inbound & Delivery Status SMS Webhooks (all live & legacy Telnyx aliases)
+app.post('/api/sms/webhook', handleTelnyxSmsWebhook);
+app.post('/api/webhooks/telnyx/sms', handleTelnyxSmsWebhook);
+app.post('/api/telnyx/sms/webhook', handleTelnyxSmsWebhook);
 
 // Note: GET /api/sms/inbound is served by databaseRoutes with requireAuth & role visibility
 
@@ -3149,50 +3283,9 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
 });
 
 // Webhook Aliases for Telnyx Call Control and SMS
-app.post('/webhooks/telnyx/sms', async (req, res) => {
-  try {
-    const payload = req.body;
-    const eventType = String(payload?.data?.event_type || '').toLowerCase();
-    const message = payload?.data?.payload;
-    if (message) {
-      const direction = String(message.direction || '').toLowerCase();
-      if (direction === 'inbound' || eventType === 'message.received') {
-        const senderPhone = message.from?.phone_number;
-        const text = message.text || '';
-        const messageId = message.id;
-        if (senderPhone) {
-          await recordDbInboundSms({
-            phone: senderPhone,
-            message: text,
-            externalMessageId: messageId,
-          });
-        }
-      } else if (
-        direction === 'outbound' ||
-        eventType === 'message.sent' ||
-        eventType === 'message.finalized'
-      ) {
-        const messageId = message.id;
-        const providerStatus =
-          message.to?.[0]?.status ||
-          message.status ||
-          (eventType === 'message.sent' ? 'sent' : '');
-        if (messageId && providerStatus) {
-          await updateDbSmsDeliveryStatus({
-            externalMessageId: messageId,
-            providerStatus: String(providerStatus),
-            phone: message.to?.[0]?.phone_number,
-          });
-        }
-      }
-    }
-    res.status(200).json({ success: true, received: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
+app.post('/webhooks/telnyx/sms', handleTelnyxSmsWebhook);
 
-app.post('/webhooks/telnyx/voice', (req, res) => {
+app.post(['/webhooks/telnyx/voice', '/api/webhooks/telnyx/voice'], (req, res) => {
   res.status(200).json({ success: true, received: true });
 });
 

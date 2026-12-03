@@ -267,99 +267,127 @@ export async function sendTelnyxSmsWithAutoDiscovery(
       : `Telnyx HTTP ${firstAttempt.res.status}`);
   const accountId = extractAccountIdFromDetail(firstDetail);
 
-  // If cached config stopped working or default sender is on a different account, discover active sender from Telnyx
+  // If cached config stopped working or default sender/profile is on a different account, try safe fallbacks
   if (isRecoverableAccountMismatch(firstAttempt.res.status, firstCode, firstDetail)) {
     senderCacheByKeyHash.delete(keyHash);
 
-    const envFrom =
+    const envFromRaw =
       params.envFromNumber ??
       process.env.TELNYX_FROM_NUMBER ??
       process.env.VITE_TELNYX_FROM_NUMBER;
-    const envProfile =
+    const envFromNormalized = normalizeE164Phone(envFromRaw);
+    const envProfileRaw =
       params.envMessagingProfileId ?? process.env.TELNYX_MESSAGING_PROFILE_ID;
+    const envProfile = envProfileRaw && envProfileRaw.trim() ? envProfileRaw.trim() : undefined;
 
+    const triedKeys = new Set<string>([`${initialFrom}|${initialProfile || ''}`]);
+    const candidates: Array<{ fromNumber: string; messagingProfileId?: string; source: string }> = [];
+    const enqueueCandidate = (fromNumber: string | null | undefined, messagingProfileId: string | undefined, source: string) => {
+      if (!fromNumber) return;
+      const key = `${fromNumber}|${messagingProfileId || ''}`;
+      if (triedKeys.has(key)) return;
+      triedKeys.add(key);
+      candidates.push({ fromNumber, messagingProfileId, source });
+    };
+
+    const isProfileOnlyError =
+      /messaging.?profile/i.test(firstDetail) && !/not associated with the account/i.test(firstDetail);
+
+    // 1. If the error looks profile-specific, immediately try the same number without explicit messaging_profile_id
+    if (isProfileOnlyError && initialProfile) {
+      enqueueCandidate(initialFrom, undefined, 'number-default-profile');
+    }
+
+    // 2. Discover owned numbers & profiles from Telnyx account API
     const discovered = await discoverTelnyxAccountSender(
       params.apiKey,
       fetchFn,
-      envFrom,
+      envFromRaw,
       envProfile
     );
 
-    if (
-      discovered.fromNumber &&
-      (discovered.fromNumber !== initialFrom ||
-        discovered.messagingProfileId !== initialProfile)
-    ) {
-      const retryAttempt = await postTelnyxMessage(params.apiKey, fetchFn, {
-        from: discovered.fromNumber,
+    if (discovered.fromNumber) {
+      enqueueCandidate(discovered.fromNumber, discovered.messagingProfileId, 'discovered-account-sender');
+      if (discovered.messagingProfileId) {
+        enqueueCandidate(discovered.fromNumber, undefined, 'discovered-sender-number-profile');
+      }
+    }
+
+    // 3. Explicit envFromNumber fallback (covers API keys without phone_numbers:read scope)
+    if (envFromNormalized && envFromNormalized !== initialFrom) {
+      if (envProfile) {
+        enqueueCandidate(envFromNormalized, envProfile, 'env-from-with-profile');
+      }
+      enqueueCandidate(envFromNormalized, undefined, 'env-from-number-profile');
+    }
+
+    // 4. Final fallback: retry initialFrom without explicit messaging_profile_id in case the hardcoded profile belonged to another account
+    if (initialProfile) {
+      enqueueCandidate(initialFrom, undefined, 'initial-from-number-profile');
+    }
+
+    let lastFailure: {
+      status: number;
+      fromNumber: string;
+      messagingProfileId?: string;
+      errCode: string;
+      detail: string;
+      rawData: any;
+    } | null = null;
+
+    for (const candidate of candidates) {
+      const attempt = await postTelnyxMessage(params.apiKey, fetchFn, {
+        from: candidate.fromNumber,
         to: normalizedTo,
         text: params.text,
-        messaging_profile_id: discovered.messagingProfileId,
+        messaging_profile_id: candidate.messagingProfileId,
       });
 
-      if (retryAttempt.res.ok) {
+      if (attempt.res.ok) {
         senderCacheByKeyHash.set(keyHash, {
-          fromNumber: discovered.fromNumber,
-          messagingProfileId: discovered.messagingProfileId,
+          fromNumber: candidate.fromNumber,
+          messagingProfileId: candidate.messagingProfileId,
           expiresAt: Date.now() + CACHE_TTL_MS,
         });
         console.log(
-          `[SMS Send] Auto-resolved Telnyx sender ${discovered.fromNumber} (profile ${discovered.messagingProfileId || 'number-default'}) for configured TELNYX_API_KEY account.`
+          `[SMS Send] Auto-resolved Telnyx sender ${candidate.fromNumber} (${candidate.source}, profile ${candidate.messagingProfileId || 'number-default'}).`
         );
         return {
           ok: true,
-          httpStatus: retryAttempt.res.status,
-          providerMessageId: retryAttempt.data?.data?.id,
-          fromNumber: discovered.fromNumber,
-          messagingProfileId: discovered.messagingProfileId,
+          httpStatus: attempt.res.status,
+          providerMessageId: attempt.data?.data?.id,
+          fromNumber: candidate.fromNumber,
+          messagingProfileId: candidate.messagingProfileId,
           autoResolved: true,
         };
       }
 
-      // If passing messaging_profile_id failed when the number already owns a profile, try without explicit profile
-      if (discovered.messagingProfileId) {
-        const retryWithoutProfile = await postTelnyxMessage(params.apiKey, fetchFn, {
-          from: discovered.fromNumber,
-          to: normalizedTo,
-          text: params.text,
-        });
-        if (retryWithoutProfile.res.ok) {
-          senderCacheByKeyHash.set(keyHash, {
-            fromNumber: discovered.fromNumber,
-            messagingProfileId: undefined,
-            expiresAt: Date.now() + CACHE_TTL_MS,
-          });
-          console.log(
-            `[SMS Send] Auto-resolved Telnyx sender ${discovered.fromNumber} (using number's linked profile).`
-          );
-          return {
-            ok: true,
-            httpStatus: retryWithoutProfile.res.status,
-            providerMessageId: retryWithoutProfile.data?.data?.id,
-            fromNumber: discovered.fromNumber,
-            messagingProfileId: undefined,
-            autoResolved: true,
-          };
-        }
-      }
+      const attemptErrObj = attempt.data?.errors?.[0] || {};
+      lastFailure = {
+        status: attempt.res.status,
+        fromNumber: candidate.fromNumber,
+        messagingProfileId: candidate.messagingProfileId,
+        errCode: String(attemptErrObj?.code || firstCode),
+        detail:
+          attemptErrObj?.detail ||
+          attemptErrObj?.title ||
+          `Telnyx HTTP ${attempt.res.status}`,
+        rawData: attempt.data,
+      };
+    }
 
-      const retryErrObj = retryAttempt.data?.errors?.[0] || {};
-      const retryDetail =
-        retryErrObj?.detail ||
-        retryErrObj?.title ||
-        `Telnyx HTTP ${retryAttempt.res.status}`;
-
+    if (lastFailure && discovered.fromNumber) {
       return {
         ok: false,
         httpStatus:
-          retryAttempt.res.status >= 400 && retryAttempt.res.status < 500 ? 422 : 502,
-        fromNumber: discovered.fromNumber,
-        messagingProfileId: discovered.messagingProfileId,
+          lastFailure.status >= 400 && lastFailure.status < 500 ? 422 : 502,
+        fromNumber: lastFailure.fromNumber,
+        messagingProfileId: lastFailure.messagingProfileId,
         autoResolved: false,
-        telnyxErrorCode: String(retryErrObj?.code || firstCode),
+        telnyxErrorCode: lastFailure.errCode,
         accountId,
-        rawError: retryAttempt.data,
-        errorDetail: `Telnyx rejected SMS for account${accountId ? ` ${accountId}` : ''}. Tried configured number ${initialFrom} and account number ${discovered.fromNumber}: ${retryDetail}`,
+        rawError: lastFailure.rawData,
+        errorDetail: `Telnyx rejected SMS for account${accountId ? ` ${accountId}` : ''}. Tried configured number ${initialFrom} and account number ${discovered.fromNumber}: ${lastFailure.detail}`,
       };
     }
 
@@ -373,7 +401,7 @@ export async function sendTelnyxSmsWithAutoDiscovery(
         telnyxErrorCode: firstCode,
         accountId,
         rawError: firstAttempt.data,
-        errorDetail: `Telnyx authorization failed: '${initialFrom}' is not associated with account${accountId ? ` '${accountId}'` : ''} for the configured TELNYX_API_KEY, and no active numbers were found on that account. Update TELNYX_API_KEY in Secrets to the account owning ${initialFrom}, or assign an SMS-enabled number to this account.`,
+        errorDetail: `Telnyx authorization failed: '${initialFrom}' is not associated with account${accountId ? ` '${accountId}'` : ''} for the configured TELNYX_API_KEY, and no active numbers were found on that account. Update TELNYX_API_KEY or TELNYX_FROM_NUMBER in environment variables to match an active SMS-enabled Telnyx number.`,
       };
     }
 

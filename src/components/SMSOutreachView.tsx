@@ -40,13 +40,37 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [messages, setMessages] = useState<SMSMessage[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
     async function fetchMessages() {
       const msgs = await getSMSMessages(undefined, true);
-      setMessages(msgs);
+      if (!cancelled) {
+        setMessages(msgs);
+      }
     }
     fetchMessages();
-    const timer = setInterval(fetchMessages, 15000); // pick up inbound replies from the webhook
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        fetchMessages();
+      }
+    }, 10000); // pick up inbound replies from the webhook
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchMessages();
+      }
+    };
+    const onExternalUpdate = () => {
+      fetchMessages();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onExternalUpdate);
+    window.addEventListener('sms-messages-updated', onExternalUpdate);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onExternalUpdate);
+      window.removeEventListener('sms-messages-updated', onExternalUpdate);
+    };
   }, []);
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
   const [searchQuery, setSearchQuery] = useState('');

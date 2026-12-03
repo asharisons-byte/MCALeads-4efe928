@@ -118,10 +118,24 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       if (document.visibilityState !== 'hidden') {
         fetchMessagesAndClearUnread();
       }
-    }, 15000); // pick up inbound replies from the webhook
+    }, 10000); // pick up inbound replies from the webhook
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchMessagesAndClearUnread();
+      }
+    };
+    const onExternalUpdate = () => {
+      fetchMessagesAndClearUnread();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onExternalUpdate);
+    window.addEventListener('sms-messages-updated', onExternalUpdate);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onExternalUpdate);
+      window.removeEventListener('sms-messages-updated', onExternalUpdate);
     };
   }, [lead.lead_id]);
   const [replyInput, setReplyInput] = useState('');

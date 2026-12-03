@@ -506,21 +506,53 @@ export function App() {
     };
   }, [firebaseUser, accessDenied.denied, mergeOptimisticContacted]);
 
+  const lastUnreadSigRef = useRef<string | null>(null);
+
   const refreshUnreadSms = useCallback(async () => {
     if (!firebaseUser || accessDenied.denied) {
+      lastUnreadSigRef.current = null;
       setUnreadSmsByLead({});
       return;
     }
     try {
       const { unreadByLead } = await fetchUnreadSMSSummary();
-      setUnreadSmsByLead(unreadByLead || {});
+      const safeMap = unreadByLead || {};
+      setUnreadSmsByLead(safeMap);
+
+      const nextSig = Object.keys(safeMap)
+        .sort()
+        .map((k) => `${k}:${safeMap[k]?.unreadCount ?? 0}:${safeMap[k]?.latestMessageId ?? ''}`)
+        .join('|');
+      const prevSig = lastUnreadSigRef.current;
+      lastUnreadSigRef.current = nextSig;
+
+      // Whenever unread SMS state changes (e.g., new live inbound reply arrived), immediately sync messages and leads
+      if (prevSig !== null && prevSig !== nextSig) {
+        const syncedMsgs = await getSMSMessages(undefined, true);
+        setSmsCount(syncedMsgs.length);
+        const freshLeads = await getLeads();
+        if (freshLeads.length > 0) {
+          const merged = mergeOptimisticContacted(freshLeads);
+          setLeads(merged);
+          setSelectedLead((prev) =>
+            prev
+              ? merged.find(
+                  (l) =>
+                    l.lead_id === prev.lead_id ||
+                    (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+                ) || prev
+              : prev
+          );
+        }
+      }
     } catch (e) {
       console.warn('Unread SMS refresh skipped', e);
     }
-  }, [firebaseUser, accessDenied.denied]);
+  }, [firebaseUser, accessDenied.denied, mergeOptimisticContacted]);
 
   useEffect(() => {
     if (!firebaseUser || accessDenied.denied) {
+      lastUnreadSigRef.current = null;
       setUnreadSmsByLead({});
       return;
     }
@@ -531,12 +563,16 @@ export function App() {
       if (document.visibilityState !== 'hidden') {
         refreshUnreadSms();
       }
-    }, 15000);
+    }, 10000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         refreshUnreadSms();
       }
+    };
+
+    const onWindowFocus = () => {
+      refreshUnreadSms();
     };
 
     const onUnreadChanged = (e: Event) => {
@@ -558,10 +594,12 @@ export function App() {
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onWindowFocus);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
     return () => {
       window.clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);
     };
   }, [firebaseUser, accessDenied.denied, refreshUnreadSms]);

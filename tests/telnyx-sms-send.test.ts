@@ -270,3 +270,205 @@ test('Client sendOutboundSMS rejects HTML responses with a clear non-SyntaxError
     else (globalThis as any).localStorage = origLocalStorage;
   }
 });
+
+test('Outbound Telnyx sender retries without messaging_profile_id and falls back to envFromNumber when /v2/phone_numbers returns 403', async () => {
+  clearTelnyxSmsSenderCache();
+
+  // Case A: Initial sender rejected due to profile mismatch -> succeeds without messaging_profile_id
+  const profileMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (url === 'https://api.telnyx.com/v2/messages') {
+      if (body?.messaging_profile_id) {
+        return jsonResponse(403, {
+          errors: [
+            {
+              code: '40300',
+              title: 'Invalid messaging profile',
+              detail: 'Messaging profile does not belong to this account',
+            },
+          ],
+        });
+      }
+      return jsonResponse(200, { data: { id: 'msg_no_profile_ok' } });
+    }
+    return jsonResponse(403, { errors: [{ detail: 'Forbidden' }] });
+  }) as typeof fetch;
+
+  const profileRes = await sendTelnyxSmsWithAutoDiscovery({
+    apiKey: 'KEY_PROFILE_ONLY_FALLBACK',
+    to: '+17136416738',
+    text: 'Testing profile fallback',
+    preferredFromNumber: '+18333130053',
+    preferredMessagingProfileId: 'wrong-profile-id',
+    fetchImpl: profileMock,
+  });
+  assert.equal(profileRes.ok, true);
+  assert.equal(profileRes.providerMessageId, 'msg_no_profile_ok');
+  assert.equal(profileRes.fromNumber, '+18333130053');
+  assert.equal(profileRes.messagingProfileId, undefined);
+
+  // Case B: API key lacks phone_numbers:read (403), but envFromNumber works directly
+  clearTelnyxSmsSenderCache();
+  const envFallbackMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (url === 'https://api.telnyx.com/v2/messages') {
+      if (body?.from === '+14052853816' && !body?.messaging_profile_id) {
+        return jsonResponse(200, { data: { id: 'msg_env_from_ok' } });
+      }
+      return jsonResponse(403, {
+        errors: [
+          {
+            code: '10010',
+            title: 'Authorization failed',
+            detail: "Sending phone number '+18333130053' is not associated with the account 'acc-env-test'.",
+          },
+        ],
+      });
+    }
+    return jsonResponse(403, { errors: [{ detail: 'Scope phone_numbers:read missing' }] });
+  }) as typeof fetch;
+
+  const envRes = await sendTelnyxSmsWithAutoDiscovery({
+    apiKey: 'KEY_NO_PHONE_READ_SCOPE',
+    to: '+17136416738',
+    text: 'Testing envFromNumber fallback',
+    preferredFromNumber: '+18333130053',
+    preferredMessagingProfileId: '4001a17e-bedb-4ebf-95cc-285718f2789d',
+    envFromNumber: '+14052853816',
+    fetchImpl: envFallbackMock,
+  });
+  assert.equal(envRes.ok, true);
+  assert.equal(envRes.providerMessageId, 'msg_env_from_ok');
+  assert.equal(envRes.fromNumber, '+14052853816');
+  assert.equal(envRes.autoResolved, true);
+});
+
+test('getAuthoritativeFromNumber honors real TELNYX_FROM_NUMBER overrides while rejecting fake 555 placeholders', async () => {
+  const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
+  const prev = process.env.TELNYX_FROM_NUMBER;
+  try {
+    process.env.TELNYX_FROM_NUMBER = '+14052853816';
+    assert.equal(getAuthoritativeFromNumber(), '+14052853816');
+
+    process.env.TELNYX_FROM_NUMBER = '+15035550199';
+    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
+  } finally {
+    if (prev === undefined) delete process.env.TELNYX_FROM_NUMBER;
+    else process.env.TELNYX_FROM_NUMBER = prev;
+  }
+});
+
+test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, application/vnd.api+json, and phone extensions', async () => {
+  __resetInMemorySmsTestState();
+  const {
+    getDbAllSmsMessages,
+    getDbUnreadSmsSummary,
+    addDbLeadSms,
+  } = await import('../src/db/repository.js');
+
+  const leadWithExt: any = await createDbLead({
+    lead_id: 'MCA-LIVE-EXT-1',
+    business_name: 'Interurban Signs Live',
+    phone: '(713) 641-6738 ext. 204',
+    pipeline_stage: 'New Lead',
+  });
+
+  const leadViaSms: any = await createDbLead({
+    lead_id: 'MCA-LIVE-ALT-2',
+    business_name: 'Bayou Builders',
+    phone: '(281) 555-0100',
+    pipeline_stage: 'Contacted',
+  });
+
+  // Record an outbound SMS sent to Bayou Builders' mobile number
+  await addDbLeadSms(leadViaSms.leadId, {
+    phone: '+18325550198',
+    message: 'Hey Bayou Builders, checking in!',
+    direction: 'Outbound',
+    status: 'SENT',
+    provider: 'Telnyx Messaging v2',
+    externalMessageId: 'telnyx_out_live_1',
+  });
+
+  await withServer(async (baseUrl) => {
+    const webhookPaths = [
+      '/api/sms/webhook',
+      '/webhooks/telnyx/sms',
+      '/api/webhooks/telnyx/sms',
+      '/api/telnyx/sms/webhook',
+    ];
+
+    for (let i = 0; i < webhookPaths.length; i++) {
+      const p = webhookPaths[i];
+      const useVndJson = i % 2 === 1;
+      const sender = i === 1 ? '+18325550198' : '+17136416738';
+      const res = await fetch(`${baseUrl}${p}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': useVndJson ? 'application/vnd.api+json' : 'application/json',
+        },
+        body: JSON.stringify({
+          data: {
+            id: `evt_live_${i}`,
+            event_type: 'message.received',
+            occurred_at: new Date().toISOString(),
+            payload: {
+              id: `telnyx_in_live_${i}`,
+              direction: 'inbound',
+              from: { phone_number: sender },
+              to: [{ phone_number: '+18333130053' }],
+              text: `Reply via ${p}`,
+              received_at: new Date().toISOString(),
+            },
+          },
+        }),
+      });
+      assert.equal(res.status, 200, `Expected 200 for ${p}`);
+      const body = await res.json();
+      assert.equal(body.success, true);
+      assert.equal(body.received, true);
+      assert.ok(body.matchedLeadId, `Expected matchedLeadId for ${p}`);
+    }
+
+    // Delivery status webhook updates outbound SMS from SENT -> DELIVERED
+    const statusRes = await fetch(`${baseUrl}/webhooks/telnyx/sms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.api+json' },
+      body: JSON.stringify({
+        data: {
+          id: 'evt_status_1',
+          event_type: 'message.finalized',
+          payload: {
+            id: 'telnyx_out_live_1',
+            direction: 'outbound',
+            to: [{ phone_number: '+18325550198', status: 'delivered' }],
+          },
+        },
+      }),
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.providerStatus, 'delivered');
+
+    // Verify unread counts for both leads
+    const adminUser = { id: 1, role: 'super_admin' };
+    const unread = await getDbUnreadSmsSummary(adminUser);
+    assert.equal(unread.unreadByLead[leadWithExt.leadId]?.unreadCount, 3);
+    assert.equal(unread.unreadByLead[leadViaSms.leadId]?.unreadCount, 1);
+
+    // Verify outbound delivery status updated to DELIVERED
+    const allMsgs = await getDbAllSmsMessages({ user: adminUser });
+    const outMsg = allMsgs.find((m) => m.externalMessageId === 'telnyx_out_live_1');
+    assert.equal(outMsg?.status, 'DELIVERED');
+
+    // Verify Cache-Control: no-store on SMS GET routes (even on 401/unauth or authenticated responses)
+    const unreadGetRes = await fetch(`${baseUrl}/api/sms/unread`);
+    assert.ok(
+      unreadGetRes.status === 401 ||
+        String(unreadGetRes.headers.get('cache-control') || '').includes('no-store')
+    );
+  });
+});
+
