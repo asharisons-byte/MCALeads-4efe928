@@ -14,20 +14,15 @@ import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
 
-const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
 
-// One-time migration: clear stale v1 entries older than 48 hours on next load
-try {
-  const raw = localStorage.getItem('mca_sms_messages_v1');
-  if (raw) {
-    const msgs = JSON.parse(raw);
-    if (Array.isArray(msgs) && msgs.length > 0) {
-      // Keep cache as-is — full sync will patch it with fresh server data
-      // This runs once and is harmless if cache is already current
-    }
-  }
-} catch {}
+// In-memory SMS store — replaces localStorage (no 5MB limit)
+let inMemorySmsMessages: SMSMessage[] = [];
+let inMemorySmsLoaded = false;
+
+// Clean up old oversized localStorage entry if present
+try { localStorage.removeItem('mca_sms_messages_v1'); } catch {}
+try { localStorage.removeItem('mca_sms_messages_v2'); } catch {}
 
 export async function getAuthToken(): Promise<string | null> {
   try {
@@ -487,8 +482,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
       return;
     }
 
-    const raw = localStorage.getItem(SMS_STORAGE_KEY);
-    const existing: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    const existing: SMSMessage[] = [...inMemorySmsMessages];
     const byPid = new Map<string, number>();
     const byDbId = new Map<number, number>();
     const byContentBucket = new Map<string, number>();
@@ -705,9 +699,8 @@ export async function markLeadSMSAsRead(
 
     // Update local message cache metadata cleanly (never authoritative)
     try {
-      const raw = localStorage.getItem(SMS_STORAGE_KEY);
-      if (raw) {
-        const msgs: SMSMessage[] = JSON.parse(raw);
+      const msgs: SMSMessage[] = [...inMemorySmsMessages];
+      if (msgs.length > 0) {
         const nowIso = new Date().toISOString();
         const leadStr = String(leadId);
         let changed = false;
@@ -760,8 +753,7 @@ export async function getSMSMessages(leadId?: string, forceSync = false): Promis
     console.warn('SMS sync failed, using cached data', e);
   }
   try {
-    const raw = localStorage.getItem(SMS_STORAGE_KEY);
-    const messages: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    const messages: SMSMessage[] = [...inMemorySmsMessages];
     if (leadId) {
       return messages
         .filter((m) => String(m.lead_id) === String(leadId))
@@ -856,8 +848,7 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
 
   // 2. Local SMS storage (matches by lead_id, id, OR normalized phone)
   try {
-    const raw = localStorage.getItem(SMS_STORAGE_KEY);
-    const localMsgs: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    const localMsgs: SMSMessage[] = [...inMemorySmsMessages];
     for (const m of localMsgs) {
       if (messageMatchesLead(m, lead)) {
         addRecord({
@@ -954,11 +945,8 @@ export async function deleteSMSMessage(smsId: string): Promise<void> {
 }
 
 function saveAllSMSMessages(messages: SMSMessage[]): void {
-  try {
-    localStorage.setItem(SMS_STORAGE_KEY, JSON.stringify(messages));
-  } catch (e) {
-    console.error('Failed to save SMS messages', e);
-  }
+  inMemorySmsMessages = messages;
+  inMemorySmsLoaded = true;
 }
 
 /**
@@ -1068,10 +1056,9 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     });
   };
 
-  // Source 1: mca_sms_messages_v1 (skip records that already came from server with db_id)
+  // Source 1: in-memory SMS store (skip records that already came from server with db_id)
   try {
-    const raw = localStorage.getItem(SMS_STORAGE_KEY);
-    const msgs: SMSMessage[] = raw ? JSON.parse(raw) : [];
+    const msgs: SMSMessage[] = [...inMemorySmsMessages];
     for (const m of msgs) {
       if (typeof m.db_id === 'number') continue;
       pushCandidate(
