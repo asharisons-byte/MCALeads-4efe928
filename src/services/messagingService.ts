@@ -14,7 +14,7 @@ import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
 
-const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
+const SMS_STORAGE_KEY = 'mca_sms_messages_v2';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
 
 export async function getAuthToken(): Promise<string | null> {
@@ -455,7 +455,8 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   lastSmsSync = now;
   try {
     const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
-    let res = await fetch(`/api/sms/messages?limit=500${sinceParam}`, {
+    const syncLimit = sinceParam ? 500 : 2000;
+    let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -542,6 +543,31 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
       }
 
       fresh.push(mapped);
+    }
+
+    // On full sync (no since param), replace cache directly instead of skipping/merging stale snapshots
+    if (!sinceParam) {
+      const replaced = [
+        ...fresh,
+        ...existing.filter(
+          (e) =>
+            !fresh.some(
+              (f) =>
+                (typeof f.db_id === 'number' && f.db_id === e.db_id) ||
+                (f.provider_message_id && f.provider_message_id === e.provider_message_id)
+            )
+        ),
+      ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      saveAllSMSMessages(replaced);
+      lastSmsSyncIso = new Date().toISOString();
+      if ((fresh.length > 0 || mutatedExisting) && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sms-messages-updated', {
+            detail: { added: fresh.length, updated: mutatedExisting },
+          })
+        );
+      }
+      return;
     }
 
     if (fresh.length > 0 || mutatedExisting) {
