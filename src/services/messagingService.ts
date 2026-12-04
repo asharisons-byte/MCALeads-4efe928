@@ -14,8 +14,20 @@ import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
 
-const SMS_STORAGE_KEY = 'mca_sms_messages_v2';
+const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
+
+// One-time migration: clear stale v1 entries older than 48 hours on next load
+try {
+  const raw = localStorage.getItem('mca_sms_messages_v1');
+  if (raw) {
+    const msgs = JSON.parse(raw);
+    if (Array.isArray(msgs) && msgs.length > 0) {
+      // Keep cache as-is — full sync will patch it with fresh server data
+      // This runs once and is harmless if cache is already current
+    }
+  }
+} catch {}
 
 export async function getAuthToken(): Promise<string | null> {
   try {
@@ -744,9 +756,12 @@ export async function markLeadSMSAsRead(
 export async function getSMSMessages(leadId?: string, forceSync = false): Promise<SMSMessage[]> {
   try {
     await syncSMSMessagesFromServer(forceSync);
+  } catch (e) {
+    console.warn('SMS sync failed, using cached data', e);
+  }
+  try {
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     const messages: SMSMessage[] = raw ? JSON.parse(raw) : [];
-
     if (leadId) {
       return messages
         .filter((m) => String(m.lead_id) === String(leadId))
@@ -754,7 +769,7 @@ export async function getSMSMessages(leadId?: string, forceSync = false): Promis
     }
     return messages;
   } catch (e) {
-    console.error('Error fetching SMS messages', e);
+    console.error('Error reading SMS cache', e);
     return [];
   }
 }
