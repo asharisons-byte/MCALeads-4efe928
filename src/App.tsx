@@ -48,6 +48,7 @@ import {
   reconcileSmsStatusOnServer,
   backfillLocalSmsToServer,
   normalizePhoneLast10,
+  getAuthToken,
 } from './services/messagingService';
 import { getCommunications } from './services/communicationService';
 import { getStoredCallRecords } from './services/telephonyService';
@@ -559,6 +560,37 @@ export function App() {
 
     refreshUnreadSms();
 
+    // SSE: instant push when inbound SMS arrives
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let disposed = false;
+    const connectSse = () => {
+      if (disposed) return;
+      getAuthToken().then((token) => {
+        if (!token || disposed) return;
+        es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+        es.onmessage = (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            if (data.type === 'new-sms') refreshUnreadSms();
+          } catch {}
+        };
+        es.onerror = () => {
+          es?.close();
+          es = null;
+          // Auto-reconnect after 5s — handles Vercel 30s function timeout drops
+          if (!disposed) {
+            if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              if (!disposed && firebaseUser && !accessDenied.denied) connectSse();
+            }, 5000);
+          }
+        };
+      });
+    };
+    connectSse();
+
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') {
         refreshUnreadSms();
@@ -597,7 +629,10 @@ export function App() {
     window.addEventListener('focus', onWindowFocus);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
     return () => {
+      disposed = true;
       window.clearInterval(pollTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      es?.close();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);

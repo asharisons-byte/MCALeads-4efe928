@@ -269,7 +269,6 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
         });
       } catch (err: any) {
         console.warn('[Leads Dedup] ensureLeadDeduplicationProtection warning:', err?.message);
-        leadDedupProtectionInitPromise = null;
       }
     })();
   }
@@ -558,7 +557,7 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
   if (!force && smsContactedReconcilePromise) {
     return await smsContactedReconcilePromise;
   }
-  if (!force && nowMs - lastSmsContactedReconcileAt < 5000) {
+  if (!force && nowMs - lastSmsContactedReconcileAt < 30000) {
     return {
       ran: false,
       correctedLeads: 0,

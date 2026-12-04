@@ -17,7 +17,7 @@ import { getCommunications, saveCommunication } from './communicationService.js'
 const SMS_STORAGE_KEY = 'mca_sms_messages_v1';
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
 
-async function getAuthToken(): Promise<string | null> {
+export async function getAuthToken(): Promise<string | null> {
   try {
     const { auth } = await import('../lib/firebase.js');
     return auth.currentUser ? await auth.currentUser.getIdToken() : null;
@@ -377,6 +377,7 @@ export function detectSMSPersonalizationLevel(lead: Lead): PersonalizationLevel 
  * Storage for SMS Messages
  */
 let lastSmsSync = 0;
+let lastSmsSyncIso: string | null = null;
 
 function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?: string): SMSStatus {
   const s = String(rawStatus || '').trim().toUpperCase();
@@ -453,7 +454,8 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
 
   lastSmsSync = now;
   try {
-    let res = await fetch('/api/sms/messages?limit=2000', {
+    const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
+    let res = await fetch(`/api/sms/messages?limit=500${sinceParam}`, {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -467,7 +469,10 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     const parsed = await parseJsonResponseSafe<any>(res, 'SMS messages sync');
     if (parsed.isHtml || !parsed.data) return;
     const serverRows: any[] = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
-    if (serverRows.length === 0) return;
+    if (serverRows.length === 0) {
+      lastSmsSyncIso = new Date().toISOString();
+      return;
+    }
 
     const raw = localStorage.getItem(SMS_STORAGE_KEY);
     const existing: SMSMessage[] = raw ? JSON.parse(raw) : [];
@@ -544,6 +549,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       );
       saveAllSMSMessages(merged);
+      lastSmsSyncIso = new Date().toISOString();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('sms-messages-updated', {
@@ -551,6 +557,8 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
           })
         );
       }
+    } else {
+      lastSmsSyncIso = new Date().toISOString();
     }
   } catch (e) {
     console.warn('Server SMS sync skipped', e);

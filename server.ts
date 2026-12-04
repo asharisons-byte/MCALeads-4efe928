@@ -210,6 +210,31 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// SSE client registry for real-time push
+const sseClients = new Set<import('express').Response>();
+
+function notifySseClientsNewSms(leadId?: string | number) {
+  const payload = JSON.stringify({ type: 'new-sms', leadId: leadId ? String(leadId) : null });
+  for (const client of sseClients) {
+    try { client.write(`data: ${payload}\n\n`); } catch { sseClients.delete(client); }
+  }
+}
+
+app.get('/api/events', async (req: any, res: any) => {
+  const token = req.headers.authorization?.replace('Bearer ', '') || req.query.token;
+  if (!token) return res.status(401).end();
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  res.write('data: {"type":"connected"}\n\n');
+  sseClients.add(res);
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); sseClients.delete(res); }
+  }, 20000); // ping every 20s, before Vercel's 30s timeout
+  req.on('close', () => { clearInterval(heartbeat); sseClients.delete(res); });
+});
+
 function extractTelnyxPhone(value: any): string | undefined {
   if (!value) return undefined;
   if (typeof value === 'string') return value.trim() || undefined;
@@ -336,6 +361,8 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
         externalMessageId: messageId,
         receivedAt,
       });
+
+      notifySseClientsNewSms(stored?.leadId ?? stored?.lead_id);
 
       await recordDbWebhookEvent({
         provider: 'telnyx_sms',
