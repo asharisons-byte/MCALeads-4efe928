@@ -44,6 +44,7 @@ import {
   getDbUnreadSmsSummary,
   getDbLeadUnreadSms,
   markDbSmsMessagesAsRead,
+  markDbAllSmsMessagesAsRead,
   getDbInboundSms,
   getDbAllSmsMessages,
   getDbLeadSmsHistory,
@@ -208,11 +209,22 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
     }
 
     const body = req.body || {};
+
+    if (body.markAll === true) {
+      const result = await markDbAllSmsMessagesAsRead(dbUser);
+      return res.json({
+        success: true,
+        markAll: true,
+        isRead: true,
+        markedCount: result.markedCount,
+        unreadCount: 0,
+        userId: dbUser.id,
+      });
+    }
+
     const rawLeadId = body.leadId ?? body.lead_id;
     const leadIdStr = rawLeadId !== undefined && rawLeadId !== null ? String(rawLeadId).trim() : '';
-    if (!leadIdStr || leadIdStr.length > 120) {
-      return res.status(400).json({ error: 'A valid leadId is required' });
-    }
+    const phoneStr = body.phone !== undefined && body.phone !== null ? String(body.phone).trim() : '';
 
     const rawIsRead = body.isRead ?? body.read;
     if (rawIsRead !== undefined && typeof rawIsRead !== 'boolean') {
@@ -231,9 +243,17 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
       }
     }
 
+    if (leadIdStr.length > 120) {
+      return res.status(400).json({ error: 'A valid leadId is required' });
+    }
+    if (!leadIdStr && !phoneStr && (!validatedMessageIds || validatedMessageIds.length === 0)) {
+      return res.status(400).json({ error: 'A valid leadId, phone, or messageIds is required' });
+    }
+
     const result = await markDbSmsMessagesAsRead({
       user: dbUser,
-      leadIdentifier: leadIdStr,
+      leadIdentifier: leadIdStr || undefined,
+      phone: phoneStr || undefined,
       messageIds: validatedMessageIds,
       isRead: targetIsRead,
     });

@@ -385,6 +385,75 @@ export function detectSMSPersonalizationLevel(lead: Lead): PersonalizationLevel 
  */
 let lastSmsSync = 0;
 let lastSmsSyncIso: string | null = null;
+let smsSyncSeq = 0;
+const optimisticReadMsgIds = new Map<number, number>();
+const optimisticReadLeadKeys = new Map<string, number>();
+let optimisticReadAllUntil = 0;
+
+function pruneOptimisticReads(nowMs: number) {
+  for (const [id, exp] of optimisticReadMsgIds.entries()) {
+    if (exp <= nowMs) optimisticReadMsgIds.delete(id);
+  }
+  for (const [key, exp] of optimisticReadLeadKeys.entries()) {
+    if (exp <= nowMs) optimisticReadLeadKeys.delete(key);
+  }
+}
+
+function recordOptimisticRead(params: {
+  leadIds?: Array<string | number | undefined | null>;
+  phone?: string;
+  messageIds?: number[];
+  markAll?: boolean;
+}) {
+  const nowMs = Date.now();
+  const expiresAt = nowMs + 15000;
+  pruneOptimisticReads(nowMs);
+  if (params.markAll) {
+    optimisticReadAllUntil = expiresAt;
+    return;
+  }
+  for (const lid of params.leadIds || []) {
+    if (lid !== undefined && lid !== null && String(lid).trim() !== '') {
+      optimisticReadLeadKeys.set(`lead:${String(lid).trim()}`, expiresAt);
+    }
+  }
+  const p10 = normalizePhoneLast10(params.phone);
+  if (p10.length >= 10) {
+    optimisticReadLeadKeys.set(`phone:${p10}`, expiresAt);
+  }
+  for (const mid of params.messageIds || []) {
+    if (typeof mid === 'number' && Number.isFinite(mid) && mid > 0) {
+      optimisticReadMsgIds.set(mid, expiresAt);
+    }
+  }
+}
+
+function applyOptimisticReadOverride(msg: SMSMessage): SMSMessage {
+  if (msg.direction !== 'INBOUND' || msg.is_read === true) return msg;
+  const nowMs = Date.now();
+  const isAllRead = optimisticReadAllUntil > nowMs;
+  const isIdRead = typeof msg.db_id === 'number' && (optimisticReadMsgIds.get(msg.db_id) || 0) > nowMs;
+  const isLeadRead =
+    (msg.lead_id && (optimisticReadLeadKeys.get(`lead:${msg.lead_id}`) || 0) > nowMs) ||
+    (msg.metadata?.leadDbId !== undefined &&
+      (optimisticReadLeadKeys.get(`lead:${String(msg.metadata.leadDbId)}`) || 0) > nowMs);
+  const p10 = normalizePhoneLast10(msg.phone_e164 || msg.phone_number || msg.raw_phone);
+  const isPhoneRead = p10.length >= 10 && (optimisticReadLeadKeys.get(`phone:${p10}`) || 0) > nowMs;
+  if (isAllRead || isIdRead || isLeadRead || isPhoneRead) {
+    return {
+      ...msg,
+      is_read: true,
+      read_at: msg.read_at || new Date(nowMs).toISOString(),
+    };
+  }
+  return msg;
+}
+
+function parseValidTimestampMs(value: unknown): number | null {
+  if (!value) return null;
+  const ms = new Date(value as string | number | Date).getTime();
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
 
 function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?: string): SMSStatus {
   const s = String(rawStatus || '').trim().toUpperCase();
@@ -404,16 +473,37 @@ function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?:
 }
 
 function mapServerSmsRecord(r: any): SMSMessage {
-  const ts = r.sentAt
-    ? new Date(r.sentAt).toISOString()
-    : r.createdAt
-    ? new Date(r.createdAt).toISOString()
-    : new Date().toISOString();
-  const deliveredIso = r.deliveredAt ? new Date(r.deliveredAt).toISOString() : undefined;
+  const dirUpper = String(r.direction || '').toUpperCase() === 'INBOUND' ? 'INBOUND' : 'OUTBOUND';
+  const createdMs = parseValidTimestampMs(r.createdAt);
+  const sentMs = parseValidTimestampMs(r.sentAt);
+  // Anchor on server createdAt for inbound (and prevent future-skewed sentAt from pinning old SMS on top).
+  // Never synthesize Date.now() for rows with missing DB timestamps.
+  let chosenMs: number;
+  if (dirUpper === 'INBOUND') {
+    if (createdMs !== null) {
+      chosenMs = createdMs;
+    } else if (sentMs !== null) {
+      chosenMs = sentMs;
+    } else {
+      chosenMs = 0;
+    }
+  } else {
+    if (sentMs !== null && createdMs !== null) {
+      chosenMs = sentMs > createdMs + 60_000 ? createdMs : sentMs;
+    } else if (sentMs !== null) {
+      chosenMs = sentMs;
+    } else if (createdMs !== null) {
+      chosenMs = createdMs;
+    } else {
+      chosenMs = 0;
+    }
+  }
+  const ts = new Date(chosenMs).toISOString();
+  const deliveredMs = parseValidTimestampMs(r.deliveredAt);
+  const deliveredIso = deliveredMs !== null ? new Date(deliveredMs).toISOString() : undefined;
   const rawPhone = String(r.phone || '');
   const norm = validateAndNormalizePhone(rawPhone);
   const text = String(r.message || r.content || '');
-  const dirUpper = String(r.direction || '').toUpperCase() === 'INBOUND' ? 'INBOUND' : 'OUTBOUND';
   const pid = r.externalMessageId || `srv_${dirUpper === 'INBOUND' ? 'in' : 'out'}_${r.id}`;
   const status = normalizeServerSmsStatus(r.status, dirUpper, text);
   const { characterCount, segmentsCount } = calculateSmsSegments(text);
@@ -460,6 +550,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   if (!token) return;
 
   lastSmsSync = now;
+  const mySeq = ++smsSyncSeq;
   try {
     const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
     const syncLimit = sinceParam ? 500 : 2000;
@@ -476,8 +567,21 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     if (!res.ok) return;
     const parsed = await parseJsonResponseSafe<any>(res, 'SMS messages sync');
     if (parsed.isHtml || !parsed.data) return;
+
+    // Discard stale response if a newer sync or local read mutation happened while in-flight
+    if (mySeq !== smsSyncSeq) return;
+
     const serverRows: any[] = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
     if (serverRows.length === 0) {
+      if (!sinceParam) {
+        const localOnly = inMemorySmsMessages.filter((m) => typeof m.db_id !== 'number');
+        if (localOnly.length !== inMemorySmsMessages.length) {
+          saveAllSMSMessages(localOnly);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { added: 0, updated: true } }));
+          }
+        }
+      }
       lastSmsSyncIso = new Date().toISOString();
       return;
     }
@@ -489,7 +593,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     const makeSyncBucket = (m: SMSMessage): string | null => {
       const trimmed = String(m.content || '').trim();
       if (!trimmed) return null;
-      const ts = new Date(m.sent_at || m.received_at || m.created_at).getTime();
+      const ts = new Date(m.received_at || m.sent_at || m.created_at).getTime();
       if (!Number.isFinite(ts) || ts <= 0) return null;
       const phoneKey = normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone) || String(m.lead_id || '');
       return `${m.direction}:${phoneKey}:${Math.floor(ts / 120000)}:${trimmed}`;
@@ -502,11 +606,95 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
       if (bucket && !byContentBucket.has(bucket)) byContentBucket.set(bucket, idx);
     });
 
+    // On full sync (no since param), rebuild authoritatively from serverRows so timestamps, read states,
+    // and removals are always exact, preserving only local-only unsynced records (no db_id).
+    if (!sinceParam) {
+      const authoritative: SMSMessage[] = [];
+      const seenDbIds = new Set<number>();
+      const seenPids = new Set<string>();
+      const seenBuckets = new Set<string>();
+      let addedCount = 0;
+      let changed = false;
+
+      for (const r of serverRows) {
+        const mapped = applyOptimisticReadOverride(mapServerSmsRecord(r));
+        if (typeof mapped.db_id === 'number') {
+          if (seenDbIds.has(mapped.db_id)) continue;
+          seenDbIds.add(mapped.db_id);
+        }
+        if (mapped.provider_message_id) {
+          seenPids.add(mapped.provider_message_id);
+        }
+        const bucket = makeSyncBucket(mapped);
+        if (bucket) seenBuckets.add(bucket);
+
+        const existingIdx =
+          (typeof mapped.db_id === 'number' ? byDbId.get(mapped.db_id) : undefined) ??
+          (mapped.provider_message_id ? byPid.get(mapped.provider_message_id) : undefined) ??
+          (bucket ? byContentBucket.get(bucket) : undefined);
+
+        if (existingIdx !== undefined) {
+          const cur = existing[existingIdx];
+          const mergedRow: SMSMessage = {
+            ...mapped,
+            reply_analysis: cur.reply_analysis || mapped.reply_analysis,
+            sms_type: cur.sms_type || mapped.sms_type,
+            business_name: mapped.business_name || cur.business_name,
+            contact_name: mapped.contact_name || cur.contact_name,
+          };
+          if (
+            cur.is_read !== mergedRow.is_read ||
+            cur.read_at !== mergedRow.read_at ||
+            cur.status !== mergedRow.status ||
+            cur.created_at !== mergedRow.created_at ||
+            cur.db_id !== mergedRow.db_id ||
+            cur.lead_id !== mergedRow.lead_id
+          ) {
+            changed = true;
+          }
+          authoritative.push(mergedRow);
+        } else {
+          addedCount += 1;
+          changed = true;
+          authoritative.push(mapped);
+        }
+      }
+
+      // Preserve only client-only unsynced messages (e.g., locally recorded failed attempts with no db_id)
+      const unsyncedLocal = existing.filter((e) => {
+        if (typeof e.db_id === 'number') return false;
+        if (e.provider_message_id && seenPids.has(e.provider_message_id)) return false;
+        const b = makeSyncBucket(e);
+        if (b && seenBuckets.has(b)) return false;
+        return true;
+      });
+
+      const nextAll = [...authoritative, ...unsyncedLocal].sort((a, b) => {
+        const diff =
+          new Date(b.received_at || b.sent_at || b.created_at).getTime() -
+          new Date(a.received_at || a.sent_at || a.created_at).getTime();
+        if (diff !== 0) return diff;
+        return Number(b.db_id || 0) - Number(a.db_id || 0);
+      });
+
+      if (nextAll.length !== existing.length) changed = true;
+      saveAllSMSMessages(nextAll);
+      lastSmsSyncIso = new Date().toISOString();
+      if (changed && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sms-messages-updated', {
+            detail: { added: addedCount, updated: changed },
+          })
+        );
+      }
+      return;
+    }
+
     const fresh: SMSMessage[] = [];
     let mutatedExisting = false;
 
     for (const r of serverRows) {
-      const mapped = mapServerSmsRecord(r);
+      const mapped = applyOptimisticReadOverride(mapServerSmsRecord(r));
       const pid = mapped.provider_message_id;
       const bucket = makeSyncBucket(mapped);
       const existingIdx =
@@ -529,19 +717,24 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
           cur.is_read !== nextIsRead ||
           cur.read_at !== nextReadAt ||
           cur.lead_id !== nextLeadId ||
-          cur.provider_message_id !== nextPid
+          cur.provider_message_id !== nextPid ||
+          cur.created_at !== mapped.created_at
         ) {
           existing[existingIdx] = {
             ...cur,
             db_id: mapped.db_id ?? cur.db_id,
             provider_message_id: nextPid,
             lead_id: nextLeadId,
-            business_name: cur.business_name || mapped.business_name,
-            contact_name: cur.contact_name || mapped.contact_name,
+            business_name: mapped.business_name || cur.business_name,
+            contact_name: mapped.contact_name || cur.contact_name,
             status: nextStatus,
             delivered_at: nextDeliveredAt,
+            sent_at: mapped.sent_at ?? cur.sent_at,
+            received_at: mapped.received_at ?? cur.received_at,
+            created_at: mapped.created_at,
             is_read: nextIsRead,
             read_at: nextReadAt,
+            metadata: { ...(cur.metadata || {}), ...(mapped.metadata || {}) },
           };
           mutatedExisting = true;
         }
@@ -551,35 +744,14 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
       fresh.push(mapped);
     }
 
-    // On full sync (no since param), replace cache directly instead of skipping/merging stale snapshots
-    if (!sinceParam) {
-      const replaced = [
-        ...fresh,
-        ...existing.filter(
-          (e) =>
-            !fresh.some(
-              (f) =>
-                (typeof f.db_id === 'number' && f.db_id === e.db_id) ||
-                (f.provider_message_id && f.provider_message_id === e.provider_message_id)
-            )
-        ),
-      ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-      saveAllSMSMessages(replaced);
-      lastSmsSyncIso = new Date().toISOString();
-      if ((fresh.length > 0 || mutatedExisting) && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('sms-messages-updated', {
-            detail: { added: fresh.length, updated: mutatedExisting },
-          })
-        );
-      }
-      return;
-    }
-
     if (fresh.length > 0 || mutatedExisting) {
-      const merged = [...fresh, ...existing].sort(
-        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      );
+      const merged = [...fresh, ...existing].sort((a, b) => {
+        const diff =
+          new Date(b.received_at || b.sent_at || b.created_at).getTime() -
+          new Date(a.received_at || a.sent_at || a.created_at).getTime();
+        if (diff !== 0) return diff;
+        return Number(b.db_id || 0) - Number(a.db_id || 0);
+      });
       saveAllSMSMessages(merged);
       lastSmsSyncIso = new Date().toISOString();
       if (typeof window !== 'undefined') {
@@ -667,10 +839,69 @@ export async function fetchUnreadSMSSummary(): Promise<{
   }
 }
 
+export function getCachedSMSMessages(leadId?: string): SMSMessage[] {
+  const messages: SMSMessage[] = inMemorySmsMessages.map(applyOptimisticReadOverride);
+  if (leadId) {
+    return messages
+      .filter((m) => String(m.lead_id) === String(leadId))
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  }
+  return messages;
+}
+
 export async function markLeadSMSAsRead(
-  leadId: string | number,
-  messageIds?: number[]
+  leadId?: string | number,
+  messageIds?: number[],
+  phone?: string
 ): Promise<{ success: boolean; unreadCount?: number; markedCount?: number }> {
+  const leadStr = leadId !== undefined && leadId !== null ? String(leadId).trim() : '';
+  const phoneLast10 = normalizePhoneLast10(phone);
+
+  // Optimistically mark matching messages read right away and invalidate stale in-flight syncs
+  smsSyncSeq += 1;
+  recordOptimisticRead({
+    leadIds: leadStr ? [leadStr] : [],
+    phone,
+    messageIds,
+  });
+
+  try {
+    const msgs: SMSMessage[] = [...inMemorySmsMessages];
+    if (msgs.length > 0) {
+      const nowIso = new Date().toISOString();
+      let changed = false;
+      const updated = msgs.map((m) => {
+        if (m.direction !== 'INBOUND' || m.is_read === true) return m;
+        const matchesLead =
+          Boolean(leadStr) &&
+          (String(m.lead_id) === leadStr ||
+            (m.metadata?.leadDbId !== undefined && String(m.metadata.leadDbId) === leadStr));
+        const matchesPhone =
+          phoneLast10.length >= 10 &&
+          normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone) === phoneLast10;
+        const matchesId =
+          Array.isArray(messageIds) &&
+          messageIds.length > 0 &&
+          typeof m.db_id === 'number' &&
+          messageIds.includes(m.db_id);
+
+        if (matchesLead || matchesPhone || matchesId) {
+          changed = true;
+          return { ...m, is_read: true, read_at: m.read_at || nowIso };
+        }
+        return m;
+      });
+      if (changed) {
+        saveAllSMSMessages(updated);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { added: 0, updated: true } }));
+        }
+      }
+    }
+  } catch {
+    // ignore local cache update failure
+  }
+
   const token = await getAuthToken();
   if (!token) {
     return { success: false };
@@ -685,7 +916,8 @@ export async function markLeadSMSAsRead(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        leadId: String(leadId),
+        ...(leadStr ? { leadId: leadStr } : {}),
+        ...(phone ? { phone } : {}),
         ...(Array.isArray(messageIds) && messageIds.length > 0 ? { messageIds } : {}),
       }),
     });
@@ -697,27 +929,38 @@ export async function markLeadSMSAsRead(
     const parsed = await parseJsonResponseSafe<any>(res, 'Mark SMS read');
     const data = parsed.data || {};
 
-    // Update local message cache metadata cleanly (never authoritative)
+    recordOptimisticRead({
+      leadIds: [leadStr, data?.leadId, data?.leadDbId],
+      phone,
+      messageIds,
+    });
+
+    // Ensure canonical server leadId/leadDbId matches are also marked read in memory
     try {
       const msgs: SMSMessage[] = [...inMemorySmsMessages];
-      if (msgs.length > 0) {
+      if (msgs.length > 0 && (data?.leadId || data?.leadDbId)) {
         const nowIso = new Date().toISOString();
-        const leadStr = String(leadId);
         let changed = false;
         const updated = msgs.map((m) => {
-          if (
-            m.direction === 'INBOUND' &&
-            (m.lead_id === leadStr || (data?.leadId && m.lead_id === String(data.leadId))) &&
-            (!messageIds || messageIds.length === 0 || (m.db_id && messageIds.includes(m.db_id)))
-          ) {
-            if (m.is_read !== true) {
-              changed = true;
-              return { ...m, is_read: true, read_at: nowIso };
-            }
+          if (m.direction !== 'INBOUND' || m.is_read === true) return m;
+          const matchesCanonical =
+            (data?.leadId && String(m.lead_id) === String(data.leadId)) ||
+            (data?.leadDbId !== undefined &&
+              data?.leadDbId !== null &&
+              (String(m.lead_id) === String(data.leadDbId) ||
+                String(m.metadata?.leadDbId) === String(data.leadDbId)));
+          if (matchesCanonical) {
+            changed = true;
+            return { ...m, is_read: true, read_at: m.read_at || nowIso };
           }
           return m;
         });
-        if (changed) saveAllSMSMessages(updated);
+        if (changed) {
+          saveAllSMSMessages(updated);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { added: 0, updated: true } }));
+          }
+        }
       }
     } catch {
       // ignore local cache update failure
@@ -727,7 +970,7 @@ export async function markLeadSMSAsRead(
       window.dispatchEvent(
         new CustomEvent('sms-unread-changed', {
           detail: {
-            leadId: String(data?.leadId || leadId),
+            leadId: String(data?.leadId || leadStr),
             leadDbId: data?.leadDbId,
             unreadCount: Number(data?.unreadCount ?? 0),
           },
@@ -746,6 +989,65 @@ export async function markLeadSMSAsRead(
   }
 }
 
+export async function markAllSMSAsRead(): Promise<{ success: boolean; markedCount?: number }> {
+  smsSyncSeq += 1;
+  recordOptimisticRead({ markAll: true });
+
+  try {
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    const updated = inMemorySmsMessages.map((m) => {
+      if (m.direction === 'INBOUND' && m.is_read !== true) {
+        changed = true;
+        return { ...m, is_read: true, read_at: m.read_at || nowIso };
+      }
+      return m;
+    });
+    if (changed) {
+      saveAllSMSMessages(updated);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { added: 0, updated: true } }));
+      }
+    }
+  } catch {
+    // ignore local update failure
+  }
+
+  const token = await getAuthToken();
+  if (!token) {
+    return { success: false };
+  }
+
+  try {
+    const res = await fetch('/api/sms/read', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ markAll: true }),
+    });
+    if (!res.ok) return { success: false };
+    const parsed = await parseJsonResponseSafe<any>(res, 'Mark all SMS read');
+    const data = parsed.data || {};
+    recordOptimisticRead({ markAll: true });
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('sms-unread-changed', {
+          detail: { markAll: true, unreadCount: 0 },
+        })
+      );
+    }
+
+    return { success: true, markedCount: Number(data?.markedCount ?? 0) };
+  } catch (e) {
+    console.warn('Failed to mark all SMS messages as read', e);
+    return { success: false };
+  }
+}
+
 export async function getSMSMessages(leadId?: string, forceSync = false): Promise<SMSMessage[]> {
   try {
     await syncSMSMessagesFromServer(forceSync);
@@ -753,13 +1055,7 @@ export async function getSMSMessages(leadId?: string, forceSync = false): Promis
     console.warn('SMS sync failed, using cached data', e);
   }
   try {
-    const messages: SMSMessage[] = [...inMemorySmsMessages];
-    if (leadId) {
-      return messages
-        .filter((m) => String(m.lead_id) === String(leadId))
-        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-    }
-    return messages;
+    return getCachedSMSMessages(leadId);
   } catch (e) {
     console.error('Error reading SMS cache', e);
     return [];
@@ -1537,8 +1833,8 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     );
   }
 
-  // Replying to a lead clears its unread SMS indicator for the active user
-  await markLeadSMSAsRead(lead.lead_id);
+  // Replying to a lead clears its unread SMS indicator for the active user (including phone-matched leads)
+  await markLeadSMSAsRead(lead.lead_id, undefined, phoneVal.e164 || lead.phone_e164 || lead.phone);
 
   return { success: true, message, activity };
 }

@@ -609,6 +609,11 @@ export function App() {
 
     const onUnreadChanged = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
+      if (detail?.markAll === true) {
+        setUnreadSmsByLead({});
+        refreshUnreadSms();
+        return;
+      }
       const targetLeadId = detail?.leadId ? String(detail.leadId) : undefined;
       const nextCount = typeof detail?.unreadCount === 'number' ? detail.unreadCount : undefined;
       if (targetLeadId && nextCount !== undefined) {

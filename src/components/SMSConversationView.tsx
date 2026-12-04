@@ -90,21 +90,20 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       if (cancelled) return;
       setMessages(loaded);
 
-      const unreadIds = loaded
-        .filter((m) => m.direction === 'INBOUND' && m.is_read === false && typeof m.db_id === 'number')
-        .map((m) => m.db_id as number);
+      const hasUnread = loaded.some((m) => m.direction === 'INBOUND' && m.is_read === false);
 
-      if (unreadIds.length > 0 || unreadSmsCountRef.current > 0) {
+      if (hasUnread || unreadSmsCountRef.current > 0) {
         const res = await markLeadSMSAsRead(
           lead.lead_id,
-          unreadIds.length > 0 ? unreadIds : undefined
+          undefined,
+          lead.phone_e164 || lead.phone
         );
         if (!cancelled && res.success) {
           unreadSmsCountRef.current = 0;
           const nowIso = new Date().toISOString();
           setMessages((prev) =>
             prev.map((m) =>
-              m.direction === 'INBOUND' && (unreadIds.length === 0 || (m.db_id && unreadIds.includes(m.db_id)))
+              m.direction === 'INBOUND'
                 ? { ...m, is_read: true, read_at: m.read_at || nowIso }
                 : m
             )
@@ -137,7 +136,14 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       window.removeEventListener('focus', onExternalUpdate);
       window.removeEventListener('sms-messages-updated', onExternalUpdate);
     };
-  }, [lead.lead_id]);
+  }, [lead.lead_id, lead.phone_e164, lead.phone]);
+
+  // If a new unread SMS arrives for the currently open conversation, mark it read immediately
+  useEffect(() => {
+    if (unreadSmsCount > 0) {
+      markLeadSMSAsRead(lead.lead_id, undefined, lead.phone_e164 || lead.phone).catch(() => {});
+    }
+  }, [unreadSmsCount, lead.lead_id, lead.phone_e164, lead.phone]);
   const [replyInput, setReplyInput] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
