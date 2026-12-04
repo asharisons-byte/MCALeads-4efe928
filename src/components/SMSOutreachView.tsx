@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { Lead, SMSMessage, SMSType } from '../types';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { Lead, SMSMessage, SMSType, LeadSMSUnreadInfo } from '../types';
 import {
   getSMSMessages,
   getOptOutRegistry,
@@ -28,12 +28,20 @@ import {
 
 interface SMSOutreachViewProps {
   leads: Lead[];
+  unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
   onSelectLead: (lead: Lead) => void;
   onRefreshLeads?: () => void;
 }
 
+function getMessageTimestampMs(msg: SMSMessage): number {
+  const raw = msg.received_at || msg.sent_at || msg.created_at;
+  const ts = raw ? new Date(raw).getTime() : 0;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   leads,
+  unreadSmsByLead = {},
   onSelectLead,
   onRefreshLeads,
 }) => {
@@ -64,12 +72,14 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onExternalUpdate);
     window.addEventListener('sms-messages-updated', onExternalUpdate);
+    window.addEventListener('sms-unread-changed', onExternalUpdate);
     return () => {
       cancelled = true;
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onExternalUpdate);
       window.removeEventListener('sms-messages-updated', onExternalUpdate);
+      window.removeEventListener('sms-unread-changed', onExternalUpdate);
     };
   }, []);
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
@@ -87,11 +97,25 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     if (onRefreshLeads) onRefreshLeads();
   }
 
+  const isMessageUnread = useCallback(
+    (msg: SMSMessage): boolean => {
+      if (msg.direction !== 'INBOUND') return false;
+      if (msg.is_read === false) return true;
+      if (msg.is_read === true) return false;
+      const leadUnread =
+        unreadSmsByLead?.[msg.lead_id] ||
+        (msg.metadata?.leadDbId !== undefined ? unreadSmsByLead?.[String(msg.metadata.leadDbId)] : undefined);
+      return Boolean(leadUnread && leadUnread.unreadCount > 0);
+    },
+    [unreadSmsByLead]
+  );
+
   // Summary Metrics
   const metrics = useMemo(() => {
     const total = messages.length;
     const outbound = messages.filter((m) => m.direction === 'OUTBOUND').length;
     const inbound = messages.filter((m) => m.direction === 'INBOUND').length;
+    const unreadInbound = messages.filter((m) => isMessageUnread(m)).length;
     const uniqueLeads = new Set(messages.map((m) => m.lead_id)).size;
     const optOutCount = optOuts.length;
     const optOutRate = outbound > 0 ? ((optOutCount / outbound) * 100).toFixed(1) : '0.0';
@@ -100,15 +124,18 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       total,
       outbound,
       inbound,
+      unreadInbound,
       uniqueLeads,
       optOutCount,
       optOutRate,
     };
-  }, [messages, optOuts]);
+  }, [messages, optOuts, isMessageUnread]);
 
-  // Filtered Messages
+  // Filtered & WhatsApp-style sorted Messages:
+  // 1) All unread received (inbound) SMS pinned at the very top (newest first)
+  // 2) All other messages sorted newest first by received_at / sent_at / created_at
   const filteredMessages = useMemo(() => {
-    return messages.filter((m) => {
+    const filtered = messages.filter((m) => {
       // Tab filter
       if (filterTab === 'OUTBOUND' && m.direction !== 'OUTBOUND') return false;
       if (filterTab === 'INBOUND' && m.direction !== 'INBOUND') return false;
@@ -125,7 +152,18 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       }
       return true;
     });
-  }, [messages, filterTab, searchQuery]);
+
+    return [...filtered].sort((a, b) => {
+      if (filterTab === 'INBOUND' || filterTab === 'ALL') {
+        const aUnread = isMessageUnread(a) ? 1 : 0;
+        const bUnread = isMessageUnread(b) ? 1 : 0;
+        if (aUnread !== bUnread) return bUnread - aUnread;
+      }
+      const tsDiff = getMessageTimestampMs(b) - getMessageTimestampMs(a);
+      if (tsDiff !== 0) return tsDiff;
+      return Number(b.db_id || 0) - Number(a.db_id || 0);
+    });
+  }, [messages, filterTab, searchQuery, isMessageUnread]);
 
   function handleOpenComposer(lead: Lead, prefill?: string, stepType?: SMSType) {
     setComposerLead(lead);
@@ -186,14 +224,31 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           <div className="text-[11px] text-slate-400 mt-0.5">Sophia outreach scripts</div>
         </div>
 
-        <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
+        <button
+          type="button"
+          onClick={() => setFilterTab('INBOUND')}
+          className={`text-left bg-slate-900/80 border rounded-xl p-4 transition-colors cursor-pointer ${
+            filterTab === 'INBOUND'
+              ? 'border-sky-500 ring-1 ring-sky-500/40 bg-sky-950/30'
+              : 'border-slate-800 hover:border-sky-500/50'
+          }`}
+        >
           <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-            <span>Inbound Replies</span>
+            <span className="flex items-center gap-1.5">
+              Inbound Replies
+              {metrics.unreadInbound > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-sky-500 text-white">
+                  {metrics.unreadInbound} new
+                </span>
+              )}
+            </span>
             <ArrowDownLeft className="w-4 h-4 text-sky-400" />
           </div>
           <div className="text-xl font-bold text-sky-400 font-mono">{metrics.inbound}</div>
-          <div className="text-[11px] text-slate-400 mt-0.5">Analyzed by Sophia</div>
-        </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            {metrics.unreadInbound > 0 ? 'Unread pinned at top' : 'Analyzed by Sophia'}
+          </div>
+        </button>
 
         <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
           <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
@@ -225,19 +280,32 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                 <button
                   key={tab}
                   onClick={() => setFilterTab(tab)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
                     filterTab === tab
                       ? 'bg-sky-600 text-white'
                       : 'text-slate-400 hover:text-white hover:bg-slate-800'
                   }`}
                 >
-                  {tab === 'ALL'
-                    ? `All (${metrics.total})`
-                    : tab === 'OUTBOUND'
-                    ? `Outbound (${metrics.outbound})`
-                    : tab === 'INBOUND'
-                    ? `Inbound (${metrics.inbound})`
-                    : `Opted Out (${metrics.optOutCount})`}
+                  <span>
+                    {tab === 'ALL'
+                      ? `All (${metrics.total})`
+                      : tab === 'OUTBOUND'
+                      ? `Outbound (${metrics.outbound})`
+                      : tab === 'INBOUND'
+                      ? `Inbound Replies (${metrics.inbound})`
+                      : `Opted Out (${metrics.optOutCount})`}
+                  </span>
+                  {tab === 'INBOUND' && metrics.unreadInbound > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                        filterTab === 'INBOUND'
+                          ? 'bg-white text-sky-700'
+                          : 'bg-sky-500 text-white'
+                      }`}
+                    >
+                      {metrics.unreadInbound}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -270,6 +338,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   const lead = leads.find((l) => messageMatchesLead(msg, l));
                   const isOutbound = msg.direction === 'OUTBOUND';
                   const isFailed = msg.status === 'FAILED';
+                  const unread = isMessageUnread(msg);
+                  const displayTime = msg.received_at || msg.sent_at || msg.created_at;
 
                   return (
                     <div
@@ -278,11 +348,19 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                       className={`p-4 hover:bg-slate-800/50 transition-colors cursor-pointer flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 ${
                         activeThreadLead && lead && activeThreadLead.lead_id === lead.lead_id
                           ? 'bg-slate-800/70 border-l-2 border-sky-500'
+                          : unread
+                          ? 'bg-sky-500/10 border-l-2 border-sky-400'
                           : ''
                       }`}
                     >
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 mb-1">
+                          {unread && (
+                            <span
+                              className="w-2 h-2 rounded-full bg-sky-400 shrink-0"
+                              title="Unread SMS"
+                            />
+                          )}
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase flex items-center gap-1 ${
                               isFailed
@@ -309,9 +387,9 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                             {msg.business_name || lead?.business_name || 'Contractor'}
                           </span>
 
-                          {!isOutbound && msg.is_read === false && (
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-sky-500/20 text-sky-300 border border-sky-400/40">
-                              NEW
+                          {unread && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-sky-500 text-white">
+                              UNREAD
                             </span>
                           )}
 
@@ -328,14 +406,20 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                           )}
                         </div>
 
-                        <p className="text-xs text-slate-300 line-clamp-2 leading-relaxed">
+                        <p
+                          className={`text-xs line-clamp-2 leading-relaxed ${
+                            unread ? 'text-white font-medium' : 'text-slate-300'
+                          }`}
+                        >
                           "{msg.content}"
                         </p>
 
                         <div className="flex items-center gap-3 mt-1.5 text-[11px] text-slate-400">
                           <span className="font-mono text-slate-400">{msg.phone_number}</span>
                           <span>•</span>
-                          <span>{new Date(msg.created_at).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                          <span className={unread ? 'text-sky-300 font-semibold' : ''}>
+                            {new Date(displayTime).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                          </span>
                           {msg.segments_count && (
                             <>
                               <span>•</span>
@@ -393,6 +477,11 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             <SMSConversationView
               lead={activeThreadLead}
               messages={messages}
+              unreadSmsCount={
+                unreadSmsByLead?.[activeThreadLead.lead_id]?.unreadCount ||
+                (activeThreadLead.id ? unreadSmsByLead?.[String(activeThreadLead.id)]?.unreadCount : 0) ||
+                0
+              }
               onOpenComposer={(prefill, stepType) => handleOpenComposer(activeThreadLead, prefill, stepType)}
               onMessageChange={refreshData}
             />

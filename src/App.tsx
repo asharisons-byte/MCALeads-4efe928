@@ -1552,6 +1552,7 @@ export function App() {
           ) : currentTab === 'sms' ? (
             <SMSOutreachView
               leads={leads}
+              unreadSmsByLead={unreadSmsByLead}
               onSelectLead={(lead) => setSelectedLead(lead)}
               onRefreshLeads={async () => setLeads(await getLeads())}
             />
