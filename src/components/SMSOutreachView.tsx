@@ -7,6 +7,9 @@ import {
   messageMatchesLead,
   markLeadSMSAsRead,
   markAllSMSAsRead,
+  getLatestSMSMessageTimestampMs,
+  isSMSMessageUnread,
+  sortSMSMessages,
 } from '../services/messagingService';
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
@@ -35,15 +38,6 @@ interface SMSOutreachViewProps {
   unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
   onSelectLead: (lead: Lead) => void;
   onRefreshLeads?: () => void;
-}
-
-function getMessageTimestampMs(msg: SMSMessage): number {
-  const raw =
-    msg.direction === 'INBOUND'
-      ? msg.created_at || msg.received_at || msg.sent_at
-      : msg.sent_at || msg.created_at || msg.received_at;
-  const ts = raw ? new Date(raw).getTime() : 0;
-  return Number.isFinite(ts) && ts > 0 ? ts : 0;
 }
 
 function buildFallbackLeadFromMessage(msg: SMSMessage): Lead {
@@ -124,6 +118,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'ALL' | 'OUTBOUND' | 'INBOUND' | 'OPTED_OUT'>('ALL');
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const [activeThreadLead, setActiveThreadLead] = useState<Lead | null>(null);
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
@@ -156,17 +151,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   );
 
   const isMessageUnread = useCallback(
-    (msg: SMSMessage): boolean => {
-      if (msg.direction !== 'INBOUND') return false;
-      if (msg.is_read === false) return true;
-      if (msg.is_read === true) return false;
-      const leadUnread =
-        unreadSmsByLead?.[msg.lead_id] ||
-        (msg.metadata?.leadDbId !== undefined
-          ? unreadSmsByLead?.[String(msg.metadata.leadDbId)]
-          : undefined);
-      return Boolean(leadUnread && leadUnread.unreadCount > 0);
-    },
+    (msg: SMSMessage): boolean => isSMSMessageUnread(msg, unreadSmsByLead),
     [unreadSmsByLead]
   );
 
@@ -284,6 +269,9 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       if (filterTab === 'INBOUND' && m.direction !== 'INBOUND') return false;
       if (filterTab === 'OPTED_OUT' && !m.opt_out_status && m.status !== 'OPTED_OUT') return false;
 
+      // Unread filter
+      if (unreadOnly && !isMessageUnread(m)) return false;
+
       // Search query
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -296,17 +284,11 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       return true;
     });
 
-    return [...filtered].sort((a, b) => {
-      if (filterTab === 'INBOUND' || filterTab === 'ALL') {
-        const aUnread = isMessageUnread(a) ? 1 : 0;
-        const bUnread = isMessageUnread(b) ? 1 : 0;
-        if (aUnread !== bUnread) return bUnread - aUnread;
-      }
-      const tsDiff = getMessageTimestampMs(b) - getMessageTimestampMs(a);
-      if (tsDiff !== 0) return tsDiff;
-      return Number(b.db_id || 0) - Number(a.db_id || 0);
+    return sortSMSMessages(filtered, {
+      unreadSmsByLead,
+      prioritizeUnread: filterTab === 'INBOUND' || filterTab === 'ALL',
     });
-  }, [uniqueMessages, filterTab, searchQuery, isMessageUnread]);
+  }, [uniqueMessages, filterTab, unreadOnly, isMessageUnread, searchQuery, unreadSmsByLead]);
 
   function handleOpenComposer(lead: Lead, prefill?: string, stepType?: SMSType) {
     setComposerLead(lead);
@@ -453,7 +435,36 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex items-center gap-2 w-full sm:w-auto flex-wrap sm:flex-nowrap">
+              <button
+                type="button"
+                aria-pressed={unreadOnly}
+                onClick={() => {
+                  const next = !unreadOnly;
+                  setUnreadOnly(next);
+                  if (next && filterTab === 'OUTBOUND') {
+                    setFilterTab('ALL');
+                  }
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors ${
+                  unreadOnly
+                    ? 'bg-sky-600 hover:bg-sky-500 border-sky-500 text-white shadow-sm shadow-sky-600/30'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+                title={unreadOnly ? 'Show all messages' : 'Show only unread messages'}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Unread Only</span>
+                {metrics.unreadInbound > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                      unreadOnly ? 'bg-white text-sky-700' : 'bg-sky-500 text-white'
+                    }`}
+                  >
+                    {metrics.unreadInbound}
+                  </span>
+                )}
+              </button>
               {metrics.unreadInbound > 0 && (
                 <button
                   type="button"
@@ -484,10 +495,23 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             {filteredMessages.length === 0 ? (
               <div className="p-12 text-center text-slate-500">
                 <MessageSquare className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-                <p className="text-sm font-semibold text-slate-300">No messages match your filter</p>
-                <p className="text-xs text-slate-400 mt-1">
-                  Adjust your search or send a new SMS to initiate outreach.
+                <p className="text-sm font-semibold text-slate-300">
+                  {unreadOnly ? 'No unread messages' : 'No messages match your filter'}
                 </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  {unreadOnly
+                    ? 'You are all caught up. Turn off Unread Only to view all messages.'
+                    : 'Adjust your search or send a new SMS to initiate outreach.'}
+                </p>
+                {unreadOnly && (
+                  <button
+                    type="button"
+                    onClick={() => setUnreadOnly(false)}
+                    className="mt-3 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 hover:text-white text-xs font-semibold transition-colors"
+                  >
+                    Show All Messages
+                  </button>
+                )}
               </div>
             ) : (
               <div className="divide-y divide-slate-800/80">
@@ -496,7 +520,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   const isOutbound = msg.direction === 'OUTBOUND';
                   const isFailed = msg.status === 'FAILED';
                   const unread = isMessageUnread(msg);
-                  const displayMs = getMessageTimestampMs(msg);
+                  const displayMs = getLatestSMSMessageTimestampMs(msg);
                   const displayTimeLabel =
                     displayMs > 0
                       ? new Date(displayMs).toLocaleDateString([], {

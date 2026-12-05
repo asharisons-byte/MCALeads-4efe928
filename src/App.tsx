@@ -78,9 +78,14 @@ import { normalizeAppRole } from './utils/roleUtils';
 import AcceptInvitePage from './components/AcceptInvitePage.js';
 import {
   removeDeletedIdsFromSelection,
+  filterAndSortLeads,
+  getCanonicalLeadId,
+  leadMatchesId,
+  resolveNextLeadInOrderedCollection,
   type LeadPageQueryContext,
   type BulkDeleteResult,
 } from './utils/leadSelection';
+import { loadTableState } from './types/tableFilters';
 
 export function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -108,6 +113,9 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set());
+  const [leadTablePageContext, setLeadTablePageContext] = useState<LeadPageQueryContext | null>(null);
+  const [customLeadListIds, setCustomLeadListIds] = useState<string[] | null>(null);
+  const previousOrderedLeadIdsRef = useRef<string[]>([]);
   const [currentTab, setCurrentTab] = useState<NavigationItem>('dashboard');
   const [currentPage, setCurrentPage] = useState(1);
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
@@ -186,6 +194,98 @@ export function App() {
     if (!searchQuery.trim()) return [];
     return filteredLeads.slice(0, 6);
   }, [filteredLeads, searchQuery]);
+
+  const handleOpenLeadDetail = useCallback((lead: Lead, listContext?: Lead[]) => {
+    if (Array.isArray(listContext) && listContext.length > 0) {
+      setCustomLeadListIds(listContext.map((l) => getCanonicalLeadId(l)).filter(Boolean));
+    } else {
+      setCustomLeadListIds(null);
+    }
+    previousOrderedLeadIdsRef.current = [];
+    setSelectedLead(lead);
+  }, []);
+
+  const orderedLeadsForDetail = useMemo(() => {
+    if (customLeadListIds && customLeadListIds.length > 0) {
+      const resolvedCustom = customLeadListIds
+        .map((id) => leads.find((l) => leadMatchesId(l, id)))
+        .filter((l): l is Lead => Boolean(l));
+      if (searchQuery.trim() || filters.stages.length > 0 || filters.locations.length > 0) {
+        return filterAndSortLeads(
+          resolvedCustom,
+          {
+            view: 'All Leads',
+            columnFilters: {},
+            sortField: leadTablePageContext?.sortField || 'lead_score',
+            sortOrder: leadTablePageContext?.sortOrder || 'desc',
+            searchQuery,
+            stages: filters.stages,
+            locations: filters.locations,
+          },
+          activities
+        );
+      }
+      return resolvedCustom;
+    }
+
+    const savedTableState = loadTableState();
+    return filterAndSortLeads(
+      leads,
+      {
+        view: leadTablePageContext?.view ?? savedTableState?.currentView ?? 'All Leads',
+        columnFilters: leadTablePageContext?.columnFilters ?? savedTableState?.columnFilters ?? {},
+        sortField:
+          leadTablePageContext?.sortField ?? String(savedTableState?.sortField || 'lead_score'),
+        sortOrder: leadTablePageContext?.sortOrder ?? savedTableState?.sortOrder ?? 'desc',
+        searchQuery,
+        stages: filters.stages,
+        locations: filters.locations,
+      },
+      activities
+    );
+  }, [customLeadListIds, leads, leadTablePageContext, searchQuery, filters, activities]);
+
+  const nextLeadResolution = useMemo(() => {
+    if (!selectedLead) {
+      return { nextLead: null, nextLeadIndex: -1, currentIndex: -1, orderedIds: [] as string[] };
+    }
+    return resolveNextLeadInOrderedCollection({
+      currentLead: selectedLead,
+      orderedLeads: orderedLeadsForDetail,
+      authorizedLeads: leads,
+      previousOrderedIds: previousOrderedLeadIdsRef.current,
+    });
+  }, [selectedLead, orderedLeadsForDetail, leads]);
+
+  useEffect(() => {
+    if (selectedLead && nextLeadResolution.currentIndex !== -1 && nextLeadResolution.orderedIds.length > 0) {
+      previousOrderedLeadIdsRef.current = nextLeadResolution.orderedIds;
+    } else if (!selectedLead) {
+      previousOrderedLeadIdsRef.current = [];
+    }
+  }, [selectedLead, nextLeadResolution]);
+
+  const handleSelectNextLead = useCallback(
+    (targetLead: Lead) => {
+      const targetId = getCanonicalLeadId(targetLead);
+      if (!targetId) return;
+      const liveAuthorizedLead = leads.find((l) => leadMatchesId(l, targetId));
+      if (!liveAuthorizedLead) return;
+      setSelectedLead(liveAuthorizedLead);
+    },
+    [leads]
+  );
+
+  const lastTableCtxSigRef = useRef<string>('');
+  const handleTablePageStateChange = useCallback(
+    (state: { sortedLeads: Lead[]; pageLeads: Lead[]; pageContext: LeadPageQueryContext }) => {
+      const sig = JSON.stringify(state.pageContext);
+      if (sig === lastTableCtxSigRef.current) return;
+      lastTableCtxSigRef.current = sig;
+      setLeadTablePageContext(state.pageContext);
+    },
+    []
+  );
 
   // Open agency action alerts (drives the footer dock badge)
   const agencyAlertsCount = useMemo(() => {
@@ -1276,6 +1376,7 @@ export function App() {
           sessionStorage.removeItem('leads-scroll-top');
           sessionStorage.removeItem('leads-scroll-left');
           setSelectedLead(null);
+          setCustomLeadListIds(null);
           setCurrentTab(tab);
         }}
         onOpenImport={() => setImportModalOpen(true)}
@@ -1311,14 +1412,21 @@ export function App() {
         <main className="hud-main-content flex-1 flex flex-col overflow-y-auto min-h-0">
           {selectedLead ? (
             <LeadDetail
+              key={selectedLead.lead_id}
               lead={selectedLead}
               leads={leads}
+              orderedLeads={orderedLeadsForDetail}
+              nextLead={nextLeadResolution.nextLead}
+              onSelectNextLead={handleSelectNextLead}
               unreadSmsCount={
                 unreadSmsByLead[selectedLead.lead_id]?.unreadCount ||
                 (selectedLead.id ? unreadSmsByLead[String(selectedLead.id)]?.unreadCount : 0) ||
                 0
               }
-              onBack={() => setSelectedLead(null)}
+              onBack={() => {
+                setSelectedLead(null);
+                setCustomLeadListIds(null);
+              }}
               onUpdateLead={handleUpdateLead}
               onAddNote={handleAddNote}
               onDeleteNote={handleDeleteNote}
@@ -1471,7 +1579,8 @@ export function App() {
               unreadSmsByLead={unreadSmsByLead}
               selectedLeadIds={selectedLeadIds}
               onSelectionChange={setSelectedLeadIds}
-              onSelectLead={(lead) => setSelectedLead(lead)}
+              onSelectLead={(lead) => handleOpenLeadDetail(lead)}
+              onTableStateChange={handleTablePageStateChange}
               onOpenImport={(mode) => {
                 setImportInitialMode(mode || 'upload');
                 setImportModalOpen(true);
@@ -1511,7 +1620,7 @@ export function App() {
           ) : currentTab === 'pipeline' ? (
             <PipelineView
               leads={leads}
-              onSelectLead={(lead) => setSelectedLead(lead)}
+              onSelectLead={(lead, stageLeads) => handleOpenLeadDetail(lead, stageLeads)}
               onUpdateStage={(leadId, stage) => handleUpdateLead(leadId, { pipeline_stage: stage })}
             />
           ) : currentTab === 'audits_proposals' ? (
@@ -1545,7 +1654,7 @@ export function App() {
           ) : currentTab === 'lead_lists' ? (
             <LeadListsView
               leads={leads}
-              onSelectLead={(lead) => setSelectedLead(lead)}
+              onSelectLead={(lead, listLeads) => handleOpenLeadDetail(lead, listLeads)}
               onNavigateToLeads={() => setCurrentTab('leads')}
             />
           ) : currentTab === 'email_outreach' ? (
@@ -1587,7 +1696,8 @@ export function App() {
               unreadSmsByLead={unreadSmsByLead}
               selectedLeadIds={selectedLeadIds}
               onSelectionChange={setSelectedLeadIds}
-              onSelectLead={(lead) => setSelectedLead(lead)}
+              onSelectLead={(lead) => handleOpenLeadDetail(lead)}
+              onPageStateChange={handleTablePageStateChange}
               onOpenImport={() => setImportModalOpen(true)}
               onOpenAddLead={() => setAddLeadModalOpen(true)}
               onBulkUpdateStage={handleBulkUpdateStage}

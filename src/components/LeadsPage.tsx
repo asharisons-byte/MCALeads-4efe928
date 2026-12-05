@@ -56,6 +56,11 @@ interface LeadsPageProps {
   globalFilters?: { stages: string[]; locations: string[] };
   activeBulkProgress: BulkProgress | null;
   setActiveBulkProgress: (progress: BulkProgress | null) => void;
+  onTableStateChange?: (state: {
+    sortedLeads: Lead[];
+    pageLeads: Lead[];
+    pageContext: LeadPageQueryContext;
+  }) => void;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -103,6 +108,20 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   const activeControllerRef = useRef<BulkQueueController | null>(null);
   const leadsRef = useRef(leads);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const onTableStateChangeRef = useRef(props.onTableStateChange);
+  onTableStateChangeRef.current = props.onTableStateChange;
+
+  const handleTablePageStateChange = useCallback(
+    (nextState: {
+      sortedLeads: Lead[];
+      pageLeads: Lead[];
+      pageContext: LeadPageQueryContext;
+    }) => {
+      setPageState(nextState);
+      onTableStateChangeRef.current?.(nextState);
+    },
+    []
+  );
 
   const fallbackPageState = useMemo(() => {
     const contextBase: LeadPageQueryContext = {
@@ -749,7 +768,7 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
           activities={activities}
           globalSearchQuery={props.globalSearchQuery}
           globalFilters={props.globalFilters}
-          onPageStateChange={setPageState}
+          onPageStateChange={handleTablePageStateChange}
           scrollRef={scrollRef}
           onDeleteLead={async (id, ctx) => {
             const effectiveCtx = ctx || currentPageContext;

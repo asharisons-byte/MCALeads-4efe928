@@ -455,6 +455,79 @@ function parseValidTimestampMs(value: unknown): number | null {
   return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 
+export interface SMSSortOptions {
+  unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
+  prioritizeUnread?: boolean;
+}
+
+export function getLatestSMSMessageTimestampMs(msg: SMSMessage): number {
+  const candidates = [
+    parseValidTimestampMs(msg.received_at),
+    parseValidTimestampMs(msg.sent_at),
+    parseValidTimestampMs(msg.created_at),
+  ].filter((v): v is number => v !== null);
+  return candidates.length > 0 ? Math.max(...candidates) : 0;
+}
+
+export function isSMSMessageUnread(
+  msg: SMSMessage,
+  unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>
+): boolean {
+  if (msg.direction !== 'INBOUND') return false;
+  if (msg.is_read === false) return true;
+  if (msg.is_read === true) return false;
+  if (!unreadSmsByLead) return false;
+  const leadUnread =
+    unreadSmsByLead[msg.lead_id] ||
+    (msg.metadata?.leadDbId !== undefined
+      ? unreadSmsByLead[String(msg.metadata.leadDbId)]
+      : undefined);
+  return Boolean(leadUnread && leadUnread.unreadCount > 0);
+}
+
+export function compareSMSMessagesDesc(
+  a: SMSMessage,
+  b: SMSMessage,
+  options: SMSSortOptions = {}
+): number {
+  const { unreadSmsByLead, prioritizeUnread = true } = options;
+  if (prioritizeUnread) {
+    const aUnread = isSMSMessageUnread(a, unreadSmsByLead) ? 1 : 0;
+    const bUnread = isSMSMessageUnread(b, unreadSmsByLead) ? 1 : 0;
+    if (aUnread !== bUnread) return bUnread - aUnread;
+  }
+
+  const tsDiff = getLatestSMSMessageTimestampMs(b) - getLatestSMSMessageTimestampMs(a);
+  if (tsDiff !== 0) return tsDiff;
+
+  const aInbound = a.direction === 'INBOUND' ? 1 : 0;
+  const bInbound = b.direction === 'INBOUND' ? 1 : 0;
+  if (aInbound !== bInbound) return bInbound - aInbound;
+
+  return Number(b.db_id || 0) - Number(a.db_id || 0);
+}
+
+export function sortSMSMessages(
+  messages: SMSMessage[],
+  options: SMSSortOptions = {}
+): SMSMessage[] {
+  return [...messages].sort((a, b) => compareSMSMessagesDesc(a, b, options));
+}
+
+function computeNextSyncIso(serverRows: any[]): string {
+  let maxMs = 0;
+  for (const r of serverRows) {
+    const createdMs = parseValidTimestampMs(r?.createdAt) ?? 0;
+    const sentMs = parseValidTimestampMs(r?.sentAt) ?? 0;
+    const rowMax = Math.max(createdMs, sentMs);
+    if (rowMax > maxMs && rowMax <= Date.now() + 60_000) {
+      maxMs = rowMax;
+    }
+  }
+  const baseMs = maxMs > 0 ? Math.min(maxMs, Date.now()) : Date.now();
+  return new Date(Math.max(0, baseMs - 2000)).toISOString();
+}
+
 function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?: string): SMSStatus {
   const s = String(rawStatus || '').trim().toUpperCase();
   const isInbound = String(direction || '').toUpperCase() === 'INBOUND';
@@ -582,7 +655,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
           }
         }
       }
-      lastSmsSyncIso = new Date().toISOString();
+      lastSmsSyncIso = lastSmsSyncIso || new Date(Math.max(0, Date.now() - 2000)).toISOString();
       return;
     }
 
@@ -669,17 +742,11 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         return true;
       });
 
-      const nextAll = [...authoritative, ...unsyncedLocal].sort((a, b) => {
-        const diff =
-          new Date(b.received_at || b.sent_at || b.created_at).getTime() -
-          new Date(a.received_at || a.sent_at || a.created_at).getTime();
-        if (diff !== 0) return diff;
-        return Number(b.db_id || 0) - Number(a.db_id || 0);
-      });
+      const nextAll = sortSMSMessages([...authoritative, ...unsyncedLocal]);
 
       if (nextAll.length !== existing.length) changed = true;
       saveAllSMSMessages(nextAll);
-      lastSmsSyncIso = new Date().toISOString();
+      lastSmsSyncIso = computeNextSyncIso(serverRows);
       if (changed && typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('sms-messages-updated', {
@@ -745,15 +812,9 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     }
 
     if (fresh.length > 0 || mutatedExisting) {
-      const merged = [...fresh, ...existing].sort((a, b) => {
-        const diff =
-          new Date(b.received_at || b.sent_at || b.created_at).getTime() -
-          new Date(a.received_at || a.sent_at || a.created_at).getTime();
-        if (diff !== 0) return diff;
-        return Number(b.db_id || 0) - Number(a.db_id || 0);
-      });
+      const merged = sortSMSMessages([...fresh, ...existing]);
       saveAllSMSMessages(merged);
-      lastSmsSyncIso = new Date().toISOString();
+      lastSmsSyncIso = computeNextSyncIso(serverRows);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('sms-messages-updated', {
@@ -762,7 +823,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         );
       }
     } else {
-      lastSmsSyncIso = new Date().toISOString();
+      lastSmsSyncIso = computeNextSyncIso(serverRows);
     }
   } catch (e) {
     console.warn('Server SMS sync skipped', e);
@@ -840,11 +901,11 @@ export async function fetchUnreadSMSSummary(): Promise<{
 }
 
 export function getCachedSMSMessages(leadId?: string): SMSMessage[] {
-  const messages: SMSMessage[] = inMemorySmsMessages.map(applyOptimisticReadOverride);
+  const messages: SMSMessage[] = sortSMSMessages(
+    inMemorySmsMessages.map(applyOptimisticReadOverride)
+  );
   if (leadId) {
-    return messages
-      .filter((m) => String(m.lead_id) === String(leadId))
-      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    return messages.filter((m) => String(m.lead_id) === String(leadId));
   }
   return messages;
 }
@@ -1241,7 +1302,7 @@ export async function deleteSMSMessage(smsId: string): Promise<void> {
 }
 
 function saveAllSMSMessages(messages: SMSMessage[]): void {
-  inMemorySmsMessages = messages;
+  inMemorySmsMessages = sortSMSMessages(messages);
   inMemorySmsLoaded = true;
 }
 
@@ -1859,8 +1920,10 @@ export async function receiveInboundSMS(options: ReceiveSMSOptions): Promise<{
   const optOutCheck = detectOptOutKeyword(content);
   const isOptOut = optOutCheck.isOptOut;
 
-  // Analyze reply with Sophia
-  const history = await getSMSMessages(leadId);
+  // Analyze reply with Sophia (provide chronological ascending history)
+  const history = [...(await getSMSMessages(leadId))].sort(
+    (a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b)
+  );
   const analysis = await analyzeSophiaReply(content, lead, history);
 
   const smsId = `sms-in-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
@@ -1885,6 +1948,7 @@ export async function receiveInboundSMS(options: ReceiveSMSOptions): Promise<{
     created_at: timestamp,
     updated_at: timestamp,
     opt_out_status: isOptOut,
+    is_read: false,
     opt_out_timestamp: isOptOut ? timestamp : undefined,
     suppression_reason: isOptOut ? `Opt-out triggered by keyword "${optOutCheck.keyword}"` : undefined,
     reply_analysis: analysis,
@@ -1896,7 +1960,7 @@ export async function receiveInboundSMS(options: ReceiveSMSOptions): Promise<{
     },
   };
 
-  saveSMSMessage(message);
+  await saveSMSMessage(message);
 
   let stageChanged = false;
 

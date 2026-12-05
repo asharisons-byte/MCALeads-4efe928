@@ -4,7 +4,7 @@ import { ListFilter, Flame, Globe, AlertTriangle, Star, ArrowRight } from 'lucid
 
 interface LeadListsViewProps {
   leads: Lead[];
-  onSelectLead: (lead: Lead) => void;
+  onSelectLead: (lead: Lead, listContext?: Lead[]) => void;
   onNavigateToLeads: () => void;
 }
 
@@ -89,7 +89,7 @@ export const LeadListsView: React.FC<LeadListsViewProps> = ({
                   {list.leads.slice(0, 3).map((lead) => (
                     <div
                       key={lead.lead_id}
-                      onClick={() => onSelectLead(lead)}
+                      onClick={() => onSelectLead(lead, list.leads)}
                       className="p-2.5 rounded-lg bg-slate-800/40 hover:bg-slate-800/80 border border-slate-800 flex items-center justify-between cursor-pointer text-xs group"
                     >
                       <span className="font-semibold text-slate-200 group-hover:text-indigo-300 truncate max-w-[200px]">

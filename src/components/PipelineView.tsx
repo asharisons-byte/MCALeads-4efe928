@@ -12,7 +12,7 @@ import {
 
 interface PipelineViewProps {
   leads: Lead[];
-  onSelectLead: (lead: Lead) => void;
+  onSelectLead: (lead: Lead, listContext?: Lead[]) => void;
   onUpdateStage: (leadId: string, stage: PipelineStage) => void;
 }
 
@@ -80,7 +80,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                     >
                       <div className="flex items-start justify-between gap-1">
                         <div
-                          onClick={() => onSelectLead(lead)}
+                          onClick={() => onSelectLead(lead, stageLeads)}
                           className="font-bold text-xs text-white group-hover:text-indigo-300 cursor-pointer line-clamp-2"
                         >
                           {lead.business_name}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   ArrowLeft,
   Star,
@@ -84,6 +84,11 @@ import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import { validateYelpUrl, YELP_URL_PLACEHOLDER } from '../utils/yelpUrl';
+import {
+  getLeadDisplayNameOrSerial,
+  leadMatchesLead,
+  resolveNextLeadInOrderedCollection,
+} from '../utils/leadSelection';
 
 interface LeadDetailProps {
   lead: Lead;
@@ -92,6 +97,9 @@ interface LeadDetailProps {
   onAddNote: (leadId: string, content: string, activityType: LeadNote['activity_type']) => void;
   onDeleteNote: (leadId: string, noteId: string) => void;
   leads: Lead[];
+  orderedLeads?: Lead[];
+  nextLead?: Lead | null;
+  onSelectNextLead?: (nextLead: Lead) => void;
   unreadSmsCount?: number;
 }
 
@@ -102,6 +110,9 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   onAddNote,
   onDeleteNote,
   leads,
+  orderedLeads,
+  nextLead: propNextLead,
+  onSelectNextLead,
   unreadSmsCount = 0,
 }) => {
   useEffect(() => {
@@ -217,6 +228,27 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
       active = false;
     };
   }, [lead.lead_id, lead.notes, lead.pipeline_stage, lead.upcoming_follow_up]);
+
+  // Resolve Next Lead safely against authorized live leads collection
+  const resolvedNextLead = useMemo(() => {
+    if (propNextLead !== undefined) {
+      if (!propNextLead) return null;
+      const liveMatch = (leads || []).find((l) => leadMatchesLead(l, propNextLead));
+      if (!liveMatch || leadMatchesLead(liveMatch, lead)) return null;
+      return liveMatch;
+    }
+    const collection = orderedLeads && orderedLeads.length > 0 ? orderedLeads : leads;
+    return resolveNextLeadInOrderedCollection({
+      currentLead: lead,
+      orderedLeads: collection,
+      authorizedLeads: leads,
+    }).nextLead;
+  }, [propNextLead, orderedLeads, leads, lead]);
+
+  const nextLeadDisplayName = useMemo(
+    () => (resolvedNextLead ? getLeadDisplayNameOrSerial(resolvedNextLead) : ''),
+    [resolvedNextLead]
+  );
 
   // Sophia's reasoned next best action
   const recommendation = getSophiaRecommendedAction(lead, activities, communications);
@@ -402,18 +434,30 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
         </button>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {/* Re-analyze with Gemini */}
           <button
-            onClick={handleRunAIAnalysis}
-            disabled={isAnalyzing}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--secondary-container)] hover:bg-blue-500 disabled:opacity-50 text-xs font-semibold text-white transition-all shadow-sm"
+            type="button"
+            onClick={() => {
+              if (resolvedNextLead && onSelectNextLead) {
+                onSelectNextLead(resolvedNextLead);
+              }
+            }}
+            disabled={!resolvedNextLead || !onSelectNextLead}
+            title={resolvedNextLead ? `Next: ${nextLeadDisplayName}` : 'No Next Lead'}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--secondary-container)] hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[var(--secondary-container)] text-xs font-semibold text-white transition-all shadow-sm max-w-full cursor-pointer"
           >
-            {isAnalyzing ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            {resolvedNextLead ? (
+              <>
+                <span className="shrink-0">Next:</span>
+                <span className="truncate max-w-[220px] sm:max-w-[320px]">
+                  {nextLeadDisplayName}
+                </span>
+                <span aria-hidden="true" className="shrink-0">
+                  →
+                </span>
+              </>
             ) : (
-              <Sparkles className="w-3.5 h-3.5" />
+              <span>No Next Lead</span>
             )}
-            <span>{isAnalyzing ? 'Analyzing with Gemini...' : 'Analyze with Gemini'}</span>
           </button>
         </div>
       </div>

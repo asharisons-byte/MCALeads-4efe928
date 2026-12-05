@@ -508,3 +508,107 @@ export function verifyAllSelectedIdsBelongToPage(
     invalidIds,
   };
 }
+
+export function leadMatchesLead(
+  a?: { lead_id?: string; leadId?: string; id?: number | string | null } | null,
+  b?: { lead_id?: string; leadId?: string; id?: number | string | null } | null
+): boolean {
+  if (!a || !b) return false;
+  if (a.lead_id && b.lead_id && String(a.lead_id) === String(b.lead_id)) return true;
+  if (a.leadId && b.leadId && String(a.leadId) === String(b.leadId)) return true;
+  if (a.lead_id && b.leadId && String(a.lead_id) === String(b.leadId)) return true;
+  if (a.leadId && b.lead_id && String(a.leadId) === String(b.lead_id)) return true;
+  if (
+    a.id !== undefined &&
+    a.id !== null &&
+    b.id !== undefined &&
+    b.id !== null &&
+    String(a.id) === String(b.id)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getLeadDisplayNameOrSerial(lead?: Lead | null): string {
+  if (!lead) return '';
+  const name = typeof lead.business_name === 'string' ? lead.business_name.trim() : '';
+  if (name) return name;
+  if (lead.id !== undefined && lead.id !== null && String(lead.id).trim() !== '') {
+    return `Serial No. ${lead.id}`;
+  }
+  if ((lead as any).leadId && String((lead as any).leadId).trim() !== '') {
+    return `Serial No. ${(lead as any).leadId}`;
+  }
+  if (lead.lead_id && String(lead.lead_id).trim() !== '') {
+    return `Serial No. ${lead.lead_id}`;
+  }
+  return 'Unnamed Lead';
+}
+
+export function resolveNextLeadInOrderedCollection(params: {
+  currentLead: Lead;
+  orderedLeads: Lead[];
+  authorizedLeads: Lead[];
+  previousOrderedIds?: string[];
+}): {
+  nextLead: Lead | null;
+  nextLeadIndex: number;
+  currentIndex: number;
+  orderedIds: string[];
+} {
+  const { currentLead, orderedLeads, authorizedLeads, previousOrderedIds } = params;
+  const authList = Array.isArray(authorizedLeads) ? authorizedLeads : [];
+
+  // Reconcile orderedLeads against currently available & authorized leads so deleted/unavailable records are skipped
+  const validOrderedLeads: Lead[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of orderedLeads || []) {
+    const liveMatch = authList.find((authLead) => leadMatchesLead(authLead, item));
+    if (!liveMatch) continue;
+    const canonical = getCanonicalLeadId(liveMatch);
+    if (canonical && seenKeys.has(canonical)) continue;
+    if (canonical) seenKeys.add(canonical);
+    validOrderedLeads.push(liveMatch);
+  }
+
+  const orderedIds = validOrderedLeads.map((l) => getCanonicalLeadId(l)).filter(Boolean);
+  const currentIndex = validOrderedLeads.findIndex((l) => leadMatchesLead(l, currentLead));
+
+  if (currentIndex !== -1) {
+    const nextLead = validOrderedLeads[currentIndex + 1] || null;
+    return {
+      nextLead,
+      nextLeadIndex: nextLead ? currentIndex + 1 : -1,
+      currentIndex,
+      orderedIds,
+    };
+  }
+
+  // Fallback if current lead was edited out of active filter (e.g. stage changed): step to next valid lead from snapshot
+  if (Array.isArray(previousOrderedIds) && previousOrderedIds.length > 0) {
+    const prevIdx = previousOrderedIds.findIndex((id) => leadMatchesId(currentLead, id));
+    if (prevIdx !== -1) {
+      for (const candidateId of previousOrderedIds.slice(prevIdx + 1)) {
+        const matchIdx = validOrderedLeads.findIndex((l) => leadMatchesId(l, candidateId));
+        if (matchIdx !== -1) {
+          return {
+            nextLead: validOrderedLeads[matchIdx],
+            nextLeadIndex: matchIdx,
+            currentIndex: -1,
+            orderedIds,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    nextLead: null,
+    nextLeadIndex: -1,
+    currentIndex: -1,
+    orderedIds,
+  };
+}
+

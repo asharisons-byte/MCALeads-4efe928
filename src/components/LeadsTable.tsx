@@ -372,13 +372,15 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   }, [filterCriteriaKey, selectedLeadIds.size, onSelectionChange]);
 
   // Emit filtered leads, current page leads, and query context to parent (LeadsPage)
+  const onPageStateChangeRef = useRef(onPageStateChange);
+  onPageStateChangeRef.current = onPageStateChange;
   useEffect(() => {
-    onPageStateChange?.({
+    onPageStateChangeRef.current?.({
       sortedLeads,
       pageLeads: paginatedLeads,
       pageContext,
     });
-  }, [onPageStateChange, sortedLeads, paginatedLeads, pageContext]);
+  }, [sortedLeads, paginatedLeads, pageContext]);
 
   // Sort handler (preserves multi-page selection)
   const handleSort = (field: keyof Lead) => {
