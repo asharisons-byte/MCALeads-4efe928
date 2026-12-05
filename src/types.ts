@@ -317,6 +317,115 @@ export interface LeadSMSUnreadInfo {
   latestAt: string;
 }
 
+export type SophiaSmsCategory =
+  | 'Potential Lead'
+  | 'Interested – Follow Up'
+  | 'Ready to Buy'
+  | 'Not Interested'
+  | 'Wrong Number'
+  | 'Opted Out'
+  | 'Uncertain'
+  | 'Unclassified';
+
+export type SophiaSmsProcessingStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+
+export type SophiaSmsScoreTier = 'Very High' | 'High' | 'Medium' | 'Low' | 'Not Qualified';
+
+export type SophiaSmsAnalyzerFilter =
+  | 'ALL_ANALYZED'
+  | 'POTENTIAL_LEADS'
+  | 'VERY_HIGH_POTENTIAL'
+  | 'INTERESTED'
+  | 'READY_TO_BUY'
+  | 'FOLLOW_UP_REQUIRED'
+  | 'NOT_INTERESTED'
+  | 'WRONG_NUMBER'
+  | 'OPTED_OUT'
+  | 'UNCLASSIFIED';
+
+export interface SophiaSmsConversationMessage {
+  id: number | string;
+  direction: 'INBOUND' | 'OUTBOUND';
+  content: string;
+  status: string;
+  timestamp: string;
+  phone?: string;
+}
+
+export interface SophiaSmsConversationAnalysis {
+  conversationKey: string;
+  leadId: number | null;
+  publicLeadId: string | null;
+  isLinkedToLead: boolean;
+  phone: string;
+  phoneLast10: string | null;
+  businessName: string;
+  contactName?: string | null;
+  niche?: string | null;
+  city?: string | null;
+  category: SophiaSmsCategory;
+  leadPotentialScore: number;
+  scoreTier: SophiaSmsScoreTier;
+  buyingIntent: string;
+  sentiment: 'Positive' | 'Neutral' | 'Negative' | 'Mixed' | string;
+  identifiedServiceOpportunity: string;
+  latestIncomingMessage: string | null;
+  latestIncomingAt: string | null;
+  latestMessageAt: string | null;
+  reasonSummary: string;
+  evidenceMessages: string[];
+  recommendedNextAction: string;
+  suggestedFollowUpMessage: string;
+  lastAnalyzedMessageId: number | null;
+  lastMessageIdSeen: number | null;
+  messageCountAnalyzed: number;
+  totalMessageCount: number;
+  needsReanalysis: boolean;
+  processingStatus: SophiaSmsProcessingStatus;
+  analysisVersion: number;
+  retryCount: number;
+  lastError?: string | null;
+  lastAnalyzedAt: string | null;
+  leadScore?: number | null;
+  pipelineStage?: string | null;
+  doNotContact?: boolean;
+  messages?: SophiaSmsConversationMessage[];
+}
+
+export interface SophiaSmsAnalyzerMetrics {
+  totalConversations: number;
+  totalAnalyzed: number;
+  potentialLeadsCount: number;
+  highPotentialCount: number;
+  interestedCount: number;
+  followUpCount: number;
+  readyToBuyCount: number;
+  notInterestedCount: number;
+  wrongNumberCount: number;
+  optedOutCount: number;
+  unclassifiedCount: number;
+  awaitingAnalysisCount: number;
+  pendingCount: number;
+  failedCount: number;
+  newMessagesAwaitingCount: number;
+  lastAnalysisAt: string | null;
+}
+
+export interface SophiaSmsAnalyzerOverview {
+  metrics: SophiaSmsAnalyzerMetrics;
+  conversations: SophiaSmsConversationAnalysis[];
+}
+
+export interface SophiaSmsAnalyzerRunReport {
+  mode: 'new' | 'historical' | 'selected';
+  processedCount: number;
+  skippedUnchangedCount: number;
+  skippedLockedCount: number;
+  failedCount: number;
+  aiCallsMade: number;
+  conversationKeysProcessed: string[];
+}
+
 export interface Communication {
   communication_id: string;
   lead_id: string;

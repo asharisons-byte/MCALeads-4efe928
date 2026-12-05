@@ -24,6 +24,10 @@ import {
   computeLeadDedupKeys,
   computeNonDestructiveEnrichment,
 } from '../utils/leadDeduplication.js';
+import {
+  __resetInMemorySmsAnalyses,
+  markSmsConversationNeedsAnalysis,
+} from './smsAnalysisRepository.js';
 
 export class LeadDuplicateConflictError extends Error {
   statusCode = 409;
@@ -278,6 +282,13 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
 let inMemoryOrphanSms: any[] = [];
 let smsContactedReconcilePromise: Promise<SmsReconciliationResult> | null = null;
 let lastSmsContactedReconcileAt = 0;
+
+export function getInMemorySmsRepositoryRefs() {
+  return {
+    leads: inMemoryLeads,
+    orphanSms: inMemoryOrphanSms,
+  };
+}
 
 export interface SmsReconciliationResult {
   ran: boolean;
@@ -1127,6 +1138,7 @@ export function __resetInMemorySmsTestState() {
   leadDedupBackupsInitPromise = null;
   nextInMemorySmsId = 100001;
   nextInMemorySmsReadStateId = 1;
+  __resetInMemorySmsAnalyses();
 }
 
 export const __resetInMemoryTestState = __resetInMemorySmsTestState;
@@ -3348,6 +3360,22 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     });
   }
 
+  await markSmsConversationNeedsAnalysis({
+    leadId: resolvedLeadDbId,
+    publicLeadId: lead?.leadId || null,
+    phone: smsMsg.phone,
+    businessName: lead?.businessName || null,
+    contactName: lead?.contactName || null,
+    messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
+    direction: normalizedDirection === 'inbound' ? 'INBOUND' : 'OUTBOUND',
+    content: smsMsg.message,
+    status: smsMsg.status,
+    messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
+    isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
+  }).catch((err: any) => {
+    console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', err?.message);
+  });
+
   return persistedSms;
 }
 
@@ -5116,6 +5144,22 @@ export async function recordDbInboundSms(params: {
       }).catch(() => {});
     }
   }
+
+  await markSmsConversationNeedsAnalysis({
+    leadId,
+    publicLeadId: lead?.leadId || null,
+    phone: params.phone,
+    businessName: lead?.businessName || null,
+    contactName: lead?.contactName || null,
+    messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
+    direction: 'INBOUND',
+    content: params.message,
+    status: smsMsg.status,
+    messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
+    isOptOut,
+  }).catch((err: any) => {
+    console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
+  });
 
   return persistedSms;
 }

@@ -417,6 +417,54 @@ export const smsReadStates = pgTable(
   })
 );
 
+export const smsConversationAnalyses = pgTable(
+  'sms_conversation_analyses',
+  {
+    id: serial('id').primaryKey(),
+    conversationKey: text('conversation_key').notNull(),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
+    publicLeadId: text('public_lead_id'),
+    phone: text('phone'),
+    phoneLast10: text('phone_last10'),
+    businessName: text('business_name'),
+    contactName: text('contact_name'),
+    category: text('category').notNull().default('Unclassified'),
+    leadPotentialScore: integer('lead_potential_score').notNull().default(0),
+    buyingIntent: text('buying_intent'),
+    sentiment: text('sentiment').default('Neutral'),
+    identifiedServiceOpportunity: text('identified_service_opportunity'),
+    latestIncomingMessage: text('latest_incoming_message'),
+    latestIncomingAt: timestamp('latest_incoming_at'),
+    latestMessageAt: timestamp('latest_message_at'),
+    reasonSummary: text('reason_summary'),
+    evidenceMessages: jsonb('evidence_messages'),
+    recommendedNextAction: text('recommended_next_action'),
+    suggestedFollowUpMessage: text('suggested_follow_up_message'),
+    lastAnalyzedMessageId: integer('last_analyzed_message_id'),
+    lastMessageIdSeen: integer('last_message_id_seen'),
+    messageCountAnalyzed: integer('message_count_analyzed').notNull().default(0),
+    totalMessageCount: integer('total_message_count').notNull().default(0),
+    conversationHash: text('conversation_hash'),
+    needsReanalysis: boolean('needs_reanalysis').notNull().default(true),
+    processingStatus: text('processing_status').notNull().default('PENDING'),
+    analysisVersion: integer('analysis_version').notNull().default(0),
+    retryCount: integer('retry_count').notNull().default(0),
+    lastError: text('last_error'),
+    lockedAt: timestamp('locked_at'),
+    lastAnalyzedAt: timestamp('last_analyzed_at'),
+    unlinkedMessages: jsonb('unlinked_messages'),
+    createdAt: timestamp('created_at').defaultNow(),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  (table) => ({
+    convKeyUniqueIdx: uniqueIndex('sms_conv_analyses_conv_key_idx').on(table.conversationKey),
+    leadIdIdx: index('sms_conv_analyses_lead_id_idx').on(table.leadId),
+    phoneLast10Idx: index('sms_conv_analyses_phone_last10_idx').on(table.phoneLast10),
+    statusIdx: index('sms_conv_analyses_status_idx').on(table.processingStatus),
+    scoreIdx: index('sms_conv_analyses_score_idx').on(table.leadPotentialScore),
+  })
+);
+
 // ==========================================
 // 7. CRM NOTES, ACTIVITIES & STATUS HISTORY
 // ==========================================
@@ -916,5 +964,12 @@ export const smsReadStatesRelations = relations(smsReadStates, ({ one }) => ({
   user: one(users, {
     fields: [smsReadStates.userId],
     references: [users.id],
+  }),
+}));
+
+export const smsConversationAnalysesRelations = relations(smsConversationAnalyses, ({ one }) => ({
+  lead: one(leads, {
+    fields: [smsConversationAnalyses.leadId],
+    references: [leads.id],
   }),
 }));

@@ -1,5 +1,11 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Lead, SMSMessage, SMSType, LeadSMSUnreadInfo } from '../types';
+import {
+  Lead,
+  SMSMessage,
+  SMSType,
+  LeadSMSUnreadInfo,
+  SophiaSmsConversationAnalysis,
+} from '../types';
 import {
   getSMSMessages,
   getCachedSMSMessages,
@@ -13,6 +19,7 @@ import {
 } from '../services/messagingService';
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
+import { SophiaSmsAnalyzerPanel } from './SophiaSmsAnalyzerPanel';
 import {
   MessageSquare,
   Search,
@@ -58,6 +65,25 @@ function buildFallbackLeadFromMessage(msg: SMSMessage): Lead {
     lead_score: 0,
     gaps: [],
     sms_opt_out: Boolean(msg.opt_out_status),
+  } as Lead;
+}
+
+function buildFallbackLeadFromAnalysis(item: SophiaSmsConversationAnalysis): Lead {
+  const isOptedOut = item.category === 'Opted Out' || Boolean(item.doNotContact);
+  return {
+    id: item.leadId ?? undefined,
+    lead_id: item.publicLeadId || (item.leadId !== null ? String(item.leadId) : item.conversationKey),
+    business_name: item.businessName || item.phone || 'Unlinked Prospect',
+    contact_name: item.contactName || undefined,
+    phone: item.phone,
+    city: item.city || '',
+    niche: item.niche || 'Contractor',
+    pipeline_stage: (item.pipelineStage as Lead['pipeline_stage']) || 'Contacted',
+    lead_score: item.leadScore ?? 0,
+    gaps: [],
+    do_not_contact: isOptedOut,
+    sms_opt_out: isOptedOut,
+    sms_eligibility: isOptedOut ? 'OPTED_OUT' : undefined,
   } as Lead;
 }
 
@@ -328,6 +354,28 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Sophia AI Analyzer – SMS Swarm Inbox Intelligence */}
+      <SophiaSmsAnalyzerPanel
+        leads={leads}
+        onOpenConversation={(analysis, matchedLead) => {
+          const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
+          setActiveThreadLead(targetLead);
+          if (analysis.leadId !== null || analysis.phone) {
+            void markLeadSMSAsRead(
+              analysis.publicLeadId || (analysis.leadId !== null ? String(analysis.leadId) : undefined),
+              undefined,
+              analysis.phone
+            );
+          }
+        }}
+        onSelectLead={onSelectLead}
+        onUseSuggestedReply={(analysis, matchedLead) => {
+          if (analysis.category === 'Opted Out' || analysis.doNotContact) return;
+          const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
+          handleOpenComposer(targetLead, analysis.suggestedFollowUpMessage || undefined, 'Follow-Up');
+        }}
+      />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">

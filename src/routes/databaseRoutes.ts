@@ -51,6 +51,11 @@ import {
   reconcileDbContactedFromSms,
   getDbSmsDiagnostics,
 } from '../db/repository.js';
+import {
+  getSmsConversationAnalyzerOverview,
+  getSmsConversationAnalysisDetail,
+} from '../db/smsAnalysisRepository.js';
+import { runSmsConversationAnalysis } from '../services/smsConversationAnalyzer.js';
 
 const router = express.Router();
 
@@ -392,6 +397,118 @@ router.post('/sms/reconcile', requireAuth, async (req: AuthRequest, res: Respons
   } catch (err: any) {
     console.error('POST /api/sms/reconcile error:', err);
     return res.status(500).json({ error: 'Failed to reconcile SMS lead statuses' });
+  }
+});
+
+// ── Sophia AI Analyzer – SMS Swarm Inbox Intelligence ──────────────────
+router.get('/sms/analyzer/summary', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const overview = await getSmsConversationAnalyzerOverview({ user: dbUser });
+    return res.json(overview);
+  } catch (err: any) {
+    console.error('GET /api/sms/analyzer/summary error:', err);
+    return res.status(500).json({ error: 'Failed to load Sophia SMS analyzer summary' });
+  }
+});
+
+router.post('/sms/analyzer/run', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const rawMode = String(req.body?.mode || 'new').trim().toLowerCase();
+    const mode: 'new' | 'historical' | 'selected' =
+      rawMode === 'historical'
+        ? 'historical'
+        : rawMode === 'selected'
+        ? 'selected'
+        : 'new';
+
+    const conversationKeys = Array.isArray(req.body?.conversationKeys)
+      ? req.body.conversationKeys
+          .map((k: unknown) => String(k || '').trim())
+          .filter((k: string) => k.length > 0 && k.length <= 160)
+      : undefined;
+
+    if (mode === 'selected' && (!conversationKeys || conversationKeys.length === 0)) {
+      return res.status(400).json({ error: 'Select at least one conversation to re-analyze.' });
+    }
+
+    const force = req.body?.force === true;
+    const rawLimit = Number(req.body?.limit);
+    const maxConversations = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(rawLimit, 500))
+      : 250;
+
+    const report = await runSmsConversationAnalysis({
+      user: dbUser,
+      mode,
+      conversationKeys,
+      force,
+      maxConversations,
+    });
+    const overview = await getSmsConversationAnalyzerOverview({ user: dbUser });
+    return res.json({ success: true, report, overview });
+  } catch (err: any) {
+    console.error('POST /api/sms/analyzer/run error:', err);
+    return res.status(500).json({ error: 'Failed to run Sophia SMS conversation analysis' });
+  }
+});
+
+router.get('/sms/analyzer/conversation/:conversationKey', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const conversationKey = decodeURIComponent(String(req.params.conversationKey || '').trim());
+    if (!conversationKey || conversationKey.length > 160) {
+      return res.status(400).json({ error: 'Valid conversationKey is required' });
+    }
+
+    const result = await getSmsConversationAnalysisDetail({
+      user: dbUser,
+      conversationKey,
+    });
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'Conversation analysis not found' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this conversation' });
+    }
+    return res.json({ analysis: result.analysis });
+  } catch (err: any) {
+    console.error('GET /api/sms/analyzer/conversation/:conversationKey error:', err);
+    return res.status(500).json({ error: 'Failed to load SMS conversation analysis details' });
   }
 });
 // ──────────────────────────────────────────────────────────────────────
