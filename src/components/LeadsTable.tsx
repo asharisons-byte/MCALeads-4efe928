@@ -43,6 +43,7 @@ import * as XLSX from 'xlsx';
 import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
 import { DuplicateCleanupModal } from './DuplicateCleanupModal';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
+import { validateYelpUrl, toAccessibleYelpHref } from '../utils/yelpUrl';
 import {
   ColumnFilters,
   loadTableState,
@@ -1281,9 +1282,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                               </div>
                               <div>
                                 <span className="text-slate-500 font-semibold">Yelp URL:</span>{' '}
-                                {lead.yelp_url ? (
+                                {lead.yelp_url && validateYelpUrl(lead.yelp_url).valid && validateYelpUrl(lead.yelp_url).normalized ? (
                                   <a
-                                    href={lead.yelp_url}
+                                    href={toAccessibleYelpHref(validateYelpUrl(lead.yelp_url).normalized!)}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     onClick={(e) => e.stopPropagation()}
@@ -1292,7 +1293,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                                     {lead.yelp_url}
                                   </a>
                                 ) : (
-                                  'Not provided'
+                                  lead.yelp_url || 'Not provided'
                                 )}
                               </div>
                               <div>

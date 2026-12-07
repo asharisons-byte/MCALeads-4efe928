@@ -673,6 +673,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                           <option value="phone">Phone</option>
                           <option value="email">Email</option>
                           <option value="website">Website URL</option>
+                          <option value="yelp_url">Yelp URL</option>
                           <option value="address">Address</option>
                           <option value="city">City</option>
                           <option value="state">State</option>
@@ -781,17 +782,17 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
 
           {/* Confirmed & Possible Duplicates Breakdown */}
           {previewResult.confirmedDuplicates.length > 0 && (
-            <div className="p-4 rounded-xl bg-slate-900/90 border border-rose-500/30 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-rose-400 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4" />
+            <div className="p-4 rounded-xl bg-slate-900/90 border border-indigo-500/30 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-400" />
                   <span>
-                    {previewResult.confirmedDuplicates.length} Confirmed Duplicate
-                    {previewResult.confirmedDuplicates.length === 1 ? '' : 's'} (Auto-Skipped)
+                    {previewResult.confirmedDuplicates.length} Existing Lead Match
+                    {previewResult.confirmedDuplicates.length === 1 ? '' : 'es'} (Duplicate-Protected)
                   </span>
                 </span>
-                <span className="text-[11px] text-rose-300/80 font-medium">
-                  Protected — will not be imported
+                <span className="text-[11px] text-emerald-300/90 font-medium">
+                  No duplicates created — missing categories &amp; fields auto-merge into existing leads
                 </span>
               </div>
               <div className="space-y-2 max-h-40 overflow-y-auto">
@@ -805,8 +806,8 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                         Matches {dup.isIntraBatch ? 'earlier row in this file' : `Serial No. ${dup.serialNo}`}: <span className="text-slate-200">{dup.existingLead.business_name}</span> • {dup.matchReason}
                       </div>
                     </div>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 shrink-0">
-                      Auto-Skipped
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 shrink-0">
+                      {dup.isIntraBatch ? 'Auto-Skipped' : 'Enrich / Skip Dup'}
                     </span>
                   </div>
                 ))}

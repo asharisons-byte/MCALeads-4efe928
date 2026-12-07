@@ -83,7 +83,7 @@ import { SophiaAICallModal } from './SophiaAICallModal';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
 import { logGmbStatus } from '../utils/gmbDiagnostic';
-import { validateYelpUrl, YELP_URL_PLACEHOLDER } from '../utils/yelpUrl';
+import { validateYelpUrl, YELP_URL_PLACEHOLDER, toAccessibleYelpHref } from '../utils/yelpUrl';
 import {
   getLeadDisplayNameOrSerial,
   leadMatchesLead,
@@ -972,7 +972,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       {lead.yelp_url && validateYelpUrl(lead.yelp_url).valid && validateYelpUrl(lead.yelp_url).normalized ? (
                         <a
-                          href={validateYelpUrl(lead.yelp_url).normalized}
+                          href={toAccessibleYelpHref(validateYelpUrl(lead.yelp_url).normalized!)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-indigo-400 hover:underline flex items-center gap-1 truncate max-w-[260px]"

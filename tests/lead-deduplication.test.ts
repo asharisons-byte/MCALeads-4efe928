@@ -682,3 +682,71 @@ test('Simultaneous concurrent requests prevent race-condition duplicates and bat
   }
 });
 
+test('Re-importing spreadsheet with Niche / Industry backfills missed/generic Lead Category without creating duplicates or overwriting specific categories', async () => {
+  __resetInMemoryTestState();
+
+  // 1. Simulate initial import where Lead Category column was not mapped (defaulting to Local Business / General Contractor)
+  const initialCsv = [
+    'Business Name,Phone,Yelp URL,City,State,Postal Code / ZIP',
+    'Everlasting Granite & Marble,7067336140,https://www.yelp.com/biz/everlasting-granite-and-marble-augusta,Augusta,GA,30904',
+    'Hometown Threads,7066519668,https://www.yelp.com/biz/hometown-threads-evans,Evans,GA,30809',
+  ].join('\n');
+
+  const parsedInitial = parseTextToRawData(initialCsv);
+  const initialMappings = parsedInitial.headers.map((col) => {
+    const det = detectColumnMapping(col);
+    return { rawColumn: col, mappedField: det.field, confidence: det.confidence };
+  });
+  const initialLeads = convertRowsToLeads(parsedInitial.rows, initialMappings);
+  const res1 = await batchImportDbLeads(initialLeads, { fileName: 'initial_no_category.csv' });
+  assert.equal(res1.insertedCount, 2);
+
+  // Add a 3rd lead that already has an explicit specific category (must NOT be overwritten)
+  await createDbLead({
+    lead_id: 'EXPLICIT-CAT-1',
+    business_name: 'Willie\'s Sewing',
+    phone: '9127419521',
+    city: 'Savannah',
+    state: 'GA',
+    niche: 'Custom Bridal Alterations',
+  });
+
+  // 2. Re-import the corrected CSV that includes Niche / Industry
+  const updatedCsv = [
+    'Not Mapped / Do Not Import,Business Name,Phone,Yelp URL,City,State,Postal Code / ZIP,Niche / Industry,GMB Status,Lead ID / License #',
+    ',Everlasting Granite & Marble,7067336140,https://www.yelp.com/biz/everlasting-granite-and-marble-augusta,Augusta,GA,30904,Tailors & Alterations,No GMB,Y-144',
+    ',Hometown Threads,7066519668,https://www.yelp.com/biz/hometown-threads-evans,Evans,GA,30809,Cobblers / Shoe Repair,No GMB,Y-155',
+    ',Willie\'s Sewing,9127419521,https://www.yelp.com/biz/willies-sewing-savannah,Savannah,GA,31404,Tailors & Alterations,No GMB,Y-173',
+  ].join('\n');
+
+  const parsedUpdated = parseTextToRawData(updatedCsv);
+  const updatedMappings = parsedUpdated.headers.map((col) => {
+    const det = detectColumnMapping(col);
+    return { rawColumn: col, mappedField: det.field, confidence: det.confidence };
+  });
+  const nicheMap = updatedMappings.find((m) => m.rawColumn === 'Niche / Industry');
+  assert.equal(nicheMap?.mappedField, 'niche');
+  assert.equal(nicheMap?.confidence, 0.99);
+
+  const updatedLeadsPayload = convertRowsToLeads(parsedUpdated.rows, updatedMappings);
+  const res2 = await batchImportDbLeads(updatedLeadsPayload, { fileName: 'with_categories.csv' });
+
+  // Zero duplicates created; all 3 existing leads enriched non-destructively
+  assert.equal(res2.insertedCount, 0);
+  assert.equal(res2.mergedCount, 3);
+
+  const allLeads = await getDbLeads({});
+  assert.equal(allLeads.length, 3);
+
+  const everlasting = allLeads.find((l) => l.businessName === 'Everlasting Granite & Marble');
+  const hometown = allLeads.find((l) => l.businessName === 'Hometown Threads');
+  const willies = allLeads.find((l) => l.businessName === "Willie's Sewing");
+
+  assert.equal(everlasting?.niche, 'Tailors & Alterations');
+  assert.equal(hometown?.niche, 'Cobblers / Shoe Repair');
+  // Explicit specific category preserved, while missing yelpUrl backfilled
+  assert.equal(willies?.niche, 'Custom Bridal Alterations');
+  assert.equal(willies?.yelpUrl, 'https://www.yelp.com/biz/willies-sewing-savannah');
+});
+
+

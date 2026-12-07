@@ -8,6 +8,7 @@ import {
   isValidYelpUrl,
   resolveYelpUrlAlias,
   hasYelpUrlField,
+  toAccessibleYelpHref,
 } from '../src/utils/yelpUrl.js';
 import {
   detectColumnMapping,
@@ -344,4 +345,23 @@ test('CSV and XLSX templates include Yelp URL directly after Website URL while p
     specFieldNames.push(String(row.getCell(1).value ?? ''));
   });
   assert.ok(specFieldNames.includes('Yelp URL'));
+});
+
+test('toAccessibleYelpHref routes yelp.com links through https://www.yelp.co.uk/ while keeping path/query intact', () => {
+  assert.equal(
+    toAccessibleYelpHref('https://www.yelp.com/biz/cascade-summit-roofing-portland?osq=Roofing'),
+    'https://www.yelp.co.uk/biz/cascade-summit-roofing-portland?osq=Roofing'
+  );
+  assert.equal(
+    toAccessibleYelpHref('https://m.yelp.com/biz/acme-plumbing-seattle'),
+    'https://www.yelp.co.uk/biz/acme-plumbing-seattle'
+  );
+  assert.equal(
+    toAccessibleYelpHref('https://www.yelp.co.uk/biz/uk-plumbing-london'),
+    'https://www.yelp.co.uk/biz/uk-plumbing-london'
+  );
+  assert.equal(
+    toAccessibleYelpHref('https://www.yelp.ca/biz/maple-roofing-vancouver'),
+    'https://www.yelp.ca/biz/maple-roofing-vancouver'
+  );
 });

@@ -90,3 +90,24 @@ export function resolveYelpUrlAlias(obj: Record<string, any> | null | undefined)
   }
   return undefined;
 }
+
+/**
+ * Rewrites yelp.com (and subdomains such as www.yelp.com / m.yelp.com)
+ * to https://www.yelp.co.uk/ so links open smoothly where yelp.com is blocked.
+ */
+export function toAccessibleYelpHref(url: string): string {
+  const trimmed = String(url || '').trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'yelp.com' || host.endsWith('.yelp.com')) {
+      parsed.protocol = 'https:';
+      parsed.hostname = 'www.yelp.co.uk';
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}

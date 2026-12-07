@@ -15,8 +15,10 @@ import {
   Check,
   FileCheck,
   Award,
+  Star,
 } from 'lucide-react';
 import { Lead } from '../types';
+import { validateYelpUrl, resolveYelpUrlAlias, toAccessibleYelpHref } from '../utils/yelpUrl';
 
 interface LeadActionBarProps {
   lead: Lead;
@@ -50,6 +52,18 @@ export const LeadActionBar: React.FC<LeadActionBarProps> = ({
     .filter(Boolean)
     .join(' ');
   const googleMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(queryParts)}`;
+
+  const rawYelp = resolveYelpUrlAlias(lead as Record<string, any>);
+  const yelpCheck = validateYelpUrl(rawYelp);
+  const directYelpUrl =
+    yelpCheck.valid && yelpCheck.normalized ? toAccessibleYelpHref(yelpCheck.normalized) : undefined;
+  const yelpLocation = [lead.city, lead.state, lead.postal_code].filter(Boolean).join(', ');
+  const yelpSearchUrl = lead.business_name
+    ? `https://www.yelp.co.uk/search?find_desc=${encodeURIComponent(lead.business_name)}${
+        yelpLocation ? `&find_loc=${encodeURIComponent(yelpLocation)}` : ''
+      }`
+    : undefined;
+  const resolvedYelpUrl = directYelpUrl || yelpSearchUrl;
 
   const hasPhone = Boolean(lead.phone && lead.phone !== 'Not Available');
   const hasEmail = Boolean(lead.email && lead.email !== 'Not Available');
@@ -188,6 +202,24 @@ export const LeadActionBar: React.FC<LeadActionBarProps> = ({
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700 transition-all"
             >
               <span>Visit Website</span>
+              <ExternalLink className="w-3 h-3 text-slate-400" />
+            </a>
+          )}
+
+          {resolvedYelpUrl && (
+            <a
+              href={resolvedYelpUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700 transition-all"
+              title={
+                directYelpUrl
+                  ? `Open Yelp page: ${directYelpUrl}`
+                  : 'Search this business on Yelp'
+              }
+            >
+              <Star className="w-3.5 h-3.5 text-red-400" />
+              <span>Visit Yelp</span>
               <ExternalLink className="w-3 h-3 text-slate-400" />
             </a>
           )}

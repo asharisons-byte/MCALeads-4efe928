@@ -54,6 +54,8 @@ export interface LeadDedupSnapshot {
   postalCode: string;
   ccbLicenseNumber: string;
   niche: string;
+  industry: string;
+  serviceCategory: string;
   leadStatus: string;
   leadScore: number;
   isHotTarget: boolean;
@@ -144,6 +146,22 @@ const PLACEHOLDER_VALUES = new Set([
   'no phone',
   'no address',
   'tbd',
+]);
+
+const GENERIC_CATEGORY_FALLBACKS = new Set([
+  '',
+  'local business',
+  'general contractor',
+  'contractor',
+  'construction',
+  'uncategorized',
+  'other',
+  'business',
+  'general',
+  'unknown',
+  'none',
+  'n/a',
+  'na',
 ]);
 
 const LEGAL_ENTITY_SUFFIXES = new Set([
@@ -334,6 +352,13 @@ export function isMeaningfulValue(val: any): boolean {
   const trimmed = String(val).trim();
   if (!trimmed) return false;
   return !PLACEHOLDER_VALUES.has(trimmed.toLowerCase());
+}
+
+export function isGenericCategoryFallback(val?: string | null): boolean {
+  const trimmed = String(val || '').trim().toLowerCase();
+  if (!trimmed) return true;
+  if (!isMeaningfulValue(trimmed)) return true;
+  return GENERIC_CATEGORY_FALLBACKS.has(trimmed);
 }
 
 export function cleanOptionalText(val: any): string {
@@ -945,7 +970,28 @@ export function extractLeadDedupSnapshot(raw: any): LeadDedupSnapshot {
       payload?.ccb_license_number
   );
   const niche = cleanOptionalText(
-    raw?.niche || raw?.Niche || raw?.trade || raw?.Trade || raw?.industry || payload?.niche
+    raw?.niche ||
+      raw?.Niche ||
+      raw?.['Niche / Industry'] ||
+      raw?.category ||
+      raw?.Category ||
+      raw?.['Lead Category'] ||
+      raw?.trade ||
+      raw?.Trade ||
+      payload?.niche ||
+      payload?.['Niche / Industry'] ||
+      raw?.industry ||
+      raw?.Industry ||
+      payload?.industry
+  );
+  const industry = cleanOptionalText(
+    raw?.industry || raw?.Industry || raw?.['Industry Category'] || payload?.industry
+  );
+  const serviceCategory = cleanOptionalText(
+    raw?.serviceCategory ||
+      raw?.service_category ||
+      raw?.['Service Category'] ||
+      payload?.service_category
   );
   const leadStatus = cleanOptionalText(
     raw?.leadStatus || raw?.pipeline_stage || raw?.lead_status || 'New Lead'
@@ -978,6 +1024,8 @@ export function extractLeadDedupSnapshot(raw: any): LeadDedupSnapshot {
     postalCode,
     ccbLicenseNumber,
     niche,
+    industry,
+    serviceCategory,
     leadStatus,
     leadScore,
     isHotTarget: Boolean(raw?.isHotTarget ?? raw?.is_hot_target ?? leadScore >= 80),
@@ -1408,6 +1456,34 @@ export function choosePrimaryAndMergePayload(groupRecords: any[]): {
   const ccbBackfill = pickBackfill((s) => s.ccbLicenseNumber);
   if (ccbBackfill) mergeUpdates.ccbLicenseNumber = ccbBackfill;
 
+  if (isGenericCategoryFallback(primary.niche)) {
+    const specificNiche = duplicates.find((d) => !isGenericCategoryFallback(d.niche));
+    if (specificNiche?.niche) {
+      mergeUpdates.niche = specificNiche.niche;
+    } else {
+      const nicheBackfill = pickBackfill((s) => s.niche);
+      if (nicheBackfill) mergeUpdates.niche = nicheBackfill;
+    }
+  }
+  if (isGenericCategoryFallback(primary.industry)) {
+    const specificIndustry = duplicates.find((d) => !isGenericCategoryFallback(d.industry));
+    if (specificIndustry?.industry) {
+      mergeUpdates.industry = specificIndustry.industry;
+    } else {
+      const industryBackfill = pickBackfill((s) => s.industry);
+      if (industryBackfill) mergeUpdates.industry = industryBackfill;
+    }
+  }
+  if (isGenericCategoryFallback(primary.serviceCategory)) {
+    const specificCat = duplicates.find((d) => !isGenericCategoryFallback(d.serviceCategory));
+    if (specificCat?.serviceCategory) {
+      mergeUpdates.serviceCategory = specificCat.serviceCategory;
+    } else {
+      const catBackfill = pickBackfill((s) => s.serviceCategory);
+      if (catBackfill) mergeUpdates.serviceCategory = catBackfill;
+    }
+  }
+
   const oppBackfill = pickBackfill((s) => s.opportunityAngle);
   if (oppBackfill) mergeUpdates.opportunityAngle = oppBackfill;
 
@@ -1753,6 +1829,15 @@ export function computeNonDestructiveEnrichment(
   }
   if (!isMeaningfulValue(exist.ccbLicenseNumber) && isMeaningfulValue(inc.ccbLicenseNumber)) {
     updates.ccbLicenseNumber = inc.ccbLicenseNumber;
+  }
+  if (isGenericCategoryFallback(exist.niche) && !isGenericCategoryFallback(inc.niche)) {
+    updates.niche = inc.niche;
+  }
+  if (isGenericCategoryFallback(exist.industry) && !isGenericCategoryFallback(inc.industry)) {
+    updates.industry = inc.industry;
+  }
+  if (isGenericCategoryFallback(exist.serviceCategory) && !isGenericCategoryFallback(inc.serviceCategory)) {
+    updates.serviceCategory = inc.serviceCategory;
   }
   if (!isMeaningfulValue(exist.opportunityAngle) && isMeaningfulValue(inc.opportunityAngle)) {
     updates.opportunityAngle = inc.opportunityAngle;
