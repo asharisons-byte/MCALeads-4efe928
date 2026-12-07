@@ -44,7 +44,12 @@ interface ImportModalProps {
     fileName: string,
     totalCount: number,
     skipDuplicateCheck?: boolean,
-    options?: { allowPossible?: boolean; allowPossibleRowIndices?: number[] }
+    options?: {
+      allowPossible?: boolean;
+      allowPossibleRowIndices?: number[];
+      alreadySyncedToServer?: boolean;
+      serverResult?: any;
+    }
   ) => Promise<any> | void;
   initialMode?: 'upload' | 'sheets' | 'paste' | 'preset';
 }
@@ -56,6 +61,7 @@ interface ImportResultSummaryState {
   duplicatesCount: number;
   skippedDuplicates: Array<{ businessName?: string; serialNo?: string; reason?: string; existingLead?: any }>;
   mergedLeads: Array<{ businessName?: string; existingBusinessName?: string; serialNo?: string; mergedFields?: string[] }>;
+  error?: string;
 }
 
 export const ImportModal: React.FC<ImportModalProps> = ({
@@ -356,16 +362,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           ...localSkippedItems,
         ],
         mergedLeads: Array.isArray(serverResult?.mergedLeads) ? serverResult.mergedLeads : [],
+        error: typeof serverResult?.error === 'string' ? serverResult.error : undefined,
       });
-    } catch {
-      setImportedLeads(leadsPayload);
+    } catch (err: any) {
+      setImportedLeads([]);
       setImportSummary({
-        insertedCount: leadsPayload.length,
+        insertedCount: 0,
         skippedCount: localSkippedItems.length,
         mergedCount: 0,
         duplicatesCount: localSkippedItems.length,
         skippedDuplicates: localSkippedItems,
         mergedLeads: [],
+        error: err?.message || 'Batch import failed to sync with the server.',
       });
     } finally {
       setImportProgress(100);
@@ -1156,15 +1164,29 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           {/* STEP 6: Complete */}
           {step === 6 && (
             <div className="py-8 flex flex-col items-center justify-center text-center space-y-4">
-              <div className="w-16 h-16 rounded-full bg-emerald-600/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                <Check className="w-8 h-8" />
-              </div>
-              <h3 className="text-lg font-extrabold text-white">Import Completed</h3>
-              <p className="text-xs text-slate-300 max-w-md">
-                Imported <span className="font-bold text-emerald-400">{importSummary?.insertedCount ?? importedLeads.length}</span> unique lead{(importSummary?.insertedCount ?? importedLeads.length) === 1 ? '' : 's'},{' '}
-                skipped <span className="font-bold text-amber-300">{importSummary?.skippedCount ?? 0}</span> duplicate{(importSummary?.skippedCount ?? 0) === 1 ? '' : 's'}, and{' '}
-                merged <span className="font-bold text-indigo-300">{importSummary?.mergedCount ?? 0}</span> update{(importSummary?.mergedCount ?? 0) === 1 ? '' : 's'}.
-              </p>
+              {importSummary?.error ? (
+                <>
+                  <div className="w-16 h-16 rounded-full bg-rose-600/20 border border-rose-500/30 flex items-center justify-center text-rose-400">
+                    <AlertTriangle className="w-8 h-8" />
+                  </div>
+                  <h3 className="text-lg font-extrabold text-white">Import Sync Failed</h3>
+                  <p className="text-xs text-rose-300 max-w-md bg-rose-950/50 border border-rose-500/30 rounded-lg px-3.5 py-2.5">
+                    {importSummary.error}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="w-16 h-16 rounded-full bg-emerald-600/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                    <Check className="w-8 h-8" />
+                  </div>
+                  <h3 className="text-lg font-extrabold text-white">Import Completed</h3>
+                  <p className="text-xs text-slate-300 max-w-md">
+                    Imported <span className="font-bold text-emerald-400">{importSummary?.insertedCount ?? importedLeads.length}</span> unique lead{(importSummary?.insertedCount ?? importedLeads.length) === 1 ? '' : 's'},{' '}
+                    skipped <span className="font-bold text-amber-300">{importSummary?.skippedCount ?? 0}</span> duplicate{(importSummary?.skippedCount ?? 0) === 1 ? '' : 's'}, and{' '}
+                    merged <span className="font-bold text-indigo-300">{importSummary?.mergedCount ?? 0}</span> update{(importSummary?.mergedCount ?? 0) === 1 ? '' : 's'}.
+                  </p>
+                </>
+              )}
 
               <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 w-full max-w-md text-left text-xs space-y-2 mt-2">
                 <div className="flex justify-between text-slate-400">
@@ -1297,8 +1319,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         isOpen={showConverterModal}
         onClose={() => setShowConverterModal(false)}
         existingLeads={existingLeads}
-        onImportComplete={(imported, source, count) => {
-          onImportComplete(imported, source, count);
+        onImportComplete={(imported, source, count, skipDup, opts) => {
+          onImportComplete(imported, source, count, skipDup, opts);
           setShowConverterModal(false);
           onClose();
         }}

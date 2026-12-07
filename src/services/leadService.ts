@@ -240,6 +240,216 @@ export async function saveLeads(leads: Lead[]): Promise<void> {
   }
 }
 
+export interface BatchImportServerResult {
+  success: boolean;
+  validCount: number;
+  insertedCount: number;
+  skippedCount: number;
+  mergedCount: number;
+  duplicatesCount: number;
+  skippedConfirmedCount: number;
+  possibleDuplicatesCount: number;
+  failedCount: number;
+  leads: any[];
+  mergedLeads: any[];
+  skippedDuplicates: any[];
+  possibleDuplicates: any[];
+  failures: any[];
+  error?: string;
+}
+
+export async function parseJsonResponseSafe(
+  response: Response,
+  contextLabel: string = 'API request'
+): Promise<{ ok: boolean; status: number; data: any; isHtml: boolean; rawText: string }> {
+  const rawText = await response.text().catch(() => '');
+  const trimmed = rawText.trim();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const looksLikeHtml =
+    trimmed.startsWith('<') ||
+    trimmed.toLowerCase().startsWith('<!doctype') ||
+    (contentType.includes('text/html') && !contentType.includes('application/json'));
+
+  if (looksLikeHtml) {
+    return {
+      ok: false,
+      status: response.status,
+      isHtml: true,
+      rawText,
+      data: {
+        error: `${contextLabel} received HTML instead of JSON (HTTP ${response.status}). The backend API route may have timed out, hit a payload limit, or fallen back to the SPA page.`,
+      },
+    };
+  }
+
+  if (!trimmed) {
+    return {
+      ok: response.ok,
+      status: response.status,
+      isHtml: false,
+      rawText,
+      data: {},
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    return {
+      ok: response.ok,
+      status: response.status,
+      isHtml: false,
+      rawText,
+      data: parsed,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: response.status,
+      isHtml: false,
+      rawText,
+      data: {
+        error: `${contextLabel} returned invalid JSON (HTTP ${response.status}): ${trimmed.slice(0, 140)}`,
+      },
+    };
+  }
+}
+
+const DEFAULT_BATCH_IMPORT_CHUNK_SIZE = 50;
+
+export async function batchImportLeadsToServer(params: {
+  rows: any[];
+  meta?: Record<string, any>;
+  allowPossible?: boolean;
+  allowPossibleRowIndices?: number[];
+  chunkSize?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<BatchImportServerResult> {
+  const rows = Array.isArray(params.rows) ? params.rows : [];
+  const fetchFn = params.fetchImpl || fetch;
+  const chunkSize = Math.max(1, Math.min(params.chunkSize ?? DEFAULT_BATCH_IMPORT_CHUNK_SIZE, 200));
+
+  const aggregate: BatchImportServerResult = {
+    success: true,
+    validCount: 0,
+    insertedCount: 0,
+    skippedCount: 0,
+    mergedCount: 0,
+    duplicatesCount: 0,
+    skippedConfirmedCount: 0,
+    possibleDuplicatesCount: 0,
+    failedCount: 0,
+    leads: [],
+    mergedLeads: [],
+    skippedDuplicates: [],
+    possibleDuplicates: [],
+    failures: [],
+  };
+
+  if (rows.length === 0) {
+    return aggregate;
+  }
+
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const approvedSet = new Set<number>(
+    Array.isArray(params.allowPossibleRowIndices)
+      ? params.allowPossibleRowIndices.map((n) => Number(n))
+      : []
+  );
+  const hasExplicitIndices = Array.isArray(params.allowPossibleRowIndices);
+
+  const sendChunk = async (
+    chunkRows: any[],
+    globalOffset: number,
+    allowRetrySplit: boolean
+  ): Promise<void> => {
+    const localApprovedIndices: number[] = [];
+    if (hasExplicitIndices) {
+      for (let i = 0; i < chunkRows.length; i++) {
+        if (approvedSet.has(globalOffset + i)) {
+          localApprovedIndices.push(i);
+        }
+      }
+    }
+
+    const response = await fetchFn('/api/leads/batch-import', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        rows: chunkRows,
+        meta: {
+          ...(params.meta || {}),
+          chunkOffset: globalOffset,
+          chunkSize: chunkRows.length,
+        },
+        allowPossible: hasExplicitIndices
+          ? localApprovedIndices.length > 0
+          : Boolean(params.allowPossible),
+        allowPossibleRowIndices: hasExplicitIndices ? localApprovedIndices : undefined,
+      }),
+    });
+
+    const parsed = await parseJsonResponseSafe(response, 'Batch import');
+
+    // If a reverse proxy/gateway timed out, hit payload limit (413/502/504), or returned HTML,
+    // automatically subdivide larger chunks once before failing.
+    if (!parsed.ok && allowRetrySplit && chunkRows.length > 10 && (parsed.isHtml || [413, 502, 503, 504].includes(parsed.status))) {
+      const subSize = Math.max(10, Math.floor(chunkRows.length / 4));
+      for (let subStart = 0; subStart < chunkRows.length; subStart += subSize) {
+        const subRows = chunkRows.slice(subStart, subStart + subSize);
+        await sendChunk(subRows, globalOffset + subStart, false);
+      }
+      return;
+    }
+
+    if (!parsed.ok) {
+      throw new Error(
+        parsed.data?.error || `Batch import failed with HTTP status ${parsed.status}`
+      );
+    }
+
+    const data = parsed.data || {};
+    aggregate.success = aggregate.success && data.success !== false;
+    aggregate.validCount += Number(data.validCount ?? 0);
+    aggregate.insertedCount += Number(data.insertedCount ?? data.validCount ?? 0);
+    aggregate.skippedCount += Number(data.skippedCount ?? 0);
+    aggregate.mergedCount += Number(data.mergedCount ?? 0);
+    aggregate.duplicatesCount += Number(data.duplicatesCount ?? 0);
+    aggregate.skippedConfirmedCount += Number(data.skippedConfirmedCount ?? 0);
+    aggregate.possibleDuplicatesCount += Number(data.possibleDuplicatesCount ?? 0);
+    aggregate.failedCount += Number(data.failedCount ?? 0);
+
+    if (Array.isArray(data.leads)) aggregate.leads.push(...data.leads);
+
+    const remapRowIndex = (item: any) =>
+      item && typeof item === 'object' && typeof item.rowIndex === 'number'
+        ? { ...item, rowIndex: item.rowIndex + globalOffset }
+        : item;
+
+    if (Array.isArray(data.mergedLeads)) {
+      aggregate.mergedLeads.push(...data.mergedLeads.map(remapRowIndex));
+    }
+    if (Array.isArray(data.skippedDuplicates)) {
+      aggregate.skippedDuplicates.push(...data.skippedDuplicates.map(remapRowIndex));
+    }
+    if (Array.isArray(data.possibleDuplicates)) {
+      aggregate.possibleDuplicates.push(...data.possibleDuplicates.map(remapRowIndex));
+    }
+    if (Array.isArray(data.failures)) {
+      aggregate.failures.push(...data.failures);
+    }
+  };
+
+  for (let start = 0; start < rows.length; start += chunkSize) {
+    const chunk = rows.slice(start, start + chunkSize);
+    await sendChunk(chunk, start, true);
+  }
+
+  return aggregate;
+}
+
 // DEPRECATED: loadCCBLeads() - Seed data removed. Neon is single source of truth.
 // This function no longer loads any seed data into the system.
 export function loadCCBLeads(): Lead[] {

@@ -1,5 +1,7 @@
 import express from 'express';
 import path from 'path';
+import fs from 'fs';
+import { pathToFileURL } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
 import { telephonyManager } from './telephony-server.js';
@@ -4626,5 +4628,41 @@ app.use('/api', (err: any, _req: express.Request, res: express.Response, next: e
   });
 });
 
-// Start Server (only for non-Vercel environments)
+// Start Server (only when server.ts / dist/server.mjs is invoked directly outside Vercel/tests)
+const isDirectEntry =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      const entryHref = pathToFileURL(path.resolve(process.argv[1])).href;
+      return import.meta.url === entryHref;
+    } catch {
+      return false;
+    }
+  })();
+
+if (
+  isDirectEntry &&
+  !process.env.VERCEL &&
+  !process.env.VERCEL_ENV &&
+  !process.env.NODE_TEST_CONTEXT
+) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  if (fs.existsSync(distIndex)) {
+    app.use(express.static(distDir));
+    app.get(/^(?!\/(?:api|webhooks)(?:\/|$)).*/, (_req, res) => {
+      res.sendFile(distIndex);
+    });
+  }
+
+  const listenPort = Number(process.env.PORT || PORT || 3000);
+  app.listen(listenPort, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${listenPort}`);
+    initDatabaseDefaults().catch((err) => {
+      console.error('[Cloud SQL Initializer Warning]:', err);
+    });
+  });
+}
 

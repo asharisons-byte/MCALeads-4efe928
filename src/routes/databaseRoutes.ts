@@ -855,7 +855,7 @@ router.post('/leads/duplicates/restore', requireAuth, async (req: AuthRequest, r
 // 4. Leads: Batch Import (server-side dedup strictly enforced; skipDuplicateCheck bypass disallowed)
 router.post('/leads/batch-import', async (req: Request, res: Response) => {
   try {
-    const { rows, meta, allowPossibleRowIndices, allowPossible } = req.body;
+    const { rows, meta, allowPossibleRowIndices, allowPossible } = req.body || {};
     if (!Array.isArray(rows)) {
       return res.status(400).json({ error: 'rows must be an array' });
     }

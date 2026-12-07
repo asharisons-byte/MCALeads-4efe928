@@ -69,6 +69,7 @@ import {
   syncWithDatabase,
   mapDbLeadToModel,
   markLeadContacted,
+  batchImportLeadsToServer,
 } from './services/leadService';
 import { analyzeLeadWithAI, batchAnalyzeLeads } from './services/geminiService';
 import type { BulkProgress } from './services/bulkQueueService';
@@ -1233,7 +1234,12 @@ export function App() {
     fileName: string,
     totalCount: number,
     _skipDuplicateCheck?: boolean,
-    options?: { allowPossible?: boolean; allowPossibleRowIndices?: number[] }
+    options?: {
+      allowPossible?: boolean;
+      allowPossibleRowIndices?: number[];
+      alreadySyncedToServer?: boolean;
+      serverResult?: any;
+    }
   ) => {
     let serverResult: any = {
       insertedCount: 0,
@@ -1247,32 +1253,25 @@ export function App() {
     };
 
     try {
-      if (newLeads.length > 0) {
-        const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-
-        // Persist batch import to Neon / Cloud SQL PostgreSQL with strict global duplicate detection
-        const response = await fetch('/api/leads/batch-import', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            rows: newLeads,
-            meta: {
-              fileName,
-              rowsCount: totalCount,
-              source: 'Excel / CSV Import Engine',
-            },
-            allowPossible: Boolean(options?.allowPossible),
-            allowPossibleRowIndices: options?.allowPossibleRowIndices,
-          }),
+      if (options?.alreadySyncedToServer) {
+        if (options.serverResult) {
+          serverResult = options.serverResult;
+        }
+        const freshLeads = await getLeads();
+        setLeads(freshLeads);
+      } else if (newLeads.length > 0) {
+        // Persist batch import in safe chunks with strict global duplicate detection and safe JSON parsing
+        serverResult = await batchImportLeadsToServer({
+          rows: newLeads,
+          meta: {
+            fileName,
+            rowsCount: totalCount,
+            source: 'Excel / CSV Import Engine',
+          },
+          allowPossible: Boolean(options?.allowPossible),
+          allowPossibleRowIndices: options?.allowPossibleRowIndices,
         });
 
-        if (!response.ok) {
-          throw new Error(`Batch import failed with HTTP status ${response.status}`);
-        }
-
-        serverResult = await response.json();
         const freshLeads = await getLeads();
         setLeads(freshLeads);
       }
@@ -1294,8 +1293,14 @@ export function App() {
             ? 'Failed'
             : 'Completed',
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('[Batch Import Sync Error]:', err);
+      serverResult = {
+        ...serverResult,
+        success: false,
+        failedCount: totalCount,
+        error: err?.message || 'Batch import failed to sync with the server.',
+      };
       addImportHistory({
         id: `imp-${Date.now()}`,
         file_name: fileName,

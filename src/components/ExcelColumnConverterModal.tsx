@@ -27,11 +27,18 @@ import {
   convertRowsToLeads,
   ColumnMapping,
 } from '../services/importService';
+import { batchImportLeadsToServer } from '../services/leadService';
 
 interface ExcelColumnConverterModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportComplete?: (leads: Lead[], source: string, count: number) => void;
+  onImportComplete?: (
+    leads: Lead[],
+    source: string,
+    count: number,
+    skipDuplicateCheck?: boolean,
+    options?: { alreadySyncedToServer?: boolean; serverResult?: any }
+  ) => void;
   existingLeads?: Lead[];
 }
 
@@ -95,6 +102,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
   const [approvedPossibleIndices, setApprovedPossibleIndices] = useState<Set<number>>(new Set());
 
   const convertedLeads = useMemo(() => {
@@ -123,6 +131,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
     setRawRows(rows);
     setApprovedPossibleIndices(new Set());
     setSaveSuccessMsg(null);
+    setSaveErrorMsg(null);
 
     const autoMappings: ColumnMapping[] = headers.map((col) => {
       const det = detectColumnMapping(col);
@@ -194,6 +203,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
     if (rawRows.length === 0 || convertedLeads.length === 0) return;
     setIsSaving(true);
     setSaveSuccessMsg(null);
+    setSaveErrorMsg(null);
 
     const unapprovedPossibleSet = new Set<number>(
       (dedupAnalysis?.possibleDuplicates || [])
@@ -234,45 +244,40 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
     }
 
     try {
-      const res = await fetch('/api/leads/batch-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rows: leadsToSave,
-          meta: {
-            fileName: 'excel_column_converter.xlsx',
-            importedBy: 'Excel Column Converter',
-          },
-          allowPossible: submitAllowPossibleIndices.length > 0,
-          allowPossibleRowIndices: submitAllowPossibleIndices,
-        }),
+      const data = await batchImportLeadsToServer({
+        rows: leadsToSave,
+        meta: {
+          fileName: 'excel_column_converter.xlsx',
+          importedBy: 'Excel Column Converter',
+        },
+        allowPossible: submitAllowPossibleIndices.length > 0,
+        allowPossibleRowIndices: submitAllowPossibleIndices,
       });
 
-      const data = await res.json();
-      if (res.ok) {
-        const insertedCount = data.insertedCount ?? data.validCount ?? 0;
-        const mergedCount = data.mergedCount ?? 0;
-        const serverSkipped = data.skippedCount ?? Math.max(0, (data.duplicatesCount || 0) - mergedCount);
-        const totalSkipped = skippedLocally + serverSkipped;
-        const matchedRef =
-          (data.mergedLeads?.[0] && `${data.mergedLeads[0].existingBusinessName} (ID #${data.mergedLeads[0].serialNo})`) ||
-          (data.skippedDuplicates?.[0]?.existingLead &&
-            `${data.skippedDuplicates[0].existingLead.businessName} (ID #${data.skippedDuplicates[0].serialNo || data.skippedDuplicates[0].existingLead.serialNo})`);
-        setSaveSuccessMsg(
-          `Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
+      const insertedCount = data.insertedCount ?? data.validCount ?? 0;
+      const mergedCount = data.mergedCount ?? 0;
+      const serverSkipped = data.skippedCount ?? Math.max(0, (data.duplicatesCount || 0) - mergedCount);
+      const totalSkipped = skippedLocally + serverSkipped;
+      const matchedRef =
+        (data.mergedLeads?.[0] && `${data.mergedLeads[0].existingBusinessName} (ID #${data.mergedLeads[0].serialNo})`) ||
+        (data.skippedDuplicates?.[0]?.existingLead &&
+          `${data.skippedDuplicates[0].existingLead.businessName} (ID #${data.skippedDuplicates[0].serialNo || data.skippedDuplicates[0].existingLead.serialNo})`);
+      setSaveSuccessMsg(
+        `Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
+      );
+      if (onImportComplete) {
+        onImportComplete(
+          Array.isArray(data.leads) && data.leads.length > 0 ? data.leads : leadsToSave.slice(0, insertedCount),
+          'Excel Column Converter',
+          insertedCount,
+          false,
+          { alreadySyncedToServer: true, serverResult: data }
         );
-        if (onImportComplete) {
-          onImportComplete(
-            Array.isArray(data.leads) && data.leads.length > 0 ? data.leads : leadsToSave.slice(0, insertedCount),
-            'Excel Column Converter',
-            insertedCount
-          );
-        }
-      } else {
-        alert(data.error || 'Failed to save leads to database');
       }
     } catch (err: any) {
-      alert(`Database error: ${err.message}`);
+      setSaveSuccessMsg(null);
+      console.error('[Excel Converter Import Error]:', err);
+      setSaveErrorMsg(err?.message || 'Failed to save leads to database');
     } finally {
       setIsSaving(false);
     }
@@ -645,6 +650,13 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                     <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                       <span>{saveSuccessMsg}</span>
+                    </div>
+                  )}
+
+                  {saveErrorMsg && (
+                    <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{saveErrorMsg}</span>
                     </div>
                   )}
 
