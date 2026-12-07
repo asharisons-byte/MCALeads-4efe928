@@ -23,6 +23,7 @@ import {
   isMeaningfulValue,
   computeLeadDedupKeys,
   computeNonDestructiveEnrichment,
+  canonicalPossiblePairKey,
 } from '../utils/leadDeduplication.js';
 import {
   __resetInMemorySmsAnalyses,
@@ -143,8 +144,10 @@ let smsReadInitPromise: Promise<void> | null = null;
 let cachedTrackingStartedAt: Date | null = null;
 let leadsYelpColumnInitPromise: Promise<void> | null = null;
 let leadDedupBackupsInitPromise: Promise<void> | null = null;
+let leadDedupDismissalsInitPromise: Promise<void> | null = null;
 let leadDedupProtectionInitPromise: Promise<void> | null = null;
 let inMemoryDedupBackups: any[] = [];
+let inMemoryDedupDismissals = new Set<string>();
 
 export async function ensureLeadsYelpUrlColumn(): Promise<void> {
   if (!isDbConfigured || !db) return;
@@ -196,6 +199,33 @@ export async function ensureLeadDedupBackupsTable(): Promise<void> {
     })();
   }
   await leadDedupBackupsInitPromise;
+}
+
+export async function ensureLeadDedupDismissalsTable(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!leadDedupDismissalsInitPromise) {
+    leadDedupDismissalsInitPromise = (async () => {
+      try {
+        await db.execute(
+          sql.raw(`
+            CREATE TABLE IF NOT EXISTS "lead_dedup_dismissals" (
+              "id" serial PRIMARY KEY,
+              "pair_key" text NOT NULL UNIQUE,
+              "lead_a_id" integer NOT NULL,
+              "lead_b_id" integer NOT NULL,
+              "reason" text,
+              "dismissed_by" text,
+              "created_at" timestamp DEFAULT now()
+            );
+          `)
+        );
+      } catch (err: any) {
+        console.warn('[Leads Schema] ensureLeadDedupDismissalsTable warning:', err?.message);
+        leadDedupDismissalsInitPromise = null;
+      }
+    })();
+  }
+  await leadDedupDismissalsInitPromise;
 }
 
 export async function ensureLeadDeduplicationProtection(): Promise<void> {
@@ -1133,9 +1163,11 @@ export function __resetInMemorySmsTestState() {
   inMemoryAiContent = [];
   inMemoryOrphanSms = [];
   inMemoryDedupBackups = [];
+  inMemoryDedupDismissals = new Set<string>();
   leadDedupProtectionInitPromise = null;
   leadsYelpColumnInitPromise = null;
   leadDedupBackupsInitPromise = null;
+  leadDedupDismissalsInitPromise = null;
   nextInMemorySmsId = 100001;
   nextInMemorySmsReadStateId = 1;
   __resetInMemorySmsAnalyses();
@@ -6475,9 +6507,23 @@ async function fetchActiveLeadsWithEngagementCounts(txOrDb?: any): Promise<any[]
   return inMemoryLeads.filter((l) => l && !l.deletedAt);
 }
 
+async function loadDismissedPossiblePairKeys(txOrDb?: any): Promise<Set<string>> {
+  if (isDbConfigured && (txOrDb || db)) {
+    const runner = txOrDb || db;
+    await ensureLeadDedupDismissalsTable();
+    const res = await runner.execute(sql.raw(`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals"`));
+    const rows = (res as any)?.rows || [];
+    return new Set<string>(rows.map((r: any) => String(r.pairKey)));
+  }
+  return new Set<string>(inMemoryDedupDismissals);
+}
+
 export async function generateDbDuplicateReport() {
-  const activeLeads = await fetchActiveLeadsWithEngagementCounts();
-  return buildDuplicateAuditReport(activeLeads);
+  const [activeLeads, dismissedPairKeys] = await Promise.all([
+    fetchActiveLeadsWithEngagementCounts(),
+    loadDismissedPossiblePairKeys(),
+  ]);
+  return buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
 }
 
 export async function listDbDuplicateBackups() {
@@ -6511,12 +6557,16 @@ export async function executeDbDuplicateCleanup(params?: {
   if (isDbConfigured && db) {
     await ensureLeadsYelpUrlColumn();
     await ensureLeadDedupBackupsTable();
+    await ensureLeadDedupDismissalsTable();
 
     return await db.transaction(async (tx: any) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
 
-      const activeLeads = await fetchActiveLeadsWithEngagementCounts(tx);
-      const report = buildDuplicateAuditReport(activeLeads);
+      const [activeLeads, dismissedPairKeys] = await Promise.all([
+        fetchActiveLeadsWithEngagementCounts(tx),
+        loadDismissedPossiblePairKeys(tx),
+      ]);
+      const report = buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
       const targetGroups = filterKeys
         ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
         : report.confirmedDuplicateGroups;
@@ -6896,6 +6946,9 @@ export async function restoreDbDuplicateCleanup(batchId: string) {
               googleMapsUrl: primaryBefore.googleMapsUrl,
               googlePlaceId: primaryBefore.googlePlaceId,
               ccbLicenseNumber: primaryBefore.ccbLicenseNumber,
+              niche: primaryBefore.niche,
+              industry: primaryBefore.industry,
+              serviceCategory: primaryBefore.serviceCategory,
               opportunityAngle: primaryBefore.opportunityAngle,
               recommendedService: primaryBefore.recommendedService,
               leadStatus: primaryBefore.leadStatus,
@@ -7028,4 +7081,429 @@ export async function restoreDbDuplicateCleanup(batchId: string) {
     restoredLeadsCount,
   };
 }
+
+function buildStrictPrimaryMergeUpdates(primaryRow: any, dupRow: any): Record<string, any> {
+  const mergeUpdates = computeNonDestructiveEnrichment(primaryRow, dupRow);
+
+  const primaryFirst = primaryRow.firstConnectionAttempt ? new Date(primaryRow.firstConnectionAttempt) : null;
+  const dupFirst = dupRow.firstConnectionAttempt ? new Date(dupRow.firstConnectionAttempt) : null;
+  if (dupFirst && !isNaN(dupFirst.getTime())) {
+    if (!primaryFirst || isNaN(primaryFirst.getTime()) || dupFirst.getTime() < primaryFirst.getTime()) {
+      mergeUpdates.firstConnectionAttempt = dupFirst;
+    }
+  }
+
+  const primaryScore = Number(primaryRow.leadScore ?? 0);
+  const dupScore = Number(dupRow.leadScore ?? 0);
+  if (Number.isFinite(dupScore) && dupScore > primaryScore) {
+    mergeUpdates.leadScore = dupScore;
+  }
+
+  if (!primaryRow.isHotTarget && dupRow.isHotTarget) {
+    mergeUpdates.isHotTarget = true;
+  }
+  if (!primaryRow.doNotContact && dupRow.doNotContact) {
+    mergeUpdates.doNotContact = true;
+  }
+
+  return mergeUpdates;
+}
+
+export async function mergeDbDuplicatePair(params: {
+  primaryId: number;
+  duplicateId: number;
+  executedBy?: string;
+}) {
+  const primaryId = Number(params.primaryId);
+  const duplicateId = Number(params.duplicateId);
+  const executedBy = params.executedBy || 'Agency Administrator';
+
+  if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
+    return { success: false, status: 400, error: 'Valid distinct primaryId and duplicateId are required' };
+  }
+
+  const batchId = `DEDUP-PAIR-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  if (isDbConfigured && db) {
+    await ensureLeadsYelpUrlColumn();
+    await ensureLeadDedupBackupsTable();
+    await ensureLeadDedupDismissalsTable();
+
+    return await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
+
+      const [primaryRow] = await tx
+        .select()
+        .from(schema.leads)
+        .where(eq(schema.leads.id, primaryId))
+        .limit(1);
+      const [dupRow] = await tx
+        .select()
+        .from(schema.leads)
+        .where(eq(schema.leads.id, duplicateId))
+        .limit(1);
+
+      if (!primaryRow || primaryRow.deletedAt || !dupRow || dupRow.deletedAt) {
+        return { success: false, status: 404, error: 'One or both leads not found or already archived' };
+      }
+
+      const mergeUpdates = buildStrictPrimaryMergeUpdates(primaryRow, dupRow);
+      const groupKey = `manual-pair-${primaryId}-${duplicateId}`;
+
+      const groupBackup: any = {
+        groupKey,
+        primaryBefore: primaryRow,
+        duplicatesBefore: [dupRow],
+        reassignedChildren: [],
+        leadDetailsBackup: {
+          primaryBefore: null,
+          deletedDuplicates: [],
+          reassignedId: null,
+        },
+      };
+
+      const [primaryDetails] = await tx
+        .select()
+        .from(schema.leadDetails)
+        .where(eq(schema.leadDetails.leadId, primaryId))
+        .limit(1);
+      groupBackup.leadDetailsBackup.primaryBefore = primaryDetails || null;
+
+      const [dupDetails] = await tx
+        .select()
+        .from(schema.leadDetails)
+        .where(eq(schema.leadDetails.leadId, duplicateId))
+        .limit(1);
+
+      if (dupDetails) {
+        if (!groupBackup.leadDetailsBackup.primaryBefore) {
+          await tx
+            .update(schema.leadDetails)
+            .set({ leadId: primaryId, updatedAt: new Date() })
+            .where(eq(schema.leadDetails.id, dupDetails.id));
+          groupBackup.leadDetailsBackup.reassignedId = {
+            id: dupDetails.id,
+            originalLeadId: duplicateId,
+          };
+          groupBackup.leadDetailsBackup.primaryBefore = dupDetails;
+        } else {
+          groupBackup.leadDetailsBackup.deletedDuplicates.push(dupDetails);
+          const curPrimary = groupBackup.leadDetailsBackup.primaryBefore;
+          const detailPatch: any = {};
+          if (!isMeaningfulValue(curPrimary?.description) && isMeaningfulValue(dupDetails.description)) {
+            detailPatch.description = dupDetails.description;
+          }
+          if (!isMeaningfulValue(curPrimary?.businessHours) && isMeaningfulValue(dupDetails.businessHours)) {
+            detailPatch.businessHours = dupDetails.businessHours;
+          }
+          if (!curPrimary?.yearEstablished && dupDetails.yearEstablished) {
+            detailPatch.yearEstablished = dupDetails.yearEstablished;
+          }
+          if (!isMeaningfulValue(curPrimary?.employeeSize) && isMeaningfulValue(dupDetails.employeeSize)) {
+            detailPatch.employeeSize = dupDetails.employeeSize;
+          }
+          if (!isMeaningfulValue(curPrimary?.serviceArea) && isMeaningfulValue(dupDetails.serviceArea)) {
+            detailPatch.serviceArea = dupDetails.serviceArea;
+          }
+          if (isMeaningfulValue(dupDetails.notes)) {
+            if (!isMeaningfulValue(curPrimary?.notes)) {
+              detailPatch.notes = dupDetails.notes;
+            } else if (!String(curPrimary.notes).includes(String(dupDetails.notes))) {
+              detailPatch.notes = `${curPrimary.notes}\n---\n${dupDetails.notes}`;
+            }
+          }
+          if (Object.keys(detailPatch).length > 0 && curPrimary?.id) {
+            detailPatch.updatedAt = new Date();
+            await tx
+              .update(schema.leadDetails)
+              .set(detailPatch)
+              .where(eq(schema.leadDetails.id, curPrimary.id));
+          }
+          await tx.delete(schema.leadDetails).where(eq(schema.leadDetails.id, dupDetails.id));
+        }
+      }
+
+      for (const childDef of STANDARD_LEAD_CHILD_TABLES) {
+        const childRows = await tx
+          .select({ id: (childDef.table as any).id })
+          .from(childDef.table as any)
+          .where(eq((childDef.table as any).leadId, duplicateId));
+        const rowIds = childRows.map((r: any) => Number(r.id)).filter(Number.isFinite);
+        if (rowIds.length > 0) {
+          await tx
+            .update(childDef.table as any)
+            .set({ leadId: primaryId })
+            .where(inArray((childDef.table as any).id, rowIds));
+          groupBackup.reassignedChildren.push({
+            tableKey: childDef.key,
+            rowIds,
+            originalLeadId: duplicateId,
+          });
+        }
+      }
+
+      const now = new Date();
+      await tx
+        .update(schema.leads)
+        .set({
+          deletedAt: now,
+          archivedAt: now,
+          leadStatus: 'Archived',
+          normalizedPhone: null,
+          normalizedDomain: null,
+          updatedAt: now,
+        })
+        .where(eq(schema.leads.id, duplicateId));
+
+      const primaryUpdated = { ...primaryRow, ...mergeUpdates };
+      const primaryKeys = computeLeadDedupKeys(primaryUpdated);
+      await tx
+        .update(schema.leads)
+        .set({
+          ...mergeUpdates,
+          normalizedPhone: primaryKeys.normalizedPhone,
+          normalizedDomain: primaryKeys.normalizedDomain,
+          normalizedNameCity: primaryKeys.normalizedNameCity,
+          updatedAt: now,
+        })
+        .where(eq(schema.leads.id, primaryId));
+
+      const backupSnapshot = { groups: [groupBackup] };
+      await tx.execute(
+        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
+            VALUES (${batchId}, ${executedBy}, 2, 1, 1, ${JSON.stringify(backupSnapshot)}::jsonb)`
+      );
+
+      await tx.insert(schema.auditLogs).values({
+        action: 'leads.dedup_pair_merged',
+        resourceType: 'lead',
+        resourceId: batchId,
+        previousDataReference: { primaryId, duplicateId },
+        newDataReference: { primaryId, archivedDuplicateId: duplicateId, executedBy },
+      });
+
+      return {
+        success: true,
+        batchId,
+        primaryId,
+        duplicateId,
+        removedCount: 1,
+      };
+    });
+  }
+
+  // In-memory manual pair merge
+  const primaryMem = inMemoryLeads.find((l) => Number(l.id) === primaryId && !l.deletedAt);
+  const dupMem = inMemoryLeads.find((l) => Number(l.id) === duplicateId && !l.deletedAt);
+  if (!primaryMem || !dupMem) {
+    return { success: false, status: 404, error: 'One or both leads not found or already archived' };
+  }
+
+  const primaryBefore = structuredCloneSafe(primaryMem);
+  const duplicatesBefore = [structuredCloneSafe(dupMem)];
+  const movedActivities: Array<{ id: number; originalLeadId: number }> = [];
+  const movedClients: Array<{ id: number; originalLeadId: number }> = [];
+  const movedAiContent: Array<{ id: number; originalLeadId: number }> = [];
+  const movedSmsReadStates: Array<{ id: number; originalLeadId: number }> = [];
+
+  const mergeUpdates = buildStrictPrimaryMergeUpdates(primaryMem, dupMem);
+  Object.assign(primaryMem, mergeUpdates, { updatedAt: new Date() });
+  const pKeys = computeLeadDedupKeys(primaryMem);
+  primaryMem.normalizedPhone = pKeys.normalizedPhone;
+  primaryMem.normalizedDomain = pKeys.normalizedDomain;
+  primaryMem.normalizedNameCity = pKeys.normalizedNameCity;
+
+  for (const arrKey of ['notes', 'calls', 'emails', 'sms', 'tasks', 'audits', 'scores', 'statusHistory']) {
+    if (!Array.isArray(primaryMem[arrKey])) primaryMem[arrKey] = [];
+    const seenIds = new Set(primaryMem[arrKey].map((item: any) => String(item.id ?? JSON.stringify(item))));
+    for (const item of dupMem[arrKey] || []) {
+      const itemKey = String(item.id ?? JSON.stringify(item));
+      if (!seenIds.has(itemKey)) {
+        seenIds.add(itemKey);
+        primaryMem[arrKey].push({ ...item, leadId: primaryMem.id });
+      }
+    }
+  }
+
+  for (const act of inMemoryActivities) {
+    if (act.leadId === dupMem.id) {
+      movedActivities.push({ id: act.id, originalLeadId: dupMem.id });
+      act.leadId = primaryMem.id;
+    }
+  }
+  for (const cli of inMemoryClients) {
+    if (cli.leadId === dupMem.id) {
+      movedClients.push({ id: cli.id, originalLeadId: dupMem.id });
+      cli.leadId = primaryMem.id;
+    }
+  }
+  for (const ai of inMemoryAiContent) {
+    if (ai.leadId === dupMem.id) {
+      movedAiContent.push({ id: ai.id, originalLeadId: dupMem.id });
+      ai.leadId = primaryMem.id;
+    }
+  }
+  for (const rs of inMemorySmsReadStates) {
+    if (rs.leadId === dupMem.id) {
+      movedSmsReadStates.push({ id: rs.id, originalLeadId: dupMem.id });
+      rs.leadId = primaryMem.id;
+    }
+  }
+
+  dupMem.deletedAt = new Date();
+  dupMem.archivedAt = new Date();
+  dupMem.leadStatus = 'Archived';
+  dupMem.normalizedPhone = null;
+  dupMem.normalizedDomain = null;
+  dupMem.updatedAt = new Date();
+
+  inMemoryDedupBackups.push({
+    id: inMemoryDedupBackups.length + 1,
+    batchId,
+    executedBy,
+    totalScanned: 2,
+    groupsCount: 1,
+    removedCount: 1,
+    snapshot: {
+      groups: [
+        {
+          groupKey: `manual-pair-${primaryId}-${duplicateId}`,
+          primaryBefore,
+          duplicatesBefore,
+          movedActivities,
+          movedClients,
+          movedAiContent,
+          movedSmsReadStates,
+        },
+      ],
+    },
+    restoredAt: null,
+    createdAt: new Date(),
+  });
+
+  return {
+    success: true,
+    batchId,
+    primaryId,
+    duplicateId,
+    removedCount: 1,
+  };
+}
+
+export async function dismissDbPossibleDuplicatePair(params: {
+  leadAId: number;
+  leadBId: number;
+  reason?: string;
+  dismissedBy?: string;
+}) {
+  const leadAId = Number(params.leadAId);
+  const leadBId = Number(params.leadBId);
+  if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || leadAId === leadBId) {
+    return { success: false, status: 400, error: 'Valid distinct leadAId and leadBId are required' };
+  }
+
+  const pairKey = canonicalPossiblePairKey(leadAId, leadBId);
+  const [minId, maxId] = leadAId < leadBId ? [leadAId, leadBId] : [leadBId, leadAId];
+  const reason = params.reason || 'Confirmed distinct businesses sharing identifier';
+  const dismissedBy = params.dismissedBy || 'Agency Administrator';
+
+  if (isDbConfigured && db) {
+    await ensureLeadDedupDismissalsTable();
+    await db.execute(
+      sql`INSERT INTO "lead_dedup_dismissals" ("pair_key", "lead_a_id", "lead_b_id", "reason", "dismissed_by")
+          VALUES (${pairKey}, ${minId}, ${maxId}, ${reason}, ${dismissedBy})
+          ON CONFLICT ("pair_key") DO UPDATE SET "reason" = EXCLUDED."reason", "dismissed_by" = EXCLUDED."dismissed_by"`
+    );
+    await db.insert(schema.auditLogs).values({
+      action: 'leads.dedup_pair_dismissed',
+      resourceType: 'lead',
+      resourceId: pairKey,
+      newDataReference: { leadAId: minId, leadBId: maxId, reason, dismissedBy },
+    });
+    return { success: true, pairKey };
+  }
+
+  inMemoryDedupDismissals.add(pairKey);
+  return { success: true, pairKey };
+}
+
+function stripMapsKeysFromRawPayload(rawPayload: any) {
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return rawPayload;
+  }
+  const cloned = { ...rawPayload };
+  delete cloned.google_maps_url;
+  delete cloned.googleMapsUrl;
+  delete cloned.gmbMapsUrl;
+  delete cloned.gmb_url;
+  delete cloned['Google Maps URL'];
+  delete cloned.google_place_id;
+  delete cloned.googlePlaceId;
+  delete cloned.place_id;
+  delete cloned.placeId;
+  return cloned;
+}
+
+export async function unlinkDbMismatchedMapsUrl(params: {
+  leadId: number;
+  executedBy?: string;
+}) {
+  const leadId = Number(params.leadId);
+  const executedBy = params.executedBy || 'Agency Administrator';
+  if (!Number.isFinite(leadId)) {
+    return { success: false, status: 400, error: 'Valid numeric leadId is required' };
+  }
+
+  if (isDbConfigured && db) {
+    await ensureLeadsYelpUrlColumn();
+    const [row] = await db
+      .select()
+      .from(schema.leads)
+      .where(eq(schema.leads.id, leadId))
+      .limit(1);
+
+    if (!row || row.deletedAt) {
+      return { success: false, status: 404, error: 'Lead not found or archived' };
+    }
+
+    const previousGoogleMapsUrl = row.googleMapsUrl || '';
+    const cleanedPayload = stripMapsKeysFromRawPayload(row.rawPayload);
+
+    await db
+      .update(schema.leads)
+      .set({
+        googleMapsUrl: '',
+        googlePlaceId: null,
+        rawPayload: cleanedPayload,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.leads.id, leadId));
+
+    await db.insert(schema.auditLogs).values({
+      action: 'leads.unlink_mismatched_maps_url',
+      resourceType: 'lead',
+      resourceId: String(leadId),
+      previousDataReference: { googleMapsUrl: previousGoogleMapsUrl, googlePlaceId: row.googlePlaceId },
+      newDataReference: { googleMapsUrl: '', googlePlaceId: null, executedBy },
+    });
+
+    return { success: true, leadId, previousGoogleMapsUrl };
+  }
+
+  const lead = inMemoryLeads.find((l) => Number(l.id) === leadId && !l.deletedAt);
+  if (!lead) {
+    return { success: false, status: 404, error: 'Lead not found or archived' };
+  }
+
+  const previousGoogleMapsUrl = lead.googleMapsUrl || '';
+  lead.googleMapsUrl = '';
+  lead.googlePlaceId = null;
+  if (lead.rawPayload) {
+    lead.rawPayload = stripMapsKeysFromRawPayload(lead.rawPayload);
+  }
+  lead.updatedAt = new Date();
+
+  return { success: true, leadId, previousGoogleMapsUrl };
+}
+
 

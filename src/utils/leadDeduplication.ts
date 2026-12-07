@@ -21,7 +21,14 @@ export interface NormalizedMapsResult {
   rawUrl: string;
   placeId: string | null;
   profileKey: string | null;
+  placeSlug: string | null;
   isSyntheticFallback: boolean;
+  valid: boolean;
+}
+
+export interface NormalizedYelpResult {
+  rawUrl: string;
+  slugKey: string | null;
   valid: boolean;
 }
 
@@ -75,6 +82,7 @@ export interface DuplicateMatchEvaluation {
   confidence: number;
   reason: string;
   matchedFields: string[];
+  conflictKind?: 'maps_mismatch' | 'shared_identifier' | 'same_name_city' | 'shared_email';
 }
 
 export interface DuplicateCandidateMatch {
@@ -117,6 +125,8 @@ export interface PossibleDuplicatePairItem {
   reason: string;
   matchedFields: string[];
   confidence: number;
+  conflictKind?: 'maps_mismatch' | 'shared_identifier' | 'same_name_city' | 'shared_email';
+  suggestedMapsUnlinkSide?: 'leadA' | 'leadB' | null;
 }
 
 export interface DuplicateAuditReport {
@@ -548,6 +558,7 @@ export function extractGoogleMapsIdentity(
       rawUrl,
       placeId: cleanExplicitPlaceId,
       profileKey: cleanExplicitPlaceId ? `place_id:${cleanExplicitPlaceId}` : null,
+      placeSlug: null,
       isSyntheticFallback: false,
       valid: Boolean(cleanExplicitPlaceId),
     };
@@ -563,6 +574,18 @@ export function extractGoogleMapsIdentity(
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
     const pathname = parsed.pathname;
 
+    // Extract /maps/place/<slug> if present so callers can detect cross-company Maps mismatches
+    const placePathMatch = pathname.match(/\/maps\/place\/([^/]+)/i);
+    const extractedPlaceSlug =
+      placePathMatch && placePathMatch[1]
+        ? decodeURIComponent(placePathMatch[1])
+            .toLowerCase()
+            .replace(/\+/g, ' ')
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || null
+        : null;
+
     // 1. Explicit place_id or query_place_id in query string
     const qpPlaceId =
       parsed.searchParams.get('query_place_id') ||
@@ -574,6 +597,7 @@ export function extractGoogleMapsIdentity(
         rawUrl,
         placeId,
         profileKey: `place_id:${placeId}`,
+        placeSlug: extractedPlaceSlug,
         isSyntheticFallback: false,
         valid: true,
       };
@@ -586,6 +610,7 @@ export function extractGoogleMapsIdentity(
         rawUrl,
         placeId: null,
         profileKey: `cid:${cid.trim()}`,
+        placeSlug: extractedPlaceSlug,
         isSyntheticFallback: false,
         valid: true,
       };
@@ -598,6 +623,7 @@ export function extractGoogleMapsIdentity(
         rawUrl,
         placeId: null,
         profileKey: `fid:${ftidMatch[1].toLowerCase()}`,
+        placeSlug: extractedPlaceSlug,
         isSyntheticFallback: false,
         valid: true,
       };
@@ -615,6 +641,7 @@ export function extractGoogleMapsIdentity(
           rawUrl,
           placeId: null,
           profileKey: `short:${host}${cleanPath}`,
+          placeSlug: extractedPlaceSlug,
           isSyntheticFallback: false,
           valid: true,
         };
@@ -622,27 +649,19 @@ export function extractGoogleMapsIdentity(
     }
 
     // 5. Canonical /maps/place/<slug>
-    const placePathMatch = pathname.match(/\/maps\/place\/([^/]+)/i);
-    if (placePathMatch && placePathMatch[1]) {
-      const decodedSlug = decodeURIComponent(placePathMatch[1])
-        .toLowerCase()
-        .replace(/\+/g, ' ')
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+    if (extractedPlaceSlug) {
       const coordMatch = pathname.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
       const coordPart = coordMatch
         ? `@${Number(coordMatch[1]).toFixed(3)},${Number(coordMatch[2]).toFixed(3)}`
         : '';
-      if (decodedSlug) {
-        return {
-          rawUrl,
-          placeId: null,
-          profileKey: `place:${decodedSlug}${coordPart}`,
-          isSyntheticFallback: false,
-          valid: true,
-        };
-      }
+      return {
+        rawUrl,
+        placeId: null,
+        profileKey: `place:${extractedPlaceSlug}${coordPart}`,
+        placeSlug: extractedPlaceSlug,
+        isSyntheticFallback: false,
+        valid: true,
+      };
     }
 
     // 6. Synthetic app-generated search fallback (?q=... or /maps/search/?api=1&query=...)
@@ -654,6 +673,7 @@ export function extractGoogleMapsIdentity(
       rawUrl,
       placeId: null,
       profileKey: null,
+      placeSlug: null,
       isSyntheticFallback: isSearchFallback,
       valid: false,
     };
@@ -662,9 +682,43 @@ export function extractGoogleMapsIdentity(
       rawUrl,
       placeId: cleanExplicitPlaceId,
       profileKey: cleanExplicitPlaceId ? `place_id:${cleanExplicitPlaceId}` : null,
+      placeSlug: null,
       isSyntheticFallback: false,
       valid: Boolean(cleanExplicitPlaceId),
     };
+  }
+}
+
+export function normalizeYelpUrlForDedup(url?: string | null): NormalizedYelpResult {
+  const rawUrl = url ? String(url).trim() : '';
+  if (!isMeaningfulValue(rawUrl)) {
+    return { rawUrl, slugKey: null, valid: false };
+  }
+  let candidate = rawUrl;
+  if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate.replace(/^\/+/, '')}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase().replace(/^(www|m)\./, '');
+    if (!host.endsWith('yelp.com') && !host.endsWith('yelp.co.uk')) {
+      return { rawUrl, slugKey: null, valid: false };
+    }
+    const match = parsed.pathname.match(/^\/biz\/([^/?#]+)/i);
+    if (!match || !match[1]) {
+      return { rawUrl, slugKey: null, valid: false };
+    }
+    const slug = decodeURIComponent(match[1]).toLowerCase().replace(/\/+$/, '').trim();
+    if (!slug) {
+      return { rawUrl, slugKey: null, valid: false };
+    }
+    return {
+      rawUrl,
+      slugKey: `biz:${slug}`,
+      valid: true,
+    };
+  } catch {
+    return { rawUrl, slugKey: null, valid: false };
   }
 }
 
@@ -762,6 +816,24 @@ export function areBusinessNamesCompatible(nameA?: string | null, nameB?: string
   }
 
   if (levSim >= 0.86 || (jaccard >= 0.75 && levSim >= 0.72)) {
+    return 'similar';
+  }
+
+  // DBA / prefix-variant containment (e.g. "One Hour S & H Cleaners" vs "S & H Cleaners"):
+  // Only match when the shorter normalized core name has >= 3 tokens, covers >= 50% of the longer name,
+  // and appears as an exact contiguous prefix or suffix word sequence.
+  const arrTokensA = [...tokensA];
+  const arrTokensB = [...tokensB];
+  const shorterStr = arrTokensA.length <= arrTokensB.length ? trimmedA : trimmedB;
+  const longerStr = arrTokensA.length <= arrTokensB.length ? trimmedB : trimmedA;
+  const shorterCount = Math.min(arrTokensA.length, arrTokensB.length);
+  const longerCount = Math.max(arrTokensA.length, arrTokensB.length);
+  if (
+    shorterCount >= 3 &&
+    shorterCount < longerCount &&
+    shorterCount / longerCount >= 0.5 &&
+    (longerStr.startsWith(`${shorterStr} `) || longerStr.endsWith(` ${shorterStr}`))
+  ) {
     return 'similar';
   }
 
@@ -1113,6 +1185,12 @@ export function evaluateLeadDuplicatePair(
   if (placeIdMatch) matchedFields.push('google_place_id');
   else if (mapsProfileMatch) matchedFields.push('google_maps_url');
 
+  // C2. Yelp Business URL check
+  const candYelp = normalizeYelpUrlForDedup(cand.yelpUrl);
+  const existYelp = normalizeYelpUrlForDedup(exist.yelpUrl);
+  const yelpMatch = Boolean(candYelp.valid && existYelp.valid && candYelp.slugKey === existYelp.slugKey);
+  if (yelpMatch) matchedFields.push('yelp_url');
+
   // Email check
   const candEmail = normalizeEmailForDedup(cand.email);
   const existEmail = normalizeEmailForDedup(exist.email);
@@ -1135,24 +1213,37 @@ export function evaluateLeadDuplicatePair(
   });
   const addrMatch = compareLocationsForDedup(candLoc, existLoc);
 
-  // Safety rule: if strong identifier (phone/website/Maps) matches, check whether business names are clearly different
-  const hasStrongIdentifierMatch = phoneMatch || websiteMatch || mapsMatch;
+  // Safety rule: if strong identifier (phone/website/Maps/Yelp) matches, check whether business names are clearly different
+  const hasStrongIdentifierMatch = phoneMatch || websiteMatch || mapsMatch || yelpMatch;
   if (hasStrongIdentifierMatch && nameCompat === 'different') {
+    const isMapsOnlyConflict = mapsMatch && !phoneMatch && !websiteMatch && !yelpMatch;
+    if (isMapsOnlyConflict && addrMatch === 'conflict') {
+      return {
+        classification: 'possible',
+        confidence: 70,
+        conflictKind: 'maps_mismatch',
+        reason: `Mismatched Google Maps link shared across unrelated businesses in different cities ("${cand.businessName}" in ${cand.city || 'Unknown'} vs "${exist.businessName}" in ${exist.city || 'Unknown'}) — clear wrong Maps URL`,
+        matchedFields,
+      };
+    }
+
     const labels = [
       phoneMatch ? 'phone number' : '',
       websiteMatch ? 'website' : '',
+      yelpMatch ? 'Yelp URL' : '',
       mapsMatch ? 'Google Maps profile' : '',
     ].filter(Boolean);
     return {
       classification: 'possible',
       confidence: 70,
+      conflictKind: isMapsOnlyConflict ? 'maps_mismatch' : 'shared_identifier',
       reason: `Shared ${labels.join(' & ')} across different business names ("${cand.businessName}" vs "${exist.businessName}") — manual review required`,
       matchedFields,
     };
   }
 
-  // Confirmed Matches (Rules A, B, C, D)
-  if (mapsMatch) {
+  // Confirmed Matches (Rules A, B, C, C2, D)
+  if (mapsMatch && addrMatch !== 'conflict') {
     return {
       classification: 'confirmed',
       confidence: 99,
@@ -1164,10 +1255,28 @@ export function evaluateLeadDuplicatePair(
   }
 
   if (phoneMatch) {
+    if (addrMatch === 'conflict') {
+      return {
+        classification: 'possible',
+        confidence: 78,
+        conflictKind: 'shared_identifier',
+        reason: `Matching phone number (${existPhone.e164 || exist.phone}) at different addresses ("${cand.address || cand.city || 'Unknown'}" vs "${exist.address || exist.city || 'Unknown'}") — manual review required`,
+        matchedFields,
+      };
+    }
     return {
       classification: 'confirmed',
       confidence: 98,
       reason: `Matching normalized phone number (${existPhone.e164 || exist.phone})`,
+      matchedFields,
+    };
+  }
+
+  if (yelpMatch && addrMatch !== 'conflict') {
+    return {
+      classification: 'confirmed',
+      confidence: 97,
+      reason: `Matching Yelp business listing (${existYelp.slugKey})`,
       matchedFields,
     };
   }
@@ -1224,6 +1333,7 @@ export function evaluateLeadDuplicatePair(
     return {
       classification: 'possible',
       confidence: 65,
+      conflictKind: 'same_name_city',
       reason: `Exact business name in same city (${locLabel}) without street address — manual review`,
       matchedFields: ['business_name', 'city_state'],
     };
@@ -1233,6 +1343,7 @@ export function evaluateLeadDuplicatePair(
     return {
       classification: 'possible',
       confidence: 68,
+      conflictKind: 'shared_email',
       reason: `Matching email (${existEmail}) — manual review`,
       matchedFields,
     };
@@ -1532,9 +1643,51 @@ export function choosePrimaryAndMergePayload(groupRecords: any[]): {
   return { primary, duplicates, mergeUpdates };
 }
 
-export function buildDuplicateAuditReport(rawLeads: any[]): DuplicateAuditReport {
+export function canonicalPossiblePairKey(idA: string | number, idB: string | number): string {
+  const a = String(idA).trim();
+  const b = String(idB).trim();
+  const numA = Number(a);
+  const numB = Number(b);
+  if (Number.isFinite(numA) && Number.isFinite(numB)) {
+    return numA <= numB ? `possible-${numA}-${numB}` : `possible-${numB}-${numA}`;
+  }
+  return a <= b ? `possible-${a}-${b}` : `possible-${b}-${a}`;
+}
+
+function inferSuggestedMapsUnlinkSide(
+  leadA: LeadDedupSnapshot,
+  leadB: LeadDedupSnapshot,
+  matchedFields: string[]
+): 'leadA' | 'leadB' | null {
+  const hasMaps = matchedFields.includes('google_maps_url') || matchedFields.includes('google_place_id');
+  if (!hasMaps) return null;
+  const mapsA = extractGoogleMapsIdentity(leadA.googleMapsUrl, leadA.googlePlaceId);
+  const mapsB = extractGoogleMapsIdentity(leadB.googleMapsUrl, leadB.googlePlaceId);
+  const slug = mapsA.placeSlug || mapsB.placeSlug;
+  if (!slug) return null;
+
+  const compatA = areBusinessNamesCompatible(leadA.businessName, slug);
+  const compatB = areBusinessNamesCompatible(leadB.businessName, slug);
+  const normA = normalizeBusinessNameCore(leadA.businessName);
+  const normB = normalizeBusinessNameCore(leadB.businessName);
+  const slugIncludesA = Boolean(normA && (slug.includes(normA) || normA.includes(slug)));
+  const slugIncludesB = Boolean(normB && (slug.includes(normB) || normB.includes(slug)));
+
+  const aMatches = compatA === 'exact' || compatA === 'similar' || slugIncludesA;
+  const bMatches = compatB === 'exact' || compatB === 'similar' || slugIncludesB;
+
+  if (bMatches && !aMatches) return 'leadA';
+  if (aMatches && !bMatches) return 'leadB';
+  return null;
+}
+
+export function buildDuplicateAuditReport(
+  rawLeads: any[],
+  options?: { dismissedPairKeys?: Set<string> }
+): DuplicateAuditReport {
   const activeLeads = (rawLeads || []).filter((l) => l && !l.deletedAt);
   const n = activeLeads.length;
+  const dismissedPairKeys = options?.dismissedPairKeys;
 
   // Union-Find for confirmed duplicates
   const parent = Array.from({ length: n }, (_, i) => i);
@@ -1555,6 +1708,7 @@ export function buildDuplicateAuditReport(rawLeads: any[]): DuplicateAuditReport
   const phoneBuckets = new Map<string, number[]>();
   const webBuckets = new Map<string, number[]>();
   const mapsBuckets = new Map<string, number[]>();
+  const yelpBuckets = new Map<string, number[]>();
   const nameStreetBuckets = new Map<string, number[]>();
   const nameCityStateBuckets = new Map<string, number[]>();
   const nameCityBuckets = new Map<string, number[]>();
@@ -1584,6 +1738,9 @@ export function buildDuplicateAuditReport(rawLeads: any[]): DuplicateAuditReport
 
     const m = extractGoogleMapsIdentity(snap.googleMapsUrl, snap.googlePlaceId);
     if (m.valid && m.profileKey) pushBucket(mapsBuckets, m.profileKey, i);
+
+    const y = normalizeYelpUrlForDedup(snap.yelpUrl);
+    if (y.valid && y.slugKey) pushBucket(yelpBuckets, y.slugKey, i);
 
     const em = normalizeEmailForDedup(snap.email);
     if (em) pushBucket(emailBuckets, em, i);
@@ -1626,6 +1783,7 @@ export function buildDuplicateAuditReport(rawLeads: any[]): DuplicateAuditReport
   addBucketPairs(phoneBuckets);
   addBucketPairs(webBuckets);
   addBucketPairs(mapsBuckets);
+  addBucketPairs(yelpBuckets);
   addBucketPairs(emailBuckets);
   addBucketPairs(nameStreetBuckets);
   addBucketPairs(nameCityStateBuckets);
@@ -1704,19 +1862,24 @@ export function buildDuplicateAuditReport(rawLeads: any[]): DuplicateAuditReport
     });
   }
 
-  // Only list possible pairs if they aren't already merged into the same confirmed component
+  // Only list possible pairs if they aren't already merged into the same confirmed component and aren't dismissed
   const possibleDuplicatesForReview: PossibleDuplicatePairItem[] = [];
   for (const item of possiblePairsRaw) {
     if (find(item.i) === find(item.j)) continue;
     const leadA = extractLeadDedupSnapshot(activeLeads[item.i]);
     const leadB = extractLeadDedupSnapshot(activeLeads[item.j]);
+    const pairKey = canonicalPossiblePairKey(leadA.serialNo, leadB.serialNo);
+    if (dismissedPairKeys && dismissedPairKeys.has(pairKey)) continue;
+    const suggestedMapsUnlinkSide = inferSuggestedMapsUnlinkSide(leadA, leadB, item.eval.matchedFields);
     possibleDuplicatesForReview.push({
-      pairKey: `possible-${leadA.serialNo}-${leadB.serialNo}`,
+      pairKey,
       leadA,
       leadB,
       reason: item.eval.reason,
       matchedFields: item.eval.matchedFields,
       confidence: item.eval.confidence,
+      conflictKind: item.eval.conflictKind,
+      suggestedMapsUnlinkSide,
     });
   }
 

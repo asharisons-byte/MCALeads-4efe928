@@ -23,14 +23,19 @@ import {
   executeDbDuplicateCleanup,
   restoreDbDuplicateCleanup,
   listDbDuplicateBackups,
+  mergeDbDuplicatePair,
+  dismissDbPossibleDuplicatePair,
+  unlinkDbMismatchedMapsUrl,
 } from '../src/db/repository.js';
 import {
   normalizePhoneForDedup,
   normalizeWebsiteForDedup,
+  normalizeYelpUrlForDedup,
   extractGoogleMapsIdentity,
   evaluateLeadDuplicatePair,
   buildDuplicateAuditReport,
   computeLeadDedupKeys,
+  areBusinessNamesCompatible,
 } from '../src/utils/leadDeduplication.js';
 import {
   parseTextToRawData,
@@ -748,5 +753,228 @@ test('Re-importing spreadsheet with Niche / Industry backfills missed/generic Le
   assert.equal(willies?.niche, 'Custom Bridal Alterations');
   assert.equal(willies?.yelpUrl, 'https://www.yelp.com/biz/willies-sewing-savannah');
 });
+
+test('Upgraded dedup rules: Yelp URL normalization, phone-less Yelp duplicates, DBA prefix matching, and cross-city Google Maps mismatches', async () => {
+  __resetInMemoryTestState();
+
+  // 1. Yelp URL normalization across US, UK, and mobile subdomains
+  const y1 = normalizeYelpUrlForDedup('https://www.yelp.com/biz/lais-martins-boston?osq=Tailor');
+  const y2 = normalizeYelpUrlForDedup('https://m.yelp.co.uk/biz/lais-martins-boston/');
+  const yOther = normalizeYelpUrlForDedup('https://www.yelp.com/search?find_desc=tailor');
+  assert.equal(y1.valid, true);
+  assert.equal(y1.slugKey, 'biz:lais-martins-boston');
+  assert.equal(y2.slugKey, y1.slugKey);
+  assert.equal(yOther.valid, false);
+
+  // 2. Live intake now blocks phone-less duplicate with matching Yelp URL & DBA duplicate with matching phone
+  await createDbLead({
+    lead_id: 'YELP-DUP-1',
+    business_name: 'Lais Martins',
+    phone: 'Not provided',
+    city: 'Boston',
+    state: 'NY',
+    postal_code: '14025',
+    niche: 'Tailor/Dressmaker',
+    yelp_url: 'https://www.yelp.com/biz/lais-martins-boston',
+  });
+  const blockedYelp: any = await createDbLead({
+    lead_id: 'YELP-DUP-LIVE-BLOCKED',
+    business_name: 'Lais Martins',
+    phone: 'Not provided',
+    city: 'Boston',
+    state: 'NY',
+    postal_code: '14025',
+    niche: 'Zipper Repair',
+    yelp_url: 'https://www.yelp.co.uk/biz/lais-martins-boston?utm_source=test',
+  });
+  assert.equal(blockedYelp._duplicate, true);
+  assert.equal(blockedYelp.classification, 'confirmed');
+
+  // Create pre-existing historical phone-less duplicate before Yelp dedup rule existed
+  await createDbLead(
+    {
+      lead_id: 'YELP-DUP-2',
+      business_name: 'Lais Martins',
+      phone: 'Not provided',
+      city: 'Boston',
+      state: 'NY',
+      postal_code: '14025',
+      niche: 'Zipper Repair',
+      yelp_url: 'https://www.yelp.com/biz/temp-placeholder-slug',
+    },
+    undefined,
+    { allowPossibleDuplicate: true }
+  );
+  const liveYelpDup = await getDbLeadById('YELP-DUP-2');
+  assert.ok(liveYelpDup);
+  liveYelpDup.yelpUrl = 'https://www.yelp.co.uk/biz/lais-martins-boston?utm_source=test';
+
+  // 3. DBA / prefix-variant name match ("One Hour S & H Cleaners" vs "S & H Cleaners") + matching phone
+  assert.equal(areBusinessNamesCompatible('One Hour S & H Cleaners', 'S & H Cleaners'), 'similar');
+  assert.equal(areBusinessNamesCompatible('Alpha Plumbing', 'Beta Plumbing'), 'different');
+
+  await createDbLead({
+    lead_id: 'DBA-1',
+    business_name: 'One Hour S & H Cleaners',
+    phone: '2814639830',
+    city: 'Houston',
+    state: 'TX',
+  });
+  const blockedDba: any = await createDbLead({
+    lead_id: 'DBA-LIVE-BLOCKED',
+    business_name: 'S & H Cleaners',
+    phone: '(281) 463-9830',
+    city: 'Houston',
+    state: 'TX',
+  });
+  assert.equal(blockedDba._duplicate, true);
+  assert.equal(blockedDba.classification, 'confirmed');
+
+  // Create historical DBA duplicate row
+  await createDbLead({
+    lead_id: 'DBA-2',
+    business_name: 'S & H Cleaners',
+    phone: '2814639999',
+    city: 'Houston',
+    state: 'TX',
+  });
+  const liveDbaDup = await getDbLeadById('DBA-2');
+  assert.ok(liveDbaDup);
+  liveDbaDup.phone = '(281) 463-9830';
+  liveDbaDup.phoneE164 = '+12814639830';
+
+  // 4. Cross-city Google Maps collision flagged as maps_mismatch with accurate unlink suggestion
+  const needleKing = await createDbLead({
+    lead_id: 'MAPS-MISMATCH-A',
+    business_name: 'Needle King Custom Clothing',
+    phone: '(214) 555-8801',
+    city: 'Dallas',
+    state: 'TX',
+    google_maps_url:
+      'https://www.google.com/maps/place/Lee+Alterations+%26+Tailoring/@29.705,-95.554,17z/data=!4m6!3m5!1s0x8640c3456789abcd:0x1234567890abcdef',
+  });
+  const leeAlt = await createDbLead(
+    {
+      lead_id: 'MAPS-MISMATCH-B',
+      business_name: 'Lee Alterations & Tailoring',
+      phone: '(713) 555-8802',
+      city: 'Houston',
+      state: 'TX',
+      google_maps_url:
+        'https://www.google.com/maps/place/Lee+Alterations+%26+Tailoring/@29.705,-95.554,17z/data=!4m6!3m5!1s0x8640c3456789abcd:0x1234567890abcdef',
+    },
+    undefined,
+    { allowPossibleDuplicate: true }
+  );
+
+  const report = await generateDbDuplicateReport();
+  assert.equal(report.confirmedDuplicateGroupCount, 2);
+  assert.equal(report.possibleDuplicatesCount, 1);
+
+  const mapsPair = report.possibleDuplicatesForReview[0];
+  assert.equal(mapsPair.conflictKind, 'maps_mismatch');
+  const expectedUnlinkSide = mapsPair.leadA.leadId === 'MAPS-MISMATCH-A' ? 'leadA' : 'leadB';
+  assert.equal(mapsPair.suggestedMapsUnlinkSide, expectedUnlinkSide); // Needle King doesn't match "Lee Alterations & Tailoring"
+
+  // Cleanup confirmed groups (Lais Martins + S & H Cleaners)
+  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-runner' });
+  assert.equal(cleanupRes.consolidatedGroupsCount, 2);
+  assert.equal(cleanupRes.removedCount, 2);
+
+  // Unlink wrong Maps URL on Needle King -> possible duplicates drops to 0
+  const unlinkRes = await unlinkDbMismatchedMapsUrl({
+    leadId: Number(needleKing.id),
+    executedBy: 'test-runner',
+  });
+  assert.equal(unlinkRes.success, true);
+
+  const afterUnlink = await generateDbDuplicateReport();
+  assert.equal(afterUnlink.confirmedDuplicateGroupCount, 0);
+  assert.equal(afterUnlink.possibleDuplicatesCount, 0);
+
+  const updatedLee = await getDbLeadById(leeAlt.id);
+  assert.ok(updatedLee?.googleMapsUrl?.includes('Lee+Alterations'));
+});
+
+test('Manual pair merge + reversible restore (including categories) and persistent possible-pair dismissal + HTTP auth checks', async () => {
+  __resetInMemoryTestState();
+
+  const leadA = await createDbLead({
+    lead_id: 'PAIR-A',
+    business_name: 'Studio One Hair Salon',
+    phone: '(716) 555-1001',
+    city: 'Buffalo',
+    state: 'NY',
+    niche: 'Local Business',
+  });
+  const leadB = await createDbLead(
+    {
+      lead_id: 'PAIR-B',
+      business_name: 'Executive Barber Shop',
+      phone: '(716) 555-1001',
+      city: 'Buffalo',
+      state: 'NY',
+      niche: 'Barber Shop',
+      email: 'book@execbarber.com',
+    },
+    undefined,
+    { allowPossibleDuplicate: true }
+  );
+  await addDbLeadNote(leadB.id, { content: 'Existing client referral note', author: 'Sophia' });
+
+  const initialReport = await generateDbDuplicateReport();
+  assert.equal(initialReport.possibleDuplicatesCount, 1);
+
+  // 1. Dismiss pair -> persists across reports
+  const dismissRes = await dismissDbPossibleDuplicatePair({
+    leadAId: Number(leadA.id),
+    leadBId: Number(leadB.id),
+    reason: 'Co-located suites sharing salon reception phone',
+    dismissedBy: 'Manager',
+  });
+  assert.equal(dismissRes.success, true);
+
+  const reportAfterDismiss = await generateDbDuplicateReport();
+  assert.equal(reportAfterDismiss.possibleDuplicatesCount, 0);
+
+  // 2. Manual pair merge keeping leadA & merging leadB -> backfills category + preserves notes
+  const mergeRes: any = await mergeDbDuplicatePair({
+    primaryId: Number(leadA.id),
+    duplicateId: Number(leadB.id),
+    executedBy: 'Director',
+  });
+  assert.equal(mergeRes.success, true);
+  assert.equal(mergeRes.removedCount, 1);
+
+  const activeAfterMerge = await getDbLeads({});
+  assert.equal(activeAfterMerge.length, 1);
+  assert.equal(activeAfterMerge[0].id, leadA.id);
+  assert.equal(activeAfterMerge[0].niche, 'Barber Shop');
+  assert.equal(activeAfterMerge[0].email, 'book@execbarber.com');
+
+  // 3. Restore manual pair merge batch -> restores both records cleanly
+  const restoreRes: any = await restoreDbDuplicateCleanup(mergeRes.batchId);
+  assert.equal(restoreRes.success, true);
+  assert.equal(restoreRes.restoredLeadsCount, 1);
+
+  const activeAfterRestore = await getDbLeads({});
+  assert.equal(activeAfterRestore.length, 2);
+
+  // 4. Verify new endpoints enforce auth (401 without token)
+  const { server, baseUrl } = await startTestServer();
+  try {
+    for (const ep of ['merge-pair', 'dismiss-pair', 'unlink-maps']) {
+      const r = await fetch(`${baseUrl}/api/leads/duplicates/${ep}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ primaryId: 1, duplicateId: 2, leadAId: 1, leadBId: 2, leadId: 1 }),
+      });
+      assert.equal(r.status, 401);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 
 

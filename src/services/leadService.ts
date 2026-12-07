@@ -591,6 +591,58 @@ export async function restoreDuplicateCleanup(batchId: string): Promise<any> {
   return data;
 }
 
+export async function mergeDuplicatePair(primaryId: number, duplicateId: number): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/merge-pair', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ primaryId, duplicateId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Merge failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function dismissDuplicatePair(
+  leadAId: number,
+  leadBId: number,
+  reason?: string
+): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/dismiss-pair', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ leadAId, leadBId, reason }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Dismiss failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function unlinkMismatchedMapsUrl(leadId: number): Promise<any> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch('/api/leads/duplicates/unlink-maps', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ leadId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Clear Maps URL failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
 export async function addLead(
   lead: Lead,
   options?: { allowPossibleDuplicate?: boolean }

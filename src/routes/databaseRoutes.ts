@@ -37,6 +37,9 @@ import {
   executeDbDuplicateCleanup,
   restoreDbDuplicateCleanup,
   listDbDuplicateBackups,
+  mergeDbDuplicatePair,
+  dismissDbPossibleDuplicatePair,
+  unlinkDbMismatchedMapsUrl,
   truncateAllLeads,
   deleteAllDbLeads,
   getDbTeamPerformance,
@@ -846,6 +849,102 @@ router.post('/leads/duplicates/restore', requireAuth, async (req: AuthRequest, r
     }
 
     const result: any = await restoreDbDuplicateCleanup(batchId);
+    return res.status(result.status || (result.success ? 200 : 400)).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3f. Leads: Manually Merge a Specific Duplicate Pair (with full reversible backup)
+router.post('/leads/duplicates/merge-pair', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to merge leads' });
+    }
+
+    const primaryId = Number(req.body?.primaryId);
+    const duplicateId = Number(req.body?.duplicateId);
+    if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
+      return res.status(400).json({ success: false, error: 'Valid distinct numeric primaryId and duplicateId are required' });
+    }
+
+    const result: any = await mergeDbDuplicatePair({
+      primaryId,
+      duplicateId,
+      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+    });
+    return res.status(result.status || (result.success ? 200 : 400)).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3g. Leads: Dismiss a Possible-Duplicate Pair as Distinct Businesses
+router.post('/leads/duplicates/dismiss-pair', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Insufficient permissions to dismiss duplicate review pairs' });
+    }
+
+    const leadAId = Number(req.body?.leadAId);
+    const leadBId = Number(req.body?.leadBId);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+    if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || leadAId === leadBId) {
+      return res.status(400).json({ success: false, error: 'Valid distinct numeric leadAId and leadBId are required' });
+    }
+
+    const result: any = await dismissDbPossibleDuplicatePair({
+      leadAId,
+      leadBId,
+      reason,
+      dismissedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+    });
+    return res.status(result.status || (result.success ? 200 : 400)).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3h. Leads: Unlink Wrong Google Maps URL & Place ID from a Lead
+router.post('/leads/duplicates/unlink-maps', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
+    }
+    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
+    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to clear Google Maps links' });
+    }
+
+    const leadId = Number(req.body?.leadId);
+    if (!Number.isFinite(leadId)) {
+      return res.status(400).json({ success: false, error: 'Valid numeric leadId is required' });
+    }
+
+    const result: any = await unlinkDbMismatchedMapsUrl({
+      leadId,
+      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+    });
     return res.status(result.status || (result.success ? 200 : 400)).json(result);
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });

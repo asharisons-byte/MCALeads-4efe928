@@ -9,12 +9,18 @@ import {
   Layers,
   Trash2,
   Database,
+  Link2Off,
+  Check,
+  GitMerge,
 } from 'lucide-react';
 import {
   getDuplicateAuditReport,
   getDuplicateBackups,
   executeDuplicateCleanup,
   restoreDuplicateCleanup,
+  mergeDuplicatePair,
+  dismissDuplicatePair,
+  unlinkMismatchedMapsUrl,
 } from '../services/leadService';
 
 interface DuplicateCleanupModalProps {
@@ -118,6 +124,77 @@ export const DuplicateCleanupModal: React.FC<DuplicateCleanupModalProps> = ({
       setStatusMessage({
         type: 'error',
         text: err?.message || 'Failed to restore backup batch.',
+      });
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleMergePair = async (primaryLead: any, dupLead: any) => {
+    const primaryId = Number(primaryLead?.id);
+    const duplicateId = Number(dupLead?.id);
+    if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || isMutating) return;
+    setIsMutating(true);
+    setStatusMessage(null);
+    try {
+      const res = await mergeDuplicatePair(primaryId, duplicateId);
+      if (onLeadsChanged) await onLeadsChanged();
+      await loadAuditData();
+      setStatusMessage({
+        type: 'success',
+        text: `Merged "${dupLead.businessName}" (#${dupLead.serialNo}) into "${primaryLead.businessName}" (#${primaryLead.serialNo}). Reversible backup ${res.batchId || ''} saved.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to merge duplicate pair.',
+      });
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleDismissPair = async (pair: any) => {
+    const leadAId = Number(pair?.leadA?.id);
+    const leadBId = Number(pair?.leadB?.id);
+    if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || isMutating) return;
+    setIsMutating(true);
+    setStatusMessage(null);
+    try {
+      await dismissDuplicatePair(leadAId, leadBId, pair.reason);
+      if (onLeadsChanged) await onLeadsChanged();
+      await loadAuditData();
+      setStatusMessage({
+        type: 'success',
+        text: `Marked "${pair.leadA.businessName}" and "${pair.leadB.businessName}" as distinct businesses.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to dismiss duplicate pair.',
+      });
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleUnlinkMaps = async (lead: any) => {
+    const leadId = Number(lead?.id);
+    if (!Number.isFinite(leadId) || isMutating) return;
+    setIsMutating(true);
+    setStatusMessage(null);
+    try {
+      await unlinkMismatchedMapsUrl(leadId);
+      if (onLeadsChanged) await onLeadsChanged();
+      await loadAuditData();
+      setStatusMessage({
+        type: 'success',
+        text: `Cleared mismatched Google Maps link on "${lead.businessName}" (#${lead.serialNo}).`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to clear Google Maps link.',
       });
     } finally {
       setIsMutating(false);
@@ -341,32 +418,136 @@ export const DuplicateCleanupModal: React.FC<DuplicateCleanupModalProps> = ({
                     Safety Rule: These pairs share an identifier but have distinct names or locations. They are NEVER auto-merged or deleted.
                   </span>
                 </div>
-                {possiblePairs.map((pair) => (
-                  <div
-                    key={pair.pairKey}
-                    className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-2"
-                  >
-                    <div className="font-semibold text-amber-300">{pair.reason}</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-                      <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
-                        <div className="font-bold text-white">
-                          {pair.leadA.businessName} <span className="font-mono text-slate-400">(Serial No. {pair.leadA.serialNo})</span>
+                {possiblePairs.map((pair) => {
+                  const isMapsConflict =
+                    pair.conflictKind === 'maps_mismatch' ||
+                    (Array.isArray(pair.matchedFields) &&
+                      (pair.matchedFields.includes('google_maps_url') ||
+                        pair.matchedFields.includes('google_place_id')));
+
+                  const conflictBadge =
+                    pair.conflictKind === 'maps_mismatch'
+                      ? { label: 'Mismatched Google Maps Link', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/30' }
+                      : pair.conflictKind === 'same_name_city'
+                      ? { label: 'Same Name & City', cls: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' }
+                      : { label: 'Shared Identifier', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/30' };
+
+                  const renderLeadCard = (lead: any, sideLabel: 'A' | 'B', isSuggestedUnlink: boolean) => {
+                    const loc = [lead.city, lead.state].filter(Boolean).join(', ');
+                    return (
+                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-bold text-white">
+                            <span className="text-slate-400 mr-1">[{sideLabel}]</span>
+                            {lead.businessName}{' '}
+                            <span className="font-mono text-slate-400">(Serial No. {lead.serialNo})</span>
+                          </div>
+                          {lead.niche && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] shrink-0">
+                              {lead.niche}
+                            </span>
+                          )}
                         </div>
-                        <div className="text-slate-400 mt-0.5">
-                          {pair.leadA.phone || '—'} • {pair.leadA.website || '—'}
+                        <div className="text-slate-400 space-y-0.5">
+                          <div>
+                            {loc || 'No city/state'} • {lead.phone || 'No phone'} • {lead.website || 'No website'}
+                          </div>
+                          {lead.yelpUrl && (
+                            <div className="truncate text-rose-300/80">Yelp: {lead.yelpUrl}</div>
+                          )}
+                          {lead.googleMapsUrl && (
+                            <div className={`truncate ${isSuggestedUnlink ? 'text-rose-300 font-medium' : 'text-sky-300/80'}`}>
+                              Maps: {lead.googleMapsUrl}
+                            </div>
+                          )}
                         </div>
                       </div>
-                      <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
-                        <div className="font-bold text-white">
-                          {pair.leadB.businessName} <span className="font-mono text-slate-400">(Serial No. {pair.leadB.serialNo})</span>
-                        </div>
-                        <div className="text-slate-400 mt-0.5">
-                          {pair.leadB.phone || '—'} • {pair.leadB.website || '—'}
-                        </div>
+                    );
+                  };
+
+                  return (
+                    <div
+                      key={pair.pairKey}
+                      className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-semibold text-amber-300">{pair.reason}</div>
+                        <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${conflictBadge.cls}`}>
+                          {conflictBadge.label}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                        {renderLeadCard(pair.leadA, 'A', pair.suggestedMapsUnlinkSide === 'leadA')}
+                        {renderLeadCard(pair.leadB, 'B', pair.suggestedMapsUnlinkSide === 'leadB')}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => handleMergePair(pair.leadA, pair.leadB)}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 border border-indigo-500/30 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <GitMerge className="w-3.5 h-3.5" />
+                          <span>Keep A &amp; Merge B</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => handleMergePair(pair.leadB, pair.leadA)}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 border border-indigo-500/30 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <GitMerge className="w-3.5 h-3.5" />
+                          <span>Keep B &amp; Merge A</span>
+                        </button>
+                        {isMapsConflict && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isMutating}
+                              onClick={() => handleUnlinkMaps(pair.leadA)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border disabled:opacity-50 ${
+                                pair.suggestedMapsUnlinkSide === 'leadA'
+                                  ? 'bg-rose-600/30 hover:bg-rose-600/40 text-rose-200 border-rose-500/50'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              <Link2Off className="w-3.5 h-3.5" />
+                              <span>
+                                Clear Maps on A{pair.suggestedMapsUnlinkSide === 'leadA' ? ' (Suggested)' : ''}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isMutating}
+                              onClick={() => handleUnlinkMaps(pair.leadB)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border disabled:opacity-50 ${
+                                pair.suggestedMapsUnlinkSide === 'leadB'
+                                  ? 'bg-rose-600/30 hover:bg-rose-600/40 text-rose-200 border-rose-500/50'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              <Link2Off className="w-3.5 h-3.5" />
+                              <span>
+                                Clear Maps on B{pair.suggestedMapsUnlinkSide === 'leadB' ? ' (Suggested)' : ''}
+                              </span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => handleDismissPair(pair)}
+                          className="ml-auto px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Mark Distinct</span>
+                        </button>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )
           ) : backups.length === 0 ? (
