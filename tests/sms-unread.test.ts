@@ -13,6 +13,7 @@ import {
   getDbUnreadSmsSummary,
   getDbLeadUnreadSms,
   markDbSmsMessagesAsRead,
+  markDbSingleSmsMessageAsRead,
   getDbInboundSms,
 } from '../src/db/repository.js';
 import { app } from '../server.js';
@@ -109,6 +110,11 @@ test('SMS Unread / Read Notification System', async (t) => {
 
       const rInbound = await fetch(`${baseUrl}/api/sms/inbound`);
       assert.equal(rInbound.status, 401);
+
+      const rSingleRead = await fetch(`${baseUrl}/api/sms/messages/1/read`, {
+        method: 'POST',
+      });
+      assert.equal(rSingleRead.status, 401);
 
       // Inbound Telnyx webhook delivery #1
       const webhookPayload = {
@@ -287,5 +293,58 @@ test('SMS Unread / Read Notification System', async (t) => {
       leadIdentifier: 'DOES-NOT-EXIST',
     });
     assert.equal(missing.status, 'not_found');
+  });
+
+  await t.test('markDbSingleSmsMessageAsRead marks ONLY one inbound SMS read and preserves sibling/other-lead unread counts', async () => {
+    // Give LEAD-TEST-001 two new unread inbound SMS and keep LEAD-TEST-002 unread
+    await recordDbInboundSms({
+      phone: '+15035550101',
+      message: 'Follow up question 1',
+      externalMessageId: 'telnyx-single-1',
+    });
+    await recordDbInboundSms({
+      phone: '+15035550101',
+      message: 'Follow up question 2',
+      externalMessageId: 'telnyx-single-2',
+    });
+
+    const lead1UnreadBefore = await getDbLeadUnreadSms(adminUser, 'LEAD-TEST-001');
+    assert.equal(lead1UnreadBefore.status, 'ok');
+    if (lead1UnreadBefore.status !== 'ok') return;
+    const targetMsgId = lead1UnreadBefore.messages[0].id;
+    const beforeCount = lead1UnreadBefore.unreadCount;
+    assert.ok(beforeCount >= 2);
+
+    // Restricted SDR without access to LEAD-TEST-001 gets forbidden
+    const forbiddenSingle = await markDbSingleSmsMessageAsRead(otherSdr, targetMsgId);
+    assert.equal(forbiddenSingle.status, 'forbidden');
+
+    // Non-existent or non-positive message id gets not_found
+    const missingSingle = await markDbSingleSmsMessageAsRead(adminUser, 9999999);
+    assert.equal(missingSingle.status, 'not_found');
+    const invalidSingle = await markDbSingleSmsMessageAsRead(adminUser, 0);
+    assert.equal(invalidSingle.status, 'not_found');
+
+    // Mark only the first unread SMS on LEAD-TEST-001 as read
+    const singleRes = await markDbSingleSmsMessageAsRead(adminUser, targetMsgId);
+    assert.equal(singleRes.status, 'ok');
+    if (singleRes.status === 'ok') {
+      assert.equal(singleRes.smsMessageId, targetMsgId);
+      assert.equal(singleRes.unreadCount, beforeCount - 1);
+    }
+
+    // Sibling unread SMS on LEAD-TEST-001 and LEAD-TEST-002 must remain unread
+    const lead1UnreadAfter = await getDbLeadUnreadSms(adminUser, 'LEAD-TEST-001');
+    assert.equal(lead1UnreadAfter.status, 'ok');
+    if (lead1UnreadAfter.status === 'ok') {
+      assert.equal(lead1UnreadAfter.unreadCount, beforeCount - 1);
+      assert.ok(!lead1UnreadAfter.messages.some((m) => m.id === targetMsgId));
+    }
+
+    const lead2UnreadAfter = await getDbLeadUnreadSms(adminUser, 'LEAD-TEST-002');
+    assert.equal(lead2UnreadAfter.status, 'ok');
+    if (lead2UnreadAfter.status === 'ok') {
+      assert.equal(lead2UnreadAfter.unreadCount, 1);
+    }
   });
 });

@@ -47,6 +47,7 @@ import {
   getDbUnreadSmsSummary,
   getDbLeadUnreadSms,
   markDbSmsMessagesAsRead,
+  markDbSingleSmsMessageAsRead,
   markDbAllSmsMessagesAsRead,
   getDbInboundSms,
   getDbAllSmsMessages,
@@ -285,6 +286,47 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
   } catch (err: any) {
     console.error('POST /api/sms/read error:', err);
     return res.status(500).json({ error: 'Failed to update SMS read status' });
+  }
+});
+
+router.post('/sms/messages/:id/read', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const smsId = Number(req.params.id);
+    if (!Number.isInteger(smsId) || smsId <= 0) {
+      return res.status(400).json({ error: 'Invalid SMS message ID' });
+    }
+
+    const result = await markDbSingleSmsMessageAsRead(dbUser, smsId);
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'SMS message not found' });
+    }
+    if (result.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+
+    return res.json({
+      ok: true,
+      success: true,
+      smsMessageId: result.smsMessageId,
+      leadDbId: result.leadDbId,
+      leadId: result.leadId,
+      unreadCount: result.unreadCount,
+      userId: dbUser.id,
+    });
+  } catch (err: any) {
+    console.error('POST /api/sms/messages/:id/read error:', err);
+    return res.status(500).json({ error: 'Failed to mark SMS message as read' });
   }
 });
 

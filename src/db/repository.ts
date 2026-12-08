@@ -5671,6 +5671,144 @@ export async function markDbSmsMessagesAsRead(params: {
   };
 }
 
+export async function markDbSingleSmsMessageAsRead(
+  user: { id: number; role: string },
+  smsMessageId: number
+) {
+  const trackingStartedAt = await ensureSmsReadStatesInitialized();
+  if (!Number.isInteger(smsMessageId) || smsMessageId <= 0) {
+    return { status: 'not_found' as const };
+  }
+
+  const now = new Date();
+
+  if (isDbConfigured && db) {
+    const rows = await db
+      .select({
+        id: schema.smsMessages.id,
+        leadId: schema.smsMessages.leadId,
+        direction: schema.smsMessages.direction,
+        publicLeadId: schema.leads.leadId,
+        assignedUserId: schema.leads.assignedUserId,
+        deletedAt: schema.leads.deletedAt,
+      })
+      .from(schema.smsMessages)
+      .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+      .where(eq(schema.smsMessages.id, smsMessageId))
+      .limit(1);
+
+    const target = rows[0];
+    if (!target || target.deletedAt) {
+      return { status: 'not_found' as const };
+    }
+    if (!canUserAccessLead(user, { assignedUserId: target.assignedUserId })) {
+      return { status: 'forbidden' as const };
+    }
+
+    await db
+      .insert(schema.smsReadStates)
+      .values({
+        smsMessageId: target.id,
+        leadId: target.leadId,
+        userId: user.id,
+        isRead: true,
+        readAt: now,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [schema.smsReadStates.smsMessageId, schema.smsReadStates.userId],
+        set: {
+          isRead: true,
+          readAt: now,
+        },
+      });
+
+    const remainingConditions: any[] = [
+      eq(schema.smsMessages.leadId, target.leadId),
+      sql`LOWER(${schema.smsMessages.direction}) = 'inbound'`,
+    ];
+    if (trackingStartedAt && trackingStartedAt.getTime() > 0) {
+      remainingConditions.push(
+        sql`((${schema.smsReadStates.id} IS NOT NULL AND ${schema.smsReadStates.isRead} = false) OR (${schema.smsReadStates.id} IS NULL AND ${schema.smsMessages.createdAt} > ${trackingStartedAt}))`
+      );
+    } else {
+      remainingConditions.push(
+        sql`(${schema.smsReadStates.id} IS NULL OR ${schema.smsReadStates.isRead} = false)`
+      );
+    }
+
+    const remaining = await db
+      .select({ id: schema.smsMessages.id })
+      .from(schema.smsMessages)
+      .leftJoin(
+        schema.smsReadStates,
+        and(
+          eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+          eq(schema.smsReadStates.userId, user.id)
+        )
+      )
+      .where(and(...remainingConditions));
+
+    return {
+      status: 'ok' as const,
+      smsMessageId: target.id,
+      leadDbId: target.leadId,
+      leadId: target.publicLeadId,
+      unreadCount: remaining.length,
+    };
+  }
+
+  let matchedLead: (typeof inMemoryLeads)[number] | null = null;
+  let matchedMsg: any = null;
+  for (const l of inMemoryLeads) {
+    if (l.deletedAt) continue;
+    const found = (l.sms || []).find((m: any) => Number(m.id) === smsMessageId);
+    if (found) {
+      matchedLead = l;
+      matchedMsg = found;
+      break;
+    }
+  }
+  if (!matchedLead || !matchedMsg) {
+    return { status: 'not_found' as const };
+  }
+  if (!canUserAccessLead(user, matchedLead)) {
+    return { status: 'forbidden' as const };
+  }
+
+  const existing = inMemorySmsReadStates.find(
+    (rs) => rs.smsMessageId === smsMessageId && rs.userId === user.id
+  );
+  if (existing) {
+    existing.isRead = true;
+    existing.readAt = now;
+  } else {
+    inMemorySmsReadStates.push({
+      id: nextInMemorySmsReadStateId++,
+      smsMessageId,
+      leadId: matchedLead.id,
+      userId: user.id,
+      isRead: true,
+      readAt: now,
+      createdAt: now,
+    });
+  }
+
+  const remainingUnread = (matchedLead.sms || []).filter((m: any) => {
+    if (String(m.direction).toLowerCase() !== 'inbound') return false;
+    const rs = inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id);
+    return !(rs && rs.isRead);
+  }).length;
+
+  return {
+    status: 'ok' as const,
+    smsMessageId,
+    leadDbId: matchedLead.id,
+    leadId: matchedLead.leadId,
+    unreadCount: remainingUnread,
+  };
+}
+
 export async function markDbAllSmsMessagesAsRead(user: { id: number; role: string }) {
   await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);

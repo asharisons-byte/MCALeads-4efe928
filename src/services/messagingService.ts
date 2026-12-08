@@ -1050,6 +1050,91 @@ export async function markLeadSMSAsRead(
   }
 }
 
+export async function markSingleSMSMessageAsRead(
+  msg: SMSMessage
+): Promise<{ success: boolean; unreadCount?: number }> {
+  const targetDbId =
+    typeof msg.db_id === 'number' && Number.isFinite(msg.db_id) && msg.db_id > 0
+      ? msg.db_id
+      : undefined;
+
+  smsSyncSeq += 1;
+  if (targetDbId) {
+    recordOptimisticRead({ messageIds: [targetDbId] });
+  }
+
+  try {
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    const updated = inMemorySmsMessages.map((m) => {
+      if (m.direction !== 'INBOUND' || m.is_read === true) return m;
+      const isMatch = targetDbId
+        ? m.db_id === targetDbId
+        : Boolean(msg.sms_id && m.sms_id === msg.sms_id);
+      if (isMatch) {
+        changed = true;
+        return { ...m, is_read: true, read_at: m.read_at || nowIso };
+      }
+      return m;
+    });
+    if (changed) {
+      saveAllSMSMessages(updated);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sms-messages-updated', { detail: { added: 0, updated: true } })
+        );
+      }
+    }
+  } catch {
+    // ignore local cache update failure
+  }
+
+  if (!targetDbId) {
+    return { success: true };
+  }
+
+  const token = await getAuthToken();
+  if (!token) {
+    return { success: false };
+  }
+
+  try {
+    const res = await fetch(`/api/sms/messages/${targetDbId}/read`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      return { success: false };
+    }
+    const parsed = await parseJsonResponseSafe<any>(res, 'Mark single SMS read');
+    const data = parsed.data || {};
+    recordOptimisticRead({ messageIds: [targetDbId] });
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('sms-unread-changed', {
+          detail: {
+            leadId: String(data?.leadId || msg.lead_id || ''),
+            leadDbId: data?.leadDbId,
+            unreadCount: Number(data?.unreadCount ?? 0),
+          },
+        })
+      );
+    }
+
+    return {
+      success: true,
+      unreadCount: Number(data?.unreadCount ?? 0),
+    };
+  } catch (e) {
+    console.warn('Failed to mark single SMS message as read', e);
+    return { success: false };
+  }
+}
+
 export async function markAllSMSAsRead(): Promise<{ success: boolean; markedCount?: number }> {
   smsSyncSeq += 1;
   recordOptimisticRead({ markAll: true });

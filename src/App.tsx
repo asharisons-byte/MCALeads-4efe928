@@ -49,6 +49,7 @@ import {
   backfillLocalSmsToServer,
   normalizePhoneLast10,
   getAuthToken,
+  messageMatchesLead,
 } from './services/messagingService';
 import { getCommunications } from './services/communicationService';
 import { getStoredCallRecords } from './services/telephonyService';
@@ -73,7 +74,7 @@ import {
 } from './services/leadService';
 import { analyzeLeadWithAI, batchAnalyzeLeads } from './services/geminiService';
 import type { BulkProgress } from './services/bulkQueueService';
-import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo } from './types';
+import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo, SMSMessage } from './types';
 import { AppRole } from './constants.js';
 import { normalizeAppRole } from './utils/roleUtils';
 import AcceptInvitePage from './components/AcceptInvitePage.js';
@@ -118,6 +119,7 @@ export function App() {
   const [customLeadListIds, setCustomLeadListIds] = useState<string[] | null>(null);
   const previousOrderedLeadIdsRef = useRef<string[]>([]);
   const [currentTab, setCurrentTab] = useState<NavigationItem>('dashboard');
+  const [targetSmsThread, setTargetSmsThread] = useState<{ lead: Lead; nonce: number } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
 
@@ -205,6 +207,45 @@ export function App() {
     previousOrderedLeadIdsRef.current = [];
     setSelectedLead(lead);
   }, []);
+
+  const handleOpenSmsConversationFromHeader = useCallback(
+    (msg: SMSMessage) => {
+      const matchedLead =
+        (msg.lead_id
+          ? leads.find((l) => String(l.lead_id) === String(msg.lead_id))
+          : undefined) ||
+        (msg.metadata?.leadDbId !== undefined
+          ? leads.find(
+              (l) => l.id !== undefined && String(l.id) === String(msg.metadata?.leadDbId)
+            )
+          : undefined) ||
+        leads.find((l) => messageMatchesLead(msg, l));
+
+      const targetLead: Lead =
+        matchedLead ||
+        ({
+          id: typeof msg.metadata?.leadDbId === 'number' ? msg.metadata.leadDbId : undefined,
+          lead_id:
+            msg.lead_id ||
+            (msg.metadata?.leadDbId !== undefined ? String(msg.metadata.leadDbId) : msg.sms_id),
+          business_name: msg.business_name || msg.phone_number || msg.phone_e164 || 'Contractor',
+          contact_name: msg.contact_name,
+          phone: msg.phone_e164 || msg.phone_number || msg.raw_phone || '',
+          phone_e164: msg.phone_e164 || undefined,
+          city: '',
+          niche: 'Contractor',
+          pipeline_stage: 'Contacted',
+          lead_score: 0,
+          gaps: [],
+          sms_opt_out: Boolean(msg.opt_out_status),
+        } as Lead);
+
+      setSelectedLead(null);
+      setTargetSmsThread({ lead: targetLead, nonce: Date.now() });
+      setCurrentTab('sms');
+    },
+    [leads]
+  );
 
   const orderedLeadsForDetail = useMemo(() => {
     if (customLeadListIds && customLeadListIds.length > 0) {
@@ -673,7 +714,10 @@ export function App() {
         es.onmessage = (e) => {
           try {
             const data = JSON.parse(e.data);
-            if (data.type === 'new-sms') refreshUnreadSms();
+            if (data.type === 'new-sms') {
+              refreshUnreadSms();
+              window.dispatchEvent(new CustomEvent('mca-new-sms'));
+            }
           } catch {}
         };
         es.onerror = () => {
@@ -1382,6 +1426,7 @@ export function App() {
           sessionStorage.removeItem('leads-scroll-left');
           setSelectedLead(null);
           setCustomLeadListIds(null);
+          setTargetSmsThread(null);
           setCurrentTab(tab);
         }}
         onOpenImport={() => setImportModalOpen(true)}
@@ -1411,6 +1456,7 @@ export function App() {
           filters={filters}
           onFilterChange={setFilters}
           leads={leads}
+          onOpenSmsConversation={handleOpenSmsConversationFromHeader}
         />
 
         {/* View Routing */}
@@ -1674,6 +1720,7 @@ export function App() {
               unreadSmsByLead={unreadSmsByLead}
               onSelectLead={(lead) => setSelectedLead(lead)}
               onRefreshLeads={async () => setLeads(await getLeads())}
+              initialThreadLead={targetSmsThread}
             />
           ) : currentTab === 'calls' ? (
             <CallsView

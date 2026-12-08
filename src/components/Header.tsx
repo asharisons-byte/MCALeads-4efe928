@@ -1,7 +1,14 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { Lead } from '../types';
+import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { Lead, SMSMessage } from '../types';
 import { SearchSuggestions } from './SearchSuggestions';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, MessageSquare } from 'lucide-react';
+import {
+  getSMSMessages,
+  getCachedSMSMessages,
+  markSingleSMSMessageAsRead,
+  sortSMSMessages,
+  getLatestSMSMessageTimestampMs,
+} from '../services/messagingService';
 
 interface HeaderProps {
   searchQuery: string;
@@ -13,6 +20,35 @@ interface HeaderProps {
   filters: { stages: string[], locations: string[] };
   onFilterChange: (filters: { stages: string[], locations: string[] }) => void;
   leads: Lead[];
+  onOpenSmsConversation?: (msg: SMSMessage) => void;
+}
+
+function filterUnreadInboundSms(messages: SMSMessage[]): SMSMessage[] {
+  const seen = new Set<string>();
+  const unread: SMSMessage[] = [];
+  for (const m of sortSMSMessages(messages, { prioritizeUnread: false })) {
+    if (String(m.direction || '').toUpperCase() !== 'INBOUND') continue;
+    if (m.read_at || m.is_read) continue;
+    const key = typeof m.db_id === 'number' ? `db:${m.db_id}` : `id:${m.sms_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unread.push(m);
+  }
+  return unread;
+}
+
+function formatRelativeSmsTime(msg: SMSMessage): string {
+  const ms = getLatestSMSMessageTimestampMs(msg);
+  if (!ms || !Number.isFinite(ms)) return 'Just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
 /**
@@ -29,12 +65,16 @@ export const Header: React.FC<HeaderProps> = ({
   filters,
   onFilterChange,
   leads,
+  onOpenSmsConversation,
 }) => {
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [unreadSms, setUnreadSms] = useState<SMSMessage[]>([]);
+  const [showSmsDropdown, setShowSmsDropdown] = useState(false);
   const [isStageOpen, setIsStageOpen] = useState(false);
   const [isLocationOpen, setIsLocationOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const dropdownRef = useRef<HTMLDivElement>(null);
 
   // Close dropdowns when clicking outside
   useEffect(() => {
@@ -42,6 +82,7 @@ export const Header: React.FC<HeaderProps> = ({
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setShowSearchDropdown(false);
         setShowNotifications(false);
+        setShowSmsDropdown(false);
         setIsStageOpen(false);
         setIsLocationOpen(false);
       }
@@ -49,6 +90,100 @@ export const Header: React.FC<HeaderProps> = ({
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, []);
+
+  // Close SMS dropdown on outside click specifically around the SMS notification button/menu
+  useEffect(() => {
+    function handleOutside(e: MouseEvent) {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setShowSmsDropdown(false);
+        setShowNotifications(false);
+      }
+    }
+    if (showSmsDropdown) document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showSmsDropdown]);
+
+  // Poll for unread SMS and react immediately to SSE pushes and local read/cache updates
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadUnread(forceSync = false) {
+      try {
+        const all = await getSMSMessages(undefined, forceSync);
+        if (!cancelled) {
+          setUnreadSms(filterUnreadInboundSms(all));
+        }
+      } catch {
+        // Ignore transient fetch errors
+      }
+    }
+
+    loadUnread(false);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        loadUnread(false);
+      }
+    }, 10000);
+
+    const handleSseSms = () => {
+      loadUnread(true);
+    };
+    const handleCacheSync = () => {
+      if (!cancelled) {
+        setUnreadSms(filterUnreadInboundSms(getCachedSMSMessages()));
+      }
+    };
+
+    window.addEventListener('mca-new-sms', handleSseSms);
+    window.addEventListener('sms-messages-updated', handleCacheSync);
+    window.addEventListener('sms-unread-changed', handleCacheSync);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('mca-new-sms', handleSseSms);
+      window.removeEventListener('sms-messages-updated', handleCacheSync);
+      window.removeEventListener('sms-unread-changed', handleCacheSync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (unreadSms.length === 0) {
+      setShowSmsDropdown(false);
+    }
+  }, [unreadSms.length]);
+
+  const resolveBusinessLabel = useCallback(
+    (msg: SMSMessage): string => {
+      if (msg.business_name) return msg.business_name;
+      const byLeadId = msg.lead_id
+        ? leads.find((l) => String(l.lead_id) === String(msg.lead_id))
+        : undefined;
+      if (byLeadId?.business_name) return byLeadId.business_name;
+      const byDbId =
+        msg.metadata?.leadDbId !== undefined
+          ? leads.find((l) => l.id !== undefined && String(l.id) === String(msg.metadata?.leadDbId))
+          : undefined;
+      if (byDbId?.business_name) return byDbId.business_name;
+      return msg.phone_number || msg.phone_e164 || msg.raw_phone || 'Unknown contact';
+    },
+    [leads]
+  );
+
+  const handleSmsClick = useCallback(
+    async (msg: SMSMessage) => {
+      setUnreadSms((prev) =>
+        prev.filter((m) =>
+          typeof msg.db_id === 'number' ? m.db_id !== msg.db_id : m.sms_id !== msg.sms_id
+        )
+      );
+      setShowSmsDropdown(false);
+
+      await markSingleSMSMessageAsRead(msg);
+      onOpenSmsConversation?.(msg);
+    },
+    [onOpenSmsConversation]
+  );
 
   const allStages = useMemo(() => Array.from(new Set(leads.map(l => l.pipeline_stage || 'Unknown'))).sort(), [leads]);
   const allLocations = useMemo(() => Array.from(new Set(leads.map(l => l.city || 'Unknown'))).sort(), [leads]);
@@ -177,46 +312,127 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="w-2 h-2 rounded-full bg-mca-neonGreen animate-ping"></span>
         </button>
 
-        {/* Notifications */}
-        <div className="relative">
-          <button
-            id="header-btn-notifications"
-            onClick={() => setShowNotifications((v) => !v)}
-            className="relative w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-slate-400 hover:text-white flex items-center justify-center transition"
-            aria-label="Notifications"
-          >
-            <i className="fa-regular fa-bell text-xs"></i>
-            {notificationsCount > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-mca-neonGreen ring-2 ring-mca-surface"></span>
-            )}
-          </button>
+        {/* Notifications / Smart SMS Notification Bell */}
+        <div className="relative" ref={dropdownRef}>
+          {unreadSms.length > 0 ? (
+            <>
+              <button
+                id="header-btn-sms-notifications"
+                type="button"
+                onClick={() => {
+                  setShowNotifications(false);
+                  setShowSmsDropdown((v) => !v);
+                }}
+                className="relative w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-blue-500/30 text-blue-400 hover:text-blue-300 flex items-center justify-center transition"
+                aria-label={`${unreadSms.length} unread SMS messages`}
+                title={`${unreadSms.length} unread SMS message${unreadSms.length === 1 ? '' : 's'}`}
+              >
+                <MessageSquare className="w-4 h-4 text-blue-400" />
+                <span className="absolute -top-1.5 -right-1.5 bg-red-500 text-white text-[10px] font-bold rounded-full min-w-[18px] h-[18px] flex items-center justify-center px-1 leading-none shadow-sm">
+                  {unreadSms.length > 99 ? '99+' : unreadSms.length}
+                </span>
+              </button>
 
-          {showNotifications && (
-            <div className="hud-search-results absolute right-0 top-full z-50 w-80 p-3">
-              <div className="flex items-center justify-between pb-2 mb-2 border-b border-mca-border">
-                <span className="text-[11px] font-mono font-bold text-white uppercase tracking-wider">
-                  Lead Intelligence Feed
-                </span>
-                <span className="text-[10px] font-mono text-mca-neonGreen flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-mca-neonGreen animate-pulse"></span>
-                  System Active
-                </span>
-              </div>
-              <div className="space-y-2">
-                <div className="p-2.5 rounded-lg bg-mca-card hud-border-green">
-                  <div className="text-xs font-bold text-white">West Coast Plumbing Audit</div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    PageSpeed latency 28/100 flagged. $2,400/mo retainer pitch ready.
+              {showSmsDropdown && (
+                <div
+                  id="header-sms-notifications-dropdown"
+                  className="absolute right-0 mt-2 w-80 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl z-50 max-h-96 overflow-y-auto"
+                >
+                  <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between sticky top-0 bg-slate-900/95 backdrop-blur z-10">
+                    <div className="flex items-center gap-2">
+                      <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
+                      <span className="text-xs font-semibold text-white">Unread SMS Messages</span>
+                    </div>
+                    <span className="text-[11px] font-mono font-bold text-rose-400">
+                      {unreadSms.length} unread
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-slate-800/80">
+                    {unreadSms.slice(0, 10).map((msg) => {
+                      const businessLabel = resolveBusinessLabel(msg);
+                      const timeLabel = formatRelativeSmsTime(msg);
+                      return (
+                        <button
+                          key={typeof msg.db_id === 'number' ? `db-${msg.db_id}` : msg.sms_id}
+                          type="button"
+                          onClick={() => void handleSmsClick(msg)}
+                          className="w-full text-left px-4 py-3 hover:bg-slate-800/70 transition flex items-start gap-3"
+                        >
+                          <span className="mt-1.5 w-2 h-2 rounded-full bg-blue-400 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {businessLabel}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                {timeLabel}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-300 line-clamp-2 mt-0.5 leading-snug">
+                              {msg.content || '(Empty message)'}
+                            </p>
+                            {msg.phone_number && msg.phone_number !== businessLabel && (
+                              <span className="text-[10px] font-mono text-slate-500 mt-1 block">
+                                {msg.phone_number}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {unreadSms.length > 10 && (
+                    <div className="px-4 py-2 border-t border-slate-800 text-[11px] text-center text-slate-400 bg-slate-900/90">
+                      +{unreadSms.length - 10} more unread message{unreadSms.length - 10 === 1 ? '' : 's'}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                id="header-btn-notifications"
+                onClick={() => setShowNotifications((v) => !v)}
+                className="relative w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-slate-400 hover:text-white flex items-center justify-center transition"
+                aria-label="Notifications"
+              >
+                <i className="fa-regular fa-bell text-xs"></i>
+                {notificationsCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-mca-neonGreen ring-2 ring-mca-surface"></span>
+                )}
+              </button>
+
+              {showNotifications && (
+                <div className="hud-search-results absolute right-0 top-full z-50 w-80 p-3">
+                  <div className="flex items-center justify-between pb-2 mb-2 border-b border-mca-border">
+                    <span className="text-[11px] font-mono font-bold text-white uppercase tracking-wider">
+                      Lead Intelligence Feed
+                    </span>
+                    <span className="text-[10px] font-mono text-mca-neonGreen flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-mca-neonGreen animate-pulse"></span>
+                      System Active
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="p-2.5 rounded-lg bg-mca-card hud-border-green">
+                      <div className="text-xs font-bold text-white">West Coast Plumbing Audit</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        PageSpeed latency 28/100 flagged. $2,400/mo retainer pitch ready.
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-mca-card hud-border-cyan">
+                      <div className="text-xs font-bold text-white">Crown Plumbing PDX</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        No website detected despite 18 5-star Google reviews.
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div className="p-2.5 rounded-lg bg-mca-card hud-border-cyan">
-                  <div className="text-xs font-bold text-white">Crown Plumbing PDX</div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    No website detected despite 18 5-star Google reviews.
-                  </div>
-                </div>
-              </div>
-            </div>
+              )}
+            </>
           )}
         </div>
 

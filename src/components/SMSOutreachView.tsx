@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Lead,
   SMSMessage,
@@ -45,6 +45,7 @@ interface SMSOutreachViewProps {
   unreadSmsByLead?: Record<string, LeadSMSUnreadInfo>;
   onSelectLead: (lead: Lead) => void;
   onRefreshLeads?: () => void;
+  initialThreadLead?: { lead: Lead; nonce: number } | null;
 }
 
 function buildFallbackLeadFromMessage(msg: SMSMessage): Lead {
@@ -92,6 +93,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   unreadSmsByLead = {},
   onSelectLead,
   onRefreshLeads,
+  initialThreadLead = null,
 }) => {
   const [messages, setMessages] = useState<SMSMessage[]>(() => getCachedSMSMessages());
   const [isMarkingAllRead, setIsMarkingAllRead] = useState(false);
@@ -149,6 +151,26 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
   const [composerStepType, setComposerStepType] = useState<SMSType | undefined>(undefined);
+  const leadsRef = useRef(leads);
+  leadsRef.current = leads;
+  const handledThreadNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!initialThreadLead?.lead) return;
+    if (handledThreadNonceRef.current === initialThreadLead.nonce) return;
+    handledThreadNonceRef.current = initialThreadLead.nonce;
+
+    const currentLeads = leadsRef.current;
+    const resolved =
+      currentLeads.find((l) => String(l.lead_id) === String(initialThreadLead.lead.lead_id)) ||
+      (initialThreadLead.lead.id !== undefined
+        ? currentLeads.find(
+            (l) => l.id !== undefined && String(l.id) === String(initialThreadLead.lead.id)
+          )
+        : undefined) ||
+      initialThreadLead.lead;
+    setActiveThreadLead(resolved);
+  }, [initialThreadLead]);
 
   // Refresh data
   async function refreshData() {
