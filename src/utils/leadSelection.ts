@@ -27,6 +27,21 @@ export interface BulkDeleteResult {
   message?: string;
 }
 
+export interface BulkStageUpdateResult {
+  success: boolean;
+  partialSuccess?: boolean;
+  stage?: string;
+  updatedCount: number;
+  failedCount?: number;
+  updatedIds: string[];
+  failedIds?: string[];
+  unauthorizedIds?: string[];
+  notFoundIds?: string[];
+  invalidIds?: string[];
+  error?: string;
+  message?: string;
+}
+
 const ALLOWED_SORT_FIELDS = new Set<string>([
   'id',
   'lead_id',

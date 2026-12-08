@@ -15,6 +15,8 @@ import {
   LeadDuplicateConflictError,
   archiveOrDeleteDbLead,
   bulkArchiveOrDeleteAuthorizedDbLeads,
+  bulkUpdateDbLeadStage,
+  normalizePipelineStageInput,
   canUserAccessLead,
   addDbLeadNote,
   deleteDbLeadNote,
@@ -1388,6 +1390,95 @@ router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Res
       deletedCount: 0,
       failedCount: 0,
       deletedIds: [],
+      failedIds: [],
+      error: err.message,
+    });
+  }
+});
+
+// 8a. Leads: Bulk Stage Update (Atomic batch update replacing N sequential PUTs)
+router.post('/leads/bulk-stage', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Missing user identity' });
+    }
+
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: User account is not authorized to update leads.',
+      });
+    }
+
+    const { leadIds, stage, reason } = req.body || {};
+    if (!Array.isArray(leadIds) || leadIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        partialSuccess: false,
+        updatedCount: 0,
+        failedCount: 0,
+        updatedIds: [],
+        failedIds: [],
+        error: 'leadIds must be a non-empty array of selected lead IDs.',
+      });
+    }
+
+    if (leadIds.length > 5000) {
+      return res.status(400).json({
+        success: false,
+        partialSuccess: false,
+        updatedCount: 0,
+        failedCount: leadIds.length,
+        updatedIds: [],
+        failedIds: [],
+        error: 'Too many lead IDs submitted in a single bulk stage update request (max 5000).',
+      });
+    }
+
+    const normalizedStage = normalizePipelineStageInput(stage);
+    if (!normalizedStage) {
+      return res.status(400).json({
+        success: false,
+        partialSuccess: false,
+        updatedCount: 0,
+        failedCount: leadIds.length,
+        updatedIds: [],
+        failedIds: leadIds.map((id: any) => String(id)),
+        error: 'Invalid pipeline stage.',
+      });
+    }
+
+    const result = await bulkUpdateDbLeadStage({
+      leadIds,
+      stage: normalizedStage,
+      dbUser,
+      changedBy: dbUser.displayName || 'Agency User',
+      changeSource: 'User',
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Bulk stage update',
+    });
+
+    return res.status(result.status).json({
+      success: result.success,
+      partialSuccess: result.partialSuccess,
+      stage: result.stage,
+      updatedCount: result.updatedCount,
+      failedCount: result.failedCount,
+      updatedIds: result.updatedIds,
+      failedIds: result.failedIds,
+      unauthorizedIds: result.unauthorizedIds,
+      notFoundIds: result.notFoundIds,
+      invalidIds: result.invalidIds,
+      error: result.error,
+    });
+  } catch (err: any) {
+    console.error('POST /leads/bulk-stage error:', err);
+    return res.status(500).json({
+      success: false,
+      partialSuccess: false,
+      updatedCount: 0,
+      failedCount: 0,
+      updatedIds: [],
       failedIds: [],
       error: err.message,
     });

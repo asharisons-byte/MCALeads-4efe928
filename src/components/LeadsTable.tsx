@@ -83,7 +83,10 @@ interface LeadsTableProps {
   onSelectLead: (lead: Lead) => void;
   onOpenImport?: (mode?: 'upload' | 'sheets' | 'paste' | 'preset') => void;
   onOpenAddLead?: () => void;
-  onBulkUpdateStage: (leadIds: string[], stage: PipelineStage) => Promise<void>;
+  onBulkUpdateStage: (
+    leadIds: string[],
+    stage: PipelineStage
+  ) => Promise<import('../utils/leadSelection').BulkStageUpdateResult | void> | void;
   onBulkDelete: (leadIds: string[], pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void> | void;
   onDeleteLead?: (leadId: string, pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void> | void;
   onTriggerAIEnrichment: (leadIds: string[]) => void;
@@ -1488,21 +1491,53 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       {/* Bulk Stage Modal */}
       {showBulkStageModal && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (isBulkUpdating || allFilteredSelectedIds.length === 0) return;
+              setIsBulkUpdating(true);
+              try {
+                const res = await onBulkUpdateStage(allFilteredSelectedIds, bulkStageTarget);
+                if (res && res.success === false) {
+                  return;
+                }
+                onSelectionChange(new Set());
+                setShowBulkStageModal(false);
+              } finally {
+                setIsBulkUpdating(false);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !isBulkUpdating) {
+                setShowBulkStageModal(false);
+              }
+            }}
+            className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4"
+          >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-bold text-white">
                 Bulk Update Stage ({totalSelectedCount} Leads)
               </h3>
               <button
+                type="button"
+                disabled={isBulkUpdating}
                 onClick={() => setShowBulkStageModal(false)}
-                className="text-[var(--outline)] hover:text-white"
+                className="text-[var(--outline)] hover:text-white disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <select
+              autoFocus
               value={bulkStageTarget}
+              disabled={isBulkUpdating}
               onChange={(e) => setBulkStageTarget(e.target.value as PipelineStage)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
               className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)]"
             >
               <option value="New Lead">New Lead</option>
@@ -1515,26 +1550,22 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             </select>
             <div className="flex justify-end gap-2 pt-2">
               <button
+                type="button"
+                disabled={isBulkUpdating}
                 onClick={() => setShowBulkStageModal(false)}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold"
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                disabled={isBulkUpdating}
-                onClick={async () => {
-                  setIsBulkUpdating(true);
-                  await onBulkUpdateStage(allFilteredSelectedIds, bulkStageTarget);
-                  onSelectionChange(new Set());
-                  setShowBulkStageModal(false);
-                  setIsBulkUpdating(false);
-                }}
+                type="submit"
+                disabled={isBulkUpdating || allFilteredSelectedIds.length === 0}
                 className="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500 disabled:opacity-50"
               >
                 {isBulkUpdating ? 'Updating...' : 'Update Leads'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

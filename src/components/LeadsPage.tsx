@@ -24,6 +24,7 @@ import { CheckCircle2, AlertCircle, X } from 'lucide-react';
 import {
   LeadPageQueryContext,
   BulkDeleteResult,
+  BulkStageUpdateResult,
   filterAndSortLeads,
   getPaginatedPageLeads,
   getSelectedLeadsAcrossPages,
@@ -42,7 +43,10 @@ interface LeadsPageProps {
   onSelectLead: (lead: Lead) => void;
   onOpenImport: (mode?: 'upload' | 'sheets' | 'paste' | 'preset') => void;
   onOpenAddLead: () => void;
-  onBulkUpdateStage: (leadIds: string[], stage: string) => Promise<void>;
+  onBulkUpdateStage: (
+    leadIds: string[],
+    stage: PipelineStage | string
+  ) => Promise<BulkStageUpdateResult | void> | void;
   onBulkDelete: (leadIds: string[], pageContext?: LeadPageQueryContext) => Promise<BulkDeleteResult | void>;
   onTriggerAIEnrichment: (leadIds: string[]) => Promise<void>;
   onClearAllLeads: () => Promise<void>;
@@ -100,6 +104,8 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   const [deleteNotice, setDeleteNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [showAddCampaignModal, setShowAddCampaignModal] = useState(false);
   const [showChangeStageModal, setShowChangeStageModal] = useState(false);
+  const [isUpdatingStage, setIsUpdatingStage] = useState(false);
+  const stageUpdateLockRef = useRef(false);
   const [pageState, setPageState] = useState<{
     sortedLeads: Lead[];
     pageLeads: Lead[];
@@ -201,15 +207,88 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   // Aborts the in-flight AI call (and hangs it up) on cancel / close
   const aiCallAbortRef = useRef<AbortController | null>(null);
 
-  const handleBulkChangeStageConfirm = useCallback(async (stage: PipelineStage) => {
-    console.log('[LeadsPage] Confirming bulk stage change to:', stage, 'for leads:', allSelectedIds);
-    if (props.onBulkUpdateStage) {
-      await props.onBulkUpdateStage(allSelectedIds, stage);
-    } else {
-      await bulkUpdateStage(allSelectedIds, stage);
-    }
-    setShowChangeStageModal(false);
-  }, [allSelectedIds, props.onBulkUpdateStage]);
+  const executeBulkStageUpdate = useCallback(
+    async (
+      targetIds: string[],
+      stage: PipelineStage | string
+    ): Promise<BulkStageUpdateResult | void> => {
+      const uniqueIds = Array.from(
+        new Set((Array.isArray(targetIds) ? targetIds : []).map((id) => String(id).trim()).filter(Boolean))
+      );
+      if (uniqueIds.length === 0 || stageUpdateLockRef.current) return;
+
+      stageUpdateLockRef.current = true;
+      setIsUpdatingStage(true);
+      try {
+        const result = props.onBulkUpdateStage
+          ? await props.onBulkUpdateStage(uniqueIds, stage)
+          : await bulkUpdateStage(uniqueIds, stage);
+
+        if (result && result.success === false) {
+          setDeleteNotice({
+            type: 'error',
+            message: result.error || result.message || 'Failed to update selected leads.',
+          });
+          return result;
+        }
+
+        const updatedIds =
+          result && 'updatedIds' in result && Array.isArray(result.updatedIds)
+            ? result.updatedIds
+            : uniqueIds;
+        const updatedRecords = allMatchingLeads.filter(
+          (l) =>
+            updatedIds.includes(l.lead_id) ||
+            (l.id !== undefined && l.id !== null && updatedIds.includes(String(l.id)))
+        );
+        props.onSelectionChange(
+          removeDeletedIdsFromSelection(selectedIdsRef.current, updatedIds, updatedRecords)
+        );
+
+        const updatedCount =
+          result && typeof result.updatedCount === 'number'
+            ? result.updatedCount
+            : updatedIds.length;
+        const failedCount =
+          result && typeof result.failedCount === 'number' ? result.failedCount : 0;
+        const resolvedStage = (result && result.stage) || String(stage);
+
+        setDeleteNotice({
+          type: failedCount > 0 ? 'error' : 'success',
+          message:
+            (result && result.message) ||
+            (failedCount > 0
+              ? `Moved ${updatedCount} lead${updatedCount === 1 ? '' : 's'} to ${resolvedStage}; ${failedCount} could not be updated.`
+              : `Moved ${updatedCount} lead${updatedCount === 1 ? '' : 's'} to ${resolvedStage}.`),
+        });
+        return result;
+      } catch (err: any) {
+        const errMsg = err?.message || 'Failed to update lead stage.';
+        setDeleteNotice({ type: 'error', message: errMsg });
+        return {
+          success: false,
+          partialSuccess: false,
+          stage: String(stage),
+          updatedCount: 0,
+          failedCount: uniqueIds.length,
+          updatedIds: [],
+          failedIds: uniqueIds,
+          error: errMsg,
+        };
+      } finally {
+        stageUpdateLockRef.current = false;
+        setIsUpdatingStage(false);
+      }
+    },
+    [allMatchingLeads, props.onBulkUpdateStage, props.onSelectionChange]
+  );
+
+  const handleBulkChangeStageConfirm = useCallback(
+    async (stage: PipelineStage) => {
+      return await executeBulkStageUpdate(allSelectedIds, stage);
+    },
+    [allSelectedIds, executeBulkStageUpdate]
+  );
 
   // ── Progress callback ─────────────────────────────────────────────────────
   const onProgress = useCallback((p: BulkProgress) => {
@@ -542,12 +621,21 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
 
   // ── ADVANCE STAGE ─────────────────────────────────────────────────────────
   const handleBulkMoveStage = useCallback(async () => {
+    if (allSelectedIds.length === 0 || stageUpdateLockRef.current) return;
+
+    const groupedByNextStage = new Map<string, string[]>();
     for (const id of allSelectedIds) {
-      const lead = leads.find((l) => l.lead_id === id || String(l.id) === String(id));
+      const lead = leadsRef.current.find((l) => l.lead_id === id || String(l.id) === String(id));
       const next = nextStage(lead?.pipeline_stage);
-      await props.onBulkUpdateStage([id], next);
+      const bucket = groupedByNextStage.get(next) || [];
+      bucket.push(id);
+      groupedByNextStage.set(next, bucket);
     }
-  }, [leads, allSelectedIds, props.onBulkUpdateStage]);
+
+    for (const [targetStage, groupIds] of groupedByNextStage.entries()) {
+      await executeBulkStageUpdate(groupIds, targetStage);
+    }
+  }, [allSelectedIds, executeBulkStageUpdate]);
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -584,9 +672,12 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
         <div className="flex items-center gap-4 mb-3">
           <BulkActionsToolbar
             selectedCount={allSelectedIds.length}
+            isUpdatingStage={isUpdatingStage}
             onBulkAssign={handleBulkAssign}
             onBulkMoveStage={handleBulkMoveStage}
-            onBulkArchive={() => props.onBulkUpdateStage(allSelectedIds, 'Archived')}
+            onBulkArchive={() => {
+              void executeBulkStageUpdate(allSelectedIds, 'Archived');
+            }}
             onBulkChangeStage={() => setShowChangeStageModal(true)}
             onBulkDelete={() => {
               setBulkDeleteError(null);

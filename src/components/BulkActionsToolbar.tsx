@@ -3,6 +3,7 @@ import { Bot, Send, Mail, UserCheck, Sparkles, Trash2, Tag, Phone, ArrowUpRight,
 
 interface BulkActionsToolbarProps {
   selectedCount: number;
+  isUpdatingStage?: boolean;
   onBulkAssign: () => void;
   onBulkMoveStage: () => void;
   onBulkEnrich: () => void;
@@ -24,13 +25,24 @@ interface ActionBtnProps {
   label: string;
   color?: string;
   danger?: boolean;
+  disabled?: boolean;
 }
 
-const DropdownActionBtn: React.FC<ActionBtnProps> = ({ onClick, icon, label, color = 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]', danger }) => (
+const DropdownActionBtn: React.FC<ActionBtnProps> = ({
+  onClick,
+  icon,
+  label,
+  color = 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]',
+  danger,
+  disabled,
+}) => (
   <button
+    type="button"
+    disabled={disabled}
     onClick={onClick}
     className={`
       text-xs font-semibold flex items-center gap-2 px-3 py-2 rounded-md transition-colors w-full text-left
+      disabled:opacity-50 disabled:cursor-not-allowed
       ${danger
         ? 'text-[var(--error)] hover:text-rose-300 hover:bg-rose-900/30'
         : `${color} hover:bg-slate-700/60`}
@@ -41,11 +53,21 @@ const DropdownActionBtn: React.FC<ActionBtnProps> = ({ onClick, icon, label, col
   </button>
 );
 
-const ActionBtn: React.FC<ActionBtnProps> = ({ onClick, icon, label, color = 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]', danger }) => (
+const ActionBtn: React.FC<ActionBtnProps> = ({
+  onClick,
+  icon,
+  label,
+  color = 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]',
+  danger,
+  disabled,
+}) => (
   <button
+    type="button"
+    disabled={disabled}
     onClick={onClick}
     className={`
       text-xs font-semibold flex items-center gap-1 px-2 py-1 rounded-md transition-colors
+      disabled:opacity-50 disabled:cursor-not-allowed
       ${danger
         ? 'text-[var(--error)] hover:text-rose-300 hover:bg-rose-900/30'
         : `${color} hover:bg-slate-700/60`}
@@ -58,6 +80,7 @@ const ActionBtn: React.FC<ActionBtnProps> = ({ onClick, icon, label, color = 'te
 
 export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
   selectedCount,
+  isUpdatingStage = false,
   onBulkAssign,
   onBulkMoveStage,
   onBulkEnrich,
@@ -73,6 +96,27 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
   onBulkAddToCampaign,
 }) => {
   const [showDropdown, setShowDropdown] = React.useState(false);
+  const dropdownRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (!showDropdown) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setShowDropdown(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [showDropdown]);
 
   if (selectedCount === 0) return null;
 
@@ -87,7 +131,13 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
 
       {/* Organization */}
       <ActionBtn onClick={onBulkAssign}    icon={<UserCheck   className="w-3 h-3" />} label="Assign"      color="text-[var(--tertiary-fixed-dim)] hover:text-sky-300" />
-      <ActionBtn onClick={onBulkMoveStage} icon={<ArrowUpRight className="w-3 h-3" />} label="Advance Stage" color="text-[var(--hud-amber)] hover:text-amber-300" />
+      <ActionBtn
+        onClick={onBulkMoveStage}
+        disabled={isUpdatingStage}
+        icon={<ArrowUpRight className="w-3 h-3" />}
+        label={isUpdatingStage ? 'Updating...' : 'Advance Stage'}
+        color="text-[var(--hud-amber)] hover:text-amber-300"
+      />
       <ActionBtn onClick={onBulkTag}       icon={<Tag         className="w-3 h-3" />} label="Tag"         color="text-teal-400 hover:text-teal-300" />
       <ActionBtn onClick={onBulkEnrich}    icon={<Sparkles    className="w-3 h-3" />} label="Enrich AI"   color="text-[var(--secondary)] hover:text-purple-200" />
 
@@ -115,18 +165,44 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
       <div className="h-5 w-px bg-indigo-500/30 mx-0.5" />
       
       {/* Dropdown Actions */}
-      <div className="relative">
+      <div className="relative" ref={dropdownRef}>
         <button
-          onClick={() => setShowDropdown(!showDropdown)}
+          type="button"
+          onClick={() => setShowDropdown((prev) => !prev)}
+          aria-expanded={showDropdown}
           className="text-xs font-semibold flex items-center gap-1 px-2 py-1 rounded-md transition-colors text-[var(--on-surface-variant)] hover:bg-slate-700/60"
         >
-          More Actions <ChevronDown className="w-3 h-3" />
+          {isUpdatingStage ? 'Updating...' : 'More Actions'} <ChevronDown className="w-3 h-3" />
         </button>
         {showDropdown && (
           <div className="absolute top-full right-0 mt-1 bg-slate-900 border border-slate-700 rounded-lg shadow-xl w-48 z-50 p-1">
-            <DropdownActionBtn onClick={onBulkArchive} icon={<Trash2 className="w-3.5 h-3.5" />} label="Archive" color="text-amber-400" />
-            <DropdownActionBtn onClick={onBulkChangeStage} icon={<ArrowUpRight className="w-3.5 h-3.5" />} label="Change Stage" />
-            <DropdownActionBtn onClick={onBulkAddToCampaign} icon={<FolderOpen className="w-3.5 h-3.5" />} label="Add to Campaign" />
+            <DropdownActionBtn
+              disabled={isUpdatingStage}
+              onClick={() => {
+                setShowDropdown(false);
+                onBulkArchive();
+              }}
+              icon={<Trash2 className="w-3.5 h-3.5" />}
+              label={isUpdatingStage ? 'Archiving...' : 'Archive'}
+              color="text-amber-400"
+            />
+            <DropdownActionBtn
+              disabled={isUpdatingStage}
+              onClick={() => {
+                setShowDropdown(false);
+                onBulkChangeStage();
+              }}
+              icon={<ArrowUpRight className="w-3.5 h-3.5" />}
+              label="Change Stage"
+            />
+            <DropdownActionBtn
+              onClick={() => {
+                setShowDropdown(false);
+                onBulkAddToCampaign();
+              }}
+              icon={<FolderOpen className="w-3.5 h-3.5" />}
+              label="Add to Campaign"
+            />
           </div>
         )}
       </div>

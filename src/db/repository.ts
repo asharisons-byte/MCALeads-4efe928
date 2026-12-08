@@ -2715,6 +2715,410 @@ export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
   };
 }
 
+export function normalizePipelineStageInput(rawStage: unknown): string | null {
+  if (typeof rawStage !== 'string') return null;
+  const normalized = rawStage
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ');
+  switch (normalized) {
+    case 'new':
+    case 'new lead':
+      return 'New Lead';
+    case 'contacted':
+      return 'Contacted';
+    case 'audit sent':
+      return 'Audit Sent';
+    case 'proposal sent':
+      return 'Proposal Sent';
+    case 'won':
+      return 'Won';
+    case 'retainer':
+      return 'Retainer';
+    case 'archive':
+    case 'archived':
+      return 'Archived';
+    default:
+      return null;
+  }
+}
+
+export async function bulkUpdateDbLeadStage(params: {
+  leadIds: (string | number)[];
+  stage: string;
+  dbUser: { id: number; role: string; status?: string; displayName?: string } | null;
+  changedBy?: string;
+  changeSource?: string;
+  reason?: string;
+}): Promise<{
+  success: boolean;
+  partialSuccess: boolean;
+  status: number;
+  stage: string;
+  updatedCount: number;
+  failedCount: number;
+  updatedIds: string[];
+  failedIds: string[];
+  unauthorizedIds: string[];
+  notFoundIds: string[];
+  invalidIds: string[];
+  error?: string;
+}> {
+  const { leadIds, stage, dbUser } = params;
+  const rawIds = Array.from(
+    new Set(
+      (Array.isArray(leadIds) ? leadIds : [])
+        .map((id) => (typeof id === 'string' || typeof id === 'number' ? String(id).trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  if (!dbUser || dbUser.status === 'suspended') {
+    return {
+      success: false,
+      partialSuccess: false,
+      status: 403,
+      stage: String(stage || ''),
+      updatedCount: 0,
+      failedCount: rawIds.length,
+      updatedIds: [],
+      failedIds: rawIds,
+      unauthorizedIds: rawIds,
+      notFoundIds: [],
+      invalidIds: rawIds,
+      error: 'Forbidden: User account is not authorized to update leads.',
+    };
+  }
+
+  const normalizedStage = normalizePipelineStageInput(stage);
+  if (!normalizedStage) {
+    return {
+      success: false,
+      partialSuccess: false,
+      status: 400,
+      stage: String(stage || ''),
+      updatedCount: 0,
+      failedCount: rawIds.length,
+      updatedIds: [],
+      failedIds: rawIds,
+      unauthorizedIds: [],
+      notFoundIds: [],
+      invalidIds: rawIds,
+      error: 'Invalid pipeline stage specified.',
+    };
+  }
+
+  if (rawIds.length === 0) {
+    return {
+      success: false,
+      partialSuccess: false,
+      status: 400,
+      stage: normalizedStage,
+      updatedCount: 0,
+      failedCount: 0,
+      updatedIds: [],
+      failedIds: [],
+      unauthorizedIds: [],
+      notFoundIds: [],
+      invalidIds: [],
+      error: 'At least one selected lead ID must be provided for bulk stage update.',
+    };
+  }
+
+  const numericSubmittedIds = rawIds
+    .filter((id) => /^\d+$/.test(id))
+    .map((id) => Number(id))
+    .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
+
+  const activeRowsByLeadId = new Map<string, any>();
+  const activeRowsByNumericId = new Map<number, any>();
+
+  if (isDbConfigured && db) {
+    const idPredicates = [inArray(schema.leads.leadId, rawIds)];
+    if (numericSubmittedIds.length > 0) {
+      idPredicates.push(inArray(schema.leads.id, numericSubmittedIds));
+    }
+
+    const dbRows = await db
+      .select({
+        id: schema.leads.id,
+        leadId: schema.leads.leadId,
+        assignedUserId: schema.leads.assignedUserId,
+        deletedAt: schema.leads.deletedAt,
+        leadStatus: schema.leads.leadStatus,
+        businessName: schema.leads.businessName,
+      })
+      .from(schema.leads)
+      .where(and(sql`${schema.leads.deletedAt} IS NULL`, or(...idPredicates)));
+
+    for (const row of dbRows) {
+      if (row.leadId) activeRowsByLeadId.set(String(row.leadId), row);
+      if (row.id !== undefined && row.id !== null) activeRowsByNumericId.set(Number(row.id), row);
+    }
+  } else {
+    for (const memRow of inMemoryLeads) {
+      if (memRow.deletedAt) continue;
+      if (memRow.leadId) activeRowsByLeadId.set(String(memRow.leadId), memRow);
+      if (memRow.id !== undefined && memRow.id !== null) {
+        activeRowsByNumericId.set(Number(memRow.id), memRow);
+      }
+    }
+  }
+
+  const authorizedDbIds: number[] = [];
+  const authorizedLeadIdStrings: string[] = [];
+  const authorizedRows: any[] = [];
+  const unauthorizedIds: string[] = [];
+  const notFoundIds: string[] = [];
+  const failedIds: string[] = [];
+  const seenRowKeys = new Set<string>();
+
+  for (const submittedId of rawIds) {
+    const numericCandidate = /^\d+$/.test(submittedId) ? Number(submittedId) : NaN;
+    const matchedRow =
+      activeRowsByLeadId.get(submittedId) ??
+      (Number.isSafeInteger(numericCandidate) ? activeRowsByNumericId.get(numericCandidate) : undefined);
+
+    if (!matchedRow) {
+      notFoundIds.push(submittedId);
+      failedIds.push(submittedId);
+      continue;
+    }
+
+    if (!canUserAccessLead(dbUser, matchedRow)) {
+      unauthorizedIds.push(submittedId);
+      failedIds.push(submittedId);
+      continue;
+    }
+
+    const rowKey =
+      matchedRow.id !== undefined && matchedRow.id !== null
+        ? `pk:${matchedRow.id}`
+        : `lid:${matchedRow.leadId}`;
+
+    if (!seenRowKeys.has(rowKey)) {
+      seenRowKeys.add(rowKey);
+      authorizedRows.push(matchedRow);
+      if (typeof matchedRow.id === 'number' && Number.isSafeInteger(matchedRow.id)) {
+        authorizedDbIds.push(matchedRow.id);
+      }
+      if (matchedRow.leadId) {
+        authorizedLeadIdStrings.push(String(matchedRow.leadId));
+      }
+    }
+  }
+
+  if (authorizedRows.length === 0) {
+    const status = unauthorizedIds.length > 0 && notFoundIds.length === 0 ? 403 : 404;
+    const error =
+      unauthorizedIds.length > 0 && notFoundIds.length === 0
+        ? 'Forbidden: You do not have permission to update the selected leads.'
+        : unauthorizedIds.length > 0
+        ? 'No authorized active leads found among the selected IDs.'
+        : 'None of the selected leads were found or they were already deleted.';
+    return {
+      success: false,
+      partialSuccess: false,
+      status,
+      stage: normalizedStage,
+      updatedCount: 0,
+      failedCount: failedIds.length,
+      updatedIds: [],
+      failedIds,
+      unauthorizedIds,
+      notFoundIds,
+      invalidIds: failedIds,
+      error,
+    };
+  }
+
+  const restricted = isRestrictedSalesRole(dbUser.role);
+  const changedBy = params.changedBy || dbUser.displayName || 'Agency User';
+  const changeSource = params.changeSource || 'User';
+  const reason = params.reason || 'Bulk stage update';
+  const now = new Date();
+  let actualUpdatedIds: string[] = [];
+
+  if (isDbConfigured && db) {
+    const targetPredicates = [];
+    if (authorizedDbIds.length > 0) {
+      targetPredicates.push(inArray(schema.leads.id, authorizedDbIds));
+    }
+    if (authorizedLeadIdStrings.length > 0) {
+      targetPredicates.push(inArray(schema.leads.leadId, authorizedLeadIdStrings));
+    }
+
+    const whereConditions = [or(...targetPredicates), sql`${schema.leads.deletedAt} IS NULL`];
+    if (restricted) {
+      whereConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
+    }
+
+    const previousById = new Map<number, { leadStatus: string; businessName: string; leadId: string }>();
+    for (const row of authorizedRows) {
+      if (typeof row.id === 'number') {
+        previousById.set(row.id, {
+          leadStatus: String(row.leadStatus || 'New Lead'),
+          businessName: String(row.businessName || row.leadId || 'Prospect'),
+          leadId: row.leadId ? String(row.leadId) : String(row.id),
+        });
+      }
+    }
+
+    const updatedRows = await db.transaction(async (tx: any) => {
+      const rows = await tx
+        .update(schema.leads)
+        .set({ leadStatus: normalizedStage, updatedAt: now })
+        .where(and(...whereConditions))
+        .returning({
+          id: schema.leads.id,
+          leadId: schema.leads.leadId,
+          businessName: schema.leads.businessName,
+        });
+
+      const changedHistoryRows: Array<{
+        leadId: number;
+        previousStatus: string;
+        newStatus: string;
+        changedBy: string;
+        changeSource: string;
+        reason: string;
+      }> = [];
+      const changedActivityRows: Array<{
+        userId: number;
+        leadId: number;
+        activityType: string;
+        title: string;
+        description: string;
+        metadata: Record<string, any>;
+        createdAt: Date;
+      }> = [];
+
+      for (const r of rows) {
+        const prev = previousById.get(Number(r.id));
+        const previousStatus = prev?.leadStatus || 'New Lead';
+        if (previousStatus !== normalizedStage) {
+          changedHistoryRows.push({
+            leadId: Number(r.id),
+            previousStatus,
+            newStatus: normalizedStage,
+            changedBy,
+            changeSource,
+            reason,
+          });
+          changedActivityRows.push({
+            userId: dbUser.id,
+            leadId: Number(r.id),
+            activityType: 'stage_changed',
+            title: `Pipeline Stage Updated: ${r.businessName || prev?.businessName || 'Prospect'}`,
+            description: `Transitioned from ${previousStatus} to ${normalizedStage}`,
+            metadata: {
+              leadId: r.leadId || prev?.leadId || String(r.id),
+              from: previousStatus,
+              to: normalizedStage,
+              bulk: true,
+            },
+            createdAt: now,
+          });
+        }
+      }
+
+      if (changedHistoryRows.length > 0) {
+        await tx.insert(schema.leadStatusHistory).values(changedHistoryRows);
+      }
+      if (changedActivityRows.length > 0) {
+        await tx.insert(schema.activities).values(changedActivityRows);
+      }
+
+      return rows;
+    });
+
+    actualUpdatedIds = updatedRows.map((r: any) => (r.leadId ? String(r.leadId) : String(r.id)));
+    const updatedDbIdSet = new Set(updatedRows.map((r: any) => Number(r.id)));
+    const updatedLeadIdSet = new Set(updatedRows.map((r: any) => String(r.leadId)));
+
+    for (const memLead of inMemoryLeads) {
+      if (
+        (memLead.id !== undefined && updatedDbIdSet.has(Number(memLead.id))) ||
+        (memLead.leadId && updatedLeadIdSet.has(String(memLead.leadId)))
+      ) {
+        memLead.leadStatus = normalizedStage;
+        memLead.updatedAt = now;
+        if (memLead.rawPayload && typeof memLead.rawPayload === 'object') {
+          memLead.rawPayload = { ...memLead.rawPayload, pipeline_stage: normalizedStage };
+        }
+      }
+    }
+  } else {
+    const authorizedDbIdSet = new Set(authorizedDbIds);
+    const authorizedLeadIdSet = new Set(authorizedLeadIdStrings);
+
+    await withInMemoryLeadWriteLock(async () => {
+      for (const memLead of inMemoryLeads) {
+        const matchesAuthorized =
+          !memLead.deletedAt &&
+          (!restricted || Number(memLead.assignedUserId) === Number(dbUser.id)) &&
+          ((memLead.id !== undefined && memLead.id !== null && authorizedDbIdSet.has(Number(memLead.id))) ||
+            (memLead.leadId && authorizedLeadIdSet.has(String(memLead.leadId))));
+
+        if (!matchesAuthorized) continue;
+
+        const prevStatus = String(memLead.leadStatus || 'New Lead');
+        memLead.leadStatus = normalizedStage;
+        memLead.updatedAt = now;
+        if (memLead.rawPayload && typeof memLead.rawPayload === 'object') {
+          memLead.rawPayload = { ...memLead.rawPayload, pipeline_stage: normalizedStage };
+        }
+
+        if (prevStatus !== normalizedStage) {
+          memLead.statusHistory = memLead.statusHistory || [];
+          memLead.statusHistory.unshift({
+            id: Date.now() + memLead.statusHistory.length,
+            leadId: memLead.id,
+            previousStatus: prevStatus,
+            newStatus: normalizedStage,
+            changedBy,
+            changeSource,
+            reason,
+            createdAt: now,
+          });
+          inMemoryActivities.unshift({
+            id: inMemoryActivities.length + 1,
+            userId: dbUser.id,
+            leadId: memLead.id,
+            activityType: 'stage_changed',
+            title: `Pipeline Stage Updated: ${memLead.businessName || 'Prospect'}`,
+            description: `Transitioned from ${prevStatus} to ${normalizedStage}`,
+            metadata: {
+              leadId: memLead.leadId || String(memLead.id),
+              from: prevStatus,
+              to: normalizedStage,
+              bulk: true,
+            },
+            createdAt: now,
+          });
+        }
+
+        actualUpdatedIds.push(memLead.leadId ? String(memLead.leadId) : String(memLead.id));
+      }
+    });
+  }
+
+  return {
+    success: actualUpdatedIds.length > 0,
+    partialSuccess: actualUpdatedIds.length > 0 && failedIds.length > 0,
+    status: actualUpdatedIds.length > 0 ? 200 : 404,
+    stage: normalizedStage,
+    updatedCount: actualUpdatedIds.length,
+    failedCount: failedIds.length,
+    updatedIds: actualUpdatedIds,
+    failedIds,
+    unauthorizedIds,
+    notFoundIds,
+    invalidIds: failedIds,
+  };
+}
+
 export async function addDbLeadNote(leadId: string | number, noteData: any) {
   // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
 

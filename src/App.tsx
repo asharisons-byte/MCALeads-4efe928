@@ -86,6 +86,7 @@ import {
   resolveNextLeadInOrderedCollection,
   type LeadPageQueryContext,
   type BulkDeleteResult,
+  type BulkStageUpdateResult,
 } from './utils/leadSelection';
 import { loadTableState } from './types/tableFilters';
 
@@ -1018,13 +1019,100 @@ export function App() {
     }
   };
 
-  const handleBulkUpdateStage = async (leadIds: string[], stage: PipelineStage) => {
-    console.log('[handleBulkUpdateStage] Invoked for leads:', leadIds, 'to stage:', stage);
-    await bulkUpdateStage(leadIds, stage);
-    const fresh = await getLeads();
-    console.log('[handleBulkUpdateStage] Fresh leads fetched after bulk update:', fresh.length);
-    setLeads(fresh);
+  const handleBulkUpdateStage = async (
+    leadIds: string[],
+    stage: PipelineStage | string
+  ): Promise<BulkStageUpdateResult> => {
+    const normalizedStage = (
+      String(stage || '').trim().toLowerCase() === 'archive' ? 'Archived' : String(stage || '').trim()
+    ) as PipelineStage;
+    const normalizedIds = Array.from(
+      new Set((Array.isArray(leadIds) ? leadIds : []).map((id) => String(id).trim()).filter(Boolean))
+    );
+
+    if (normalizedIds.length === 0) {
+      return {
+        success: false,
+        partialSuccess: false,
+        stage: normalizedStage,
+        updatedCount: 0,
+        failedCount: 0,
+        updatedIds: [],
+        failedIds: [],
+        error: 'No selected leads to update.',
+      };
+    }
+
+    const idSet = new Set(normalizedIds);
+    const isMatch = (l: Lead) =>
+      Boolean(
+        (l.lead_id && idSet.has(String(l.lead_id))) ||
+          ((l as any).leadId && idSet.has(String((l as any).leadId))) ||
+          (l.id !== undefined && l.id !== null && idSet.has(String(l.id)))
+      );
+
+    const previousByKey = new Map<string, { pipeline_stage: PipelineStage; updated_at: string }>();
+    for (const l of leads) {
+      if (isMatch(l)) {
+        const canonical = getCanonicalLeadId(l);
+        if (canonical) {
+          previousByKey.set(canonical, {
+            pipeline_stage: l.pipeline_stage,
+            updated_at: l.updated_at,
+          });
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    // Instant optimistic update so UI reflects stage change immediately
+    setLeads((prev) =>
+      prev.map((l) =>
+        isMatch(l) ? { ...l, pipeline_stage: normalizedStage, updated_at: nowIso } : l
+      )
+    );
+    setSelectedLead((prev) =>
+      prev && isMatch(prev) ? { ...prev, pipeline_stage: normalizedStage, updated_at: nowIso } : prev
+    );
+
+    const result = await bulkUpdateStage(normalizedIds, normalizedStage);
+
+    if (!result.success) {
+      setLeads((prev) =>
+        prev.map((l) => {
+          const prevSnap = previousByKey.get(getCanonicalLeadId(l));
+          return prevSnap ? { ...l, ...prevSnap } : l;
+        })
+      );
+      setSelectedLead((prev) => {
+        if (!prev) return prev;
+        const prevSnap = previousByKey.get(getCanonicalLeadId(prev));
+        return prevSnap ? { ...prev, ...prevSnap } : prev;
+      });
+    } else if (result.partialSuccess && Array.isArray(result.failedIds) && result.failedIds.length > 0) {
+      const failedSet = new Set(result.failedIds.map((id) => String(id).trim()));
+      const isFailed = (l: Lead) =>
+        Boolean(
+          (l.lead_id && failedSet.has(String(l.lead_id))) ||
+            ((l as any).leadId && failedSet.has(String((l as any).leadId))) ||
+            (l.id !== undefined && l.id !== null && failedSet.has(String(l.id)))
+        );
+      setLeads((prev) =>
+        prev.map((l) => {
+          if (!isFailed(l)) return l;
+          const prevSnap = previousByKey.get(getCanonicalLeadId(l));
+          return prevSnap ? { ...l, ...prevSnap } : l;
+        })
+      );
+      setSelectedLead((prev) => {
+        if (!prev || !isFailed(prev)) return prev;
+        const prevSnap = previousByKey.get(getCanonicalLeadId(prev));
+        return prevSnap ? { ...prev, ...prevSnap } : prev;
+      });
+    }
+
     setActivities(getActivities());
+    return result;
   };
 
   const handleBulkDelete = async (

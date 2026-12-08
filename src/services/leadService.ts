@@ -14,7 +14,11 @@ import { calculateMultiDimensionalScores } from './leadIntelligenceService.js';
 import { TelephonyService } from './telephonyService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
-import type { LeadPageQueryContext, BulkDeleteResult } from '../utils/leadSelection.js';
+import type {
+  LeadPageQueryContext,
+  BulkDeleteResult,
+  BulkStageUpdateResult,
+} from '../utils/leadSelection.js';
 
 // Centralized Event Emitter
 export const leadEvents = new EventEmitter();
@@ -923,28 +927,125 @@ export async function deleteLead(leadId: string): Promise<boolean> {
   return false;
 }
 
-export async function bulkUpdateStage(leadIds: string[], stage: PipelineStage): Promise<void> {
-  console.log(`[bulkUpdateStage] Starting bulk update for ${leadIds.length} leads to stage "${stage}":`, leadIds);
-  const current = await getLeads();
-  const timestamp = new Date().toISOString();
+export async function bulkUpdateStage(
+  leadIds: string[],
+  stage: PipelineStage | string
+): Promise<BulkStageUpdateResult> {
+  const uniqueIds = Array.from(
+    new Set(
+      (Array.isArray(leadIds) ? leadIds : [])
+        .map((id) => String(id).trim())
+        .filter(Boolean)
+    )
+  );
 
-  for (const id of leadIds) {
-    try {
-      const lead = current.find((l) => l.lead_id === id || String(l.id) === String(id) || ((l as any).leadId && (l as any).leadId === id));
-      if (lead) {
-        console.log(`[bulkUpdateStage] Updating lead ${lead.lead_id} (${lead.business_name}) stage from "${lead.pipeline_stage}" to "${stage}"`);
-        const updates: Partial<Lead> = { pipeline_stage: stage };
-        const res = await updateLead(lead.lead_id, updates, lead);
-        console.log(`[bulkUpdateStage] updateLead result for ${lead.lead_id}:`, res ? 'Success' : 'Failed');
-      } else {
-        console.warn(`[bulkUpdateStage] Could not find lead with ID: ${id}`);
-      }
-    } catch (err) {
-      console.error(`[bulkUpdateStage] Failed to update stage for lead ${id}:`, err);
-      // Continue to next lead even if one fails
-    }
+  const normalizedStage =
+    String(stage || '').trim().toLowerCase() === 'archive' ? 'Archived' : String(stage || '').trim();
+
+  if (uniqueIds.length === 0) {
+    return {
+      success: false,
+      partialSuccess: false,
+      stage: normalizedStage,
+      updatedCount: 0,
+      failedCount: 0,
+      updatedIds: [],
+      failedIds: [],
+      error: 'No selected leads to update.',
+    };
   }
-  console.log(`[bulkUpdateStage] Bulk update completed for stage "${stage}"`);
+
+  try {
+    const token = await getAuthToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch('/api/leads/bulk-stage', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leadIds: uniqueIds,
+        stage: normalizedStage,
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        partialSuccess: false,
+        stage: data.stage || normalizedStage,
+        updatedCount: 0,
+        failedCount: typeof data.failedCount === 'number' ? data.failedCount : uniqueIds.length,
+        updatedIds: [],
+        failedIds: Array.isArray(data.failedIds) ? data.failedIds : uniqueIds,
+        unauthorizedIds: Array.isArray(data.unauthorizedIds) ? data.unauthorizedIds : undefined,
+        notFoundIds: Array.isArray(data.notFoundIds) ? data.notFoundIds : undefined,
+        invalidIds: Array.isArray(data.invalidIds) ? data.invalidIds : undefined,
+        error: data.error || `Failed to update selected leads (HTTP ${res.status}).`,
+      };
+    }
+
+    const updatedIds: string[] = Array.isArray(data.updatedIds) ? data.updatedIds : uniqueIds;
+    const updatedCount: number =
+      typeof data.updatedCount === 'number' ? data.updatedCount : updatedIds.length;
+    const failedIds: string[] = Array.isArray(data.failedIds) ? data.failedIds : [];
+    const failedCount: number =
+      typeof data.failedCount === 'number' ? data.failedCount : failedIds.length;
+    const resolvedStage: string = data.stage || normalizedStage;
+    const partialSuccess = Boolean(data.partialSuccess || failedCount > 0);
+
+    if (updatedIds.length > 0) {
+      const nowIso = new Date().toISOString();
+      addActivity({
+        id: `act-bulk-stage-${Date.now()}`,
+        activity_id: `act-bulk-stage-${Date.now()}`,
+        lead_id: updatedIds[0],
+        lead_name: `${updatedCount} Selected Lead${updatedCount === 1 ? '' : 's'}`,
+        timestamp: nowIso,
+        type: 'pipeline_stage_changed',
+        activity_type: 'pipeline_stage_changed',
+        channel: 'PIPELINE',
+        title: `Bulk Stage Updated to "${resolvedStage}" (${updatedCount})`,
+        description: `Moved ${updatedCount} selected lead${updatedCount === 1 ? '' : 's'} to "${resolvedStage}".`,
+        author: 'Agency User',
+        source: 'Agency User',
+        metadata: {
+          new_stage: resolvedStage,
+          updated_count: updatedCount,
+        },
+      });
+    }
+
+    return {
+      success: true,
+      partialSuccess,
+      stage: resolvedStage,
+      updatedCount,
+      failedCount,
+      updatedIds,
+      failedIds,
+      unauthorizedIds: Array.isArray(data.unauthorizedIds) ? data.unauthorizedIds : [],
+      notFoundIds: Array.isArray(data.notFoundIds) ? data.notFoundIds : [],
+      invalidIds: Array.isArray(data.invalidIds) ? data.invalidIds : [],
+      message:
+        failedCount > 0
+          ? `Moved ${updatedCount} lead${updatedCount === 1 ? '' : 's'} to ${resolvedStage}; ${failedCount} could not be updated.`
+          : `Moved ${updatedCount} lead${updatedCount === 1 ? '' : 's'} to ${resolvedStage}.`,
+    };
+  } catch (err: any) {
+    console.error('bulkUpdateStage failed:', err);
+    return {
+      success: false,
+      partialSuccess: false,
+      stage: normalizedStage,
+      updatedCount: 0,
+      failedCount: uniqueIds.length,
+      updatedIds: [],
+      failedIds: uniqueIds,
+      error: err?.message || 'Network error while updating lead stage.',
+    };
+  }
 }
 
 export async function bulkDelete(
