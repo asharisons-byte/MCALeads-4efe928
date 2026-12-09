@@ -509,6 +509,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 <option value="Proposal Sent">Proposal Sent</option>
                 <option value="Won">Won</option>
                 <option value="Retainer">Retainer</option>
+                <option value="Fail SMS">Fail SMS</option>
                 <option value="Archived">Archived</option>
               </select>
             </div>

@@ -29,7 +29,9 @@ const STAGE_ORDER: Record<string, number> = {
   'Audit Sent': 2,
   'Proposal Sent': 3,
   'Won': 4,
-  'Archived': 5,
+  'Retainer': 5,
+  'Fail SMS': 6,
+  'Archived': 7,
 };
 
 function canTransition(from: string, to: string): boolean {

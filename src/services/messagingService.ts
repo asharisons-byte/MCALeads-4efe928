@@ -1911,6 +1911,86 @@ function generateLocalDeterministicSMS(
   };
 }
 
+const FAIL_SMS_LOCKED_STAGES = new Set([
+  'audit sent',
+  'proposal sent',
+  'negotiation',
+  'won',
+  'retainer',
+  'won retainer',
+  'archived',
+  'fail sms',
+]);
+
+export function canLeadAutoMoveToFailSms(stage?: string | null): boolean {
+  const norm = String(stage || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]+/g, ' ');
+  return !FAIL_SMS_LOCKED_STAGES.has(norm);
+}
+
+export async function markLeadFailSmsAfterAttempt(
+  lead: Lead,
+  reason: string,
+  phoneDisplay?: string,
+  providerMessageId?: string,
+  options?: { serverAlreadyUpdated?: boolean }
+): Promise<void> {
+  const failTs = new Date().toISOString();
+  addActivity({
+    id: `act-sms-fail-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    activity_id: `act-sms-fail-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    lead_id: lead.lead_id,
+    lead_name: lead.business_name,
+    timestamp: failTs,
+    type: 'sms_failed',
+    activity_type: 'sms_failed',
+    channel: 'SMS',
+    title: `SMS Failed to ${phoneDisplay || lead.phone || 'Unknown'}`,
+    description: reason.slice(0, 180),
+    author: 'Sophia (AI Sales Rep)',
+    source: 'Sophia (AI)',
+    metadata: {
+      phone_number: phoneDisplay || lead.phone,
+      status: 'FAILED',
+      provider_message_id: providerMessageId,
+    },
+  });
+
+  if (!canLeadAutoMoveToFailSms(lead.pipeline_stage)) {
+    return;
+  }
+
+  if (!options?.serverAlreadyUpdated) {
+    try {
+      await updateLead(
+        lead.lead_id,
+        {
+          pipeline_stage: 'Fail SMS',
+          stage_change_reason: reason.slice(0, 200),
+        } as any,
+        lead
+      );
+    } catch (err) {
+      console.warn('markLeadFailSmsAfterAttempt updateLead fallback warning:', err);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('lead-stage-changed', {
+        detail: {
+          leadId: lead.lead_id,
+          changed: true,
+          status: 'Fail SMS',
+          channel: 'SMS_FAIL',
+        },
+      })
+    );
+  }
+}
+
 /**
  * Dispatch an Outbound SMS (calls backend provider abstraction)
  */
@@ -1924,6 +2004,13 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
 
   const eligibility = checkSMSEligibility(lead, phoneVal);
   if (!eligibility.canSend) {
+    if (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED') {
+      await markLeadFailSmsAfterAttempt(
+        lead,
+        eligibility.reason || 'Invalid or blocked phone number for SMS',
+        phoneVal.display || lead.phone
+      ).catch(() => {});
+    }
     throw new Error(eligibility.reason || 'SMS sending is blocked for this contact.');
   }
 
@@ -1938,6 +2025,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     firstConnectionAttempt?: string;
     firstConnectionLabel?: string;
   } | null = null;
+  let serverMarkedFailSms = false;
 
   try {
     const token = await getAuthToken();
@@ -1966,6 +2054,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       }
       const data = parsed.data;
       if (data.success === false) {
+        serverMarkedFailSms = data.leadStage === 'Fail SMS';
         throw new Error(data.error || 'SMS provider rejected the message.');
       }
       providerMessageId = data.provider_message_id || providerMessageId;
@@ -1992,6 +2081,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       }
     } else {
       const errData = parsed.data || {};
+      serverMarkedFailSms = errData?.leadStage === 'Fail SMS';
       const errMsg =
         errData?.error ||
         (parsed.isHtml
@@ -2001,8 +2091,9 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       throw new Error(errMsg);
     }
   } catch (e: any) {
-    // Record the failed attempt locally for SMS History WITHOUT marking the lead Contacted or SMS-1
+    // Record the failed attempt and automatically move eligible leads to 'Fail SMS'
     const failTs = new Date().toISOString();
+    const errReason = e?.message || 'SMS send failed';
     await saveSMSMessage({
       sms_id: `sms-fail-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       lead_id: lead.lead_id,
@@ -2027,9 +2118,18 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       opt_out_status: false,
       metadata: {
         provider: 'Telnyx Messaging Network',
-        error: e?.message || 'SMS send failed',
+        error: errReason,
       },
     }).catch(() => {});
+
+    await markLeadFailSmsAfterAttempt(
+      lead,
+      errReason,
+      phoneVal.display || lead.phone,
+      providerMessageId,
+      { serverAlreadyUpdated: serverMarkedFailSms }
+    ).catch(() => {});
+
     throw e instanceof Error ? e : new Error('Failed to send SMS');
   }
 

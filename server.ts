@@ -432,11 +432,19 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
       const providerStatus = extractTelnyxRecipientStatus(message, eventType);
 
       if (messageId && providerStatus) {
-        await updateDbSmsDeliveryStatus({
+        const updatedSms = await updateDbSmsDeliveryStatus({
           externalMessageId: messageId,
           providerStatus,
           phone: recipientPhone,
         });
+        const normProv = String(providerStatus || '').trim().toLowerCase();
+        if (normProv.includes('fail') || normProv === 'undelivered' || normProv === 'rejected' || normProv === 'error') {
+          const leadRef = updatedSms?.leadId;
+          const payload = JSON.stringify({ type: 'sms-failed', leadId: leadRef ? String(leadRef) : null });
+          for (const client of sseClients) {
+            try { client.write(`data: ${payload}\n\n`); } catch { sseClients.delete(client); }
+          }
+        }
       }
 
       await recordDbWebhookEvent({
@@ -926,43 +934,54 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
           // Telnyx only confirms the message was queued here; real delivery arrives via webhook
           deliveryStatus = 'SENT';
         } else {
-          // Telnyx rejected the request — log FAILED in SMS history (never marks Contacted) and report failure
+          // Telnyx rejected the request — log FAILED in SMS history (auto-converts eligible leads to Fail SMS) and report failure
           const detail = telnyxResult.errorDetail || `Telnyx HTTP ${telnyxResult.httpStatus}`;
           console.error('[SMS Send] Telnyx rejected message:', telnyxResult.httpStatus, JSON.stringify(telnyxResult.rawError || { error: detail }));
+          let failedSynced = false;
           if (resolvedLeadIdentifier !== null) {
-            await addDbLeadSms(resolvedLeadIdentifier, {
+            const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
               phone: to,
               message: content,
               direction: 'Outbound',
               status: 'FAILED',
+              failureReason: detail,
               provider: 'Telnyx Messaging v2',
               externalMessageId: providerMessageId,
               sentAt: timestamp,
               user: dbUser || undefined,
-            }).catch(() => {});
+            }).catch(() => null);
+            failedSynced = Boolean(persistedFail);
           }
           return res.status(telnyxResult.httpStatus || 422).json({
             success: false,
             error: detail,
             code: telnyxResult.telnyxErrorCode,
             accountId: telnyxResult.accountId,
+            ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
           });
         }
       } catch (err: any) {
         console.error('[SMS Send] Telnyx request failed:', err.message);
+        let failedSynced = false;
         if (resolvedLeadIdentifier !== null) {
-          await addDbLeadSms(resolvedLeadIdentifier, {
+          const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
             phone: to,
             message: content,
             direction: 'Outbound',
             status: 'FAILED',
+            failureReason: err.message,
             provider: 'Telnyx Messaging v2',
             externalMessageId: providerMessageId,
             sentAt: timestamp,
             user: dbUser || undefined,
-          }).catch(() => {});
+          }).catch(() => null);
+          failedSynced = Boolean(persistedFail);
         }
-        return res.status(502).json({ success: false, error: `Telnyx request failed: ${err.message}` });
+        return res.status(502).json({
+          success: false,
+          error: `Telnyx request failed: ${err.message}`,
+          ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
+        });
       }
     }
 
@@ -3316,23 +3335,27 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
       });
     } else {
       const errDetail = telnyxResult.errorDetail || `Telnyx error ${telnyxResult.httpStatus}`;
+      let failedSynced = false;
       if (resolvedLeadIdentifier !== null) {
-        await addDbLeadSms(resolvedLeadIdentifier, {
+        const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
           phone: to,
           message: content,
           direction: 'Outbound',
           status: 'FAILED',
+          failureReason: errDetail,
           provider: 'Telnyx Messaging v2',
           externalMessageId: `msg_telnyx_fail_${Date.now()}`,
           sentAt: nowIso,
           user: dbUser || undefined,
-        }).catch(() => {});
+        }).catch(() => null);
+        failedSynced = Boolean(persistedFail);
       }
       return res.status(telnyxResult.httpStatus || 422).json({
         success: false,
         error: errDetail,
         code: telnyxResult.telnyxErrorCode,
         accountId: telnyxResult.accountId,
+        ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
       });
     }
   } catch (err: any) {

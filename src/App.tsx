@@ -403,6 +403,19 @@ export function App() {
         .toLowerCase()
         .replace(/[-_\s]+/g, ' ');
       const stillNew = !stageNorm || stageNorm === 'new lead' || stageNorm === 'new' || stageNorm === 'new leads';
+      const isEarlyStage = stillNew || stageNorm === 'contacted';
+
+      if (opt.stage === 'Fail SMS') {
+        if (stageNorm === 'fail sms' || !isEarlyStage) {
+          optimisticContactedRef.current.delete(l.lead_id);
+          if (l.id !== undefined) optimisticContactedRef.current.delete(String(l.id));
+          return l;
+        }
+        return {
+          ...l,
+          pipeline_stage: 'Fail SMS',
+        };
+      }
 
       if (!stillNew && (l.first_connection_attempt || !opt.firstConnectionAttempt)) {
         optimisticContactedRef.current.delete(l.lead_id);
@@ -452,18 +465,27 @@ export function App() {
 
       if (leadId) {
         const isSms = String(detail?.channel || '').toUpperCase().includes('SMS');
+        const isSmsFail =
+          detail?.status === 'Fail SMS' || String(detail?.channel || '').toUpperCase() === 'SMS_FAIL';
         const matchesTarget = (l: Lead) =>
           l.lead_id === leadId || (l.id !== undefined && String(l.id) === leadId);
         const isNewStage = (s?: string) => {
           const n = String(s || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
           return !n || n === 'new lead' || n === 'new' || n === 'new leads';
         };
+        const isEarlyOutreachStage = (s?: string) => {
+          const n = String(s || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+          return isNewStage(s) || n === 'contacted';
+        };
 
         const detailStage = detail?.status as PipelineStage | undefined;
-        const resolvedTargetStage: PipelineStage =
-          detailStage && !isNewStage(detailStage) ? detailStage : 'Contacted';
-        const attemptIso = detail?.firstConnectionAttempt || new Date().toISOString();
-        const label = detail?.firstConnectionLabel || (isSms ? 'SMS-1' : undefined);
+        const resolvedTargetStage: PipelineStage = isSmsFail
+          ? 'Fail SMS'
+          : detailStage && !isNewStage(detailStage)
+          ? detailStage
+          : 'Contacted';
+        const attemptIso = isSmsFail ? undefined : detail?.firstConnectionAttempt || new Date().toISOString();
+        const label = isSmsFail ? undefined : detail?.firstConnectionLabel || (isSms ? 'SMS-1' : undefined);
 
         optimisticContactedRef.current.set(leadId, {
           stage: resolvedTargetStage,
@@ -474,6 +496,13 @@ export function App() {
 
         const applyOptimistic = (l: Lead): Lead => {
           if (!matchesTarget(l)) return l;
+          if (isSmsFail) {
+            if (!isEarlyOutreachStage(l.pipeline_stage)) return l;
+            return {
+              ...l,
+              pipeline_stage: 'Fail SMS',
+            };
+          }
           const nextStage = isNewStage(l.pipeline_stage) ? resolvedTargetStage : l.pipeline_stage;
           return {
             ...l,
@@ -760,6 +789,8 @@ export function App() {
             if (data.type === 'new-sms') {
               refreshUnreadSms();
               window.dispatchEvent(new CustomEvent('mca-new-sms'));
+            } else if (data.type === 'sms-failed') {
+              scheduleStageRefresh();
             }
           } catch {}
         };

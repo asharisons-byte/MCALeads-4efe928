@@ -184,9 +184,9 @@ test('No-Reply SMS Archive & 3-Day Auto-Archive Automation', async (t) => {
     assert.ok(recentAfterAll.archivedAt);
     assert.equal(recentAfterAll.deletedAt ?? null, null);
 
-    // Replied, Failed-only, and Progressed leads remain untouched
+    // Replied, Failed-only, and Progressed leads remain protected from no-reply archiving
     assert.equal(((await getDbLeadById('NRA-REPLIED')) as any).leadStatus, 'Contacted');
-    assert.equal(((await getDbLeadById('NRA-FAILED-ONLY')) as any).leadStatus, 'New Lead');
+    assert.equal(((await getDbLeadById('NRA-FAILED-ONLY')) as any).leadStatus, 'Fail SMS');
     assert.equal(((await getDbLeadById('NRA-PROGRESSED')) as any).leadStatus, 'Audit Sent');
 
     // Summary now shows 0 remaining candidates

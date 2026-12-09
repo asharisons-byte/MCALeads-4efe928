@@ -577,6 +577,25 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     return 'bg-slate-800 text-slate-300 border border-slate-700/50';
   };
 
+  const stageBadgeClass = (stage?: string) => {
+    switch (stage) {
+      case 'Fail SMS':
+        return 'bg-rose-950/70 text-rose-300 border-rose-500/40';
+      case 'Archived':
+        return 'bg-slate-900 text-slate-400 border-slate-700/60';
+      case 'Won':
+      case 'Retainer':
+        return 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40';
+      case 'Audit Sent':
+      case 'Proposal Sent':
+        return 'bg-indigo-950/60 text-indigo-300 border-indigo-500/40';
+      case 'Contacted':
+        return 'bg-sky-950/60 text-sky-300 border-sky-500/40';
+      default:
+        return 'bg-slate-800 text-slate-300 border-slate-700/50';
+    }
+  };
+
   const PaginationControls = (
     <div className="p-3.5 border-b border-slate-800 bg-slate-900/40 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--outline)]">
       <div className="flex items-center gap-4">
@@ -1151,10 +1170,44 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                         <td className="p-2.5 text-right whitespace-nowrap font-mono text-[var(--primary-container)] text-xs">
                           ${(lead.estimated_retainer || 0).toLocaleString()}/mo
                         </td>
-                        <td className="p-2.5 text-center min-w-[105px]">
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-medium whitespace-nowrap">
-                            {lead.pipeline_stage}
-                          </span>
+                        <td className="p-2.5 text-center min-w-[115px]">
+                          <select
+                            aria-label={`Stage for ${lead.business_name}`}
+                            value={lead.pipeline_stage}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              const next = e.target.value as PipelineStage;
+                              if (next !== lead.pipeline_stage) {
+                                void onBulkUpdateStage([lead.lead_id], next);
+                              }
+                            }}
+                            className={`text-[10px] px-1.5 py-0.5 rounded-md border font-medium whitespace-nowrap cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 ${stageBadgeClass(
+                              lead.pipeline_stage
+                            )}`}
+                          >
+                            {![
+                              'New Lead',
+                              'Contacted',
+                              'Audit Sent',
+                              'Proposal Sent',
+                              'Won',
+                              'Retainer',
+                              'Fail SMS',
+                              'Archived',
+                            ].includes(lead.pipeline_stage) &&
+                              lead.pipeline_stage && (
+                                <option value={lead.pipeline_stage}>{lead.pipeline_stage}</option>
+                              )}
+                            <option value="New Lead">New Lead</option>
+                            <option value="Contacted">Contacted</option>
+                            <option value="Audit Sent">Audit Sent</option>
+                            <option value="Proposal Sent">Proposal Sent</option>
+                            <option value="Won">Won</option>
+                            <option value="Retainer">Retainer</option>
+                            <option value="Fail SMS">Fail SMS</option>
+                            <option value="Archived">Archived</option>
+                          </select>
                         </td>
                         <td className="p-2.5 min-w-[130px]">
                           <span
@@ -1546,6 +1599,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               <option value="Proposal Sent">Proposal Sent</option>
               <option value="Won">Won</option>
               <option value="Retainer">Retainer</option>
+              <option value="Fail SMS">Fail SMS</option>
               <option value="Archived">Archived</option>
             </select>
             <div className="flex justify-end gap-2 pt-2">

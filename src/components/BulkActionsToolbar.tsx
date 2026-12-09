@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, Send, Mail, UserCheck, Sparkles, Trash2, Tag, Phone, ArrowUpRight, ChevronDown, FolderOpen } from 'lucide-react';
+import { Bot, Send, Mail, UserCheck, Sparkles, Trash2, Tag, Phone, ArrowUpRight, ChevronDown, FolderOpen, AlertTriangle } from 'lucide-react';
 
 interface BulkActionsToolbarProps {
   selectedCount: number;
@@ -15,6 +15,7 @@ interface BulkActionsToolbarProps {
   onBulkManualCall: () => void;
   onBulkManualMultiDial: () => void;
   onBulkArchive: () => void;
+  onBulkFailSms?: () => void;
   onBulkChangeStage: () => void;
   onBulkAddToCampaign: () => void;
 }
@@ -92,6 +93,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
   onBulkManualCall,
   onBulkManualMultiDial,
   onBulkArchive,
+  onBulkFailSms,
   onBulkChangeStage,
   onBulkAddToCampaign,
 }) => {
@@ -186,6 +188,18 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
               label={isUpdatingStage ? 'Archiving...' : 'Archive'}
               color="text-amber-400"
             />
+            {onBulkFailSms && (
+              <DropdownActionBtn
+                disabled={isUpdatingStage}
+                onClick={() => {
+                  setShowDropdown(false);
+                  onBulkFailSms();
+                }}
+                icon={<AlertTriangle className="w-3.5 h-3.5" />}
+                label={isUpdatingStage ? 'Updating...' : 'Fail SMS'}
+                color="text-rose-400"
+              />
+            )}
             <DropdownActionBtn
               disabled={isUpdatingStage}
               onClick={() => {

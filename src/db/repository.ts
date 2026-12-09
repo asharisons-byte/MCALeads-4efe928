@@ -2814,6 +2814,11 @@ export function normalizePipelineStageInput(rawStage: unknown): string | null {
       return 'Won';
     case 'retainer':
       return 'Retainer';
+    case 'fail sms':
+    case 'failed sms':
+    case 'sms failed':
+    case 'sms fail':
+      return 'Fail SMS';
     case 'archive':
     case 'archived':
       return 'Archived';
@@ -3537,6 +3542,178 @@ export async function markDbLeadContacted(
   };
 }
 
+export function isFailSmsTransitionEligible(rawStatus: unknown): boolean {
+  const normalized = String(rawStatus || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]+/g, ' ');
+  return (
+    normalized === '' ||
+    normalized === 'new' ||
+    normalized === 'new lead' ||
+    normalized === 'new leads' ||
+    normalized === 'contacted'
+  );
+}
+
+export async function markDbLeadFailSms(
+  leadIdentifier: string | number,
+  opts: {
+    reason?: string;
+    timestamp?: Date | string;
+    externalMessageId?: string;
+    changedBy?: string;
+  } = {}
+): Promise<{
+  changed: boolean;
+  status?: string;
+  leadId?: string;
+  previousStatus?: string;
+}> {
+  const identifierStr = String(leadIdentifier ?? '').trim();
+  if (!identifierStr) return { changed: false };
+
+  const isNumeric = isSafePgInt(identifierStr);
+  const idNum = Number(identifierStr);
+  const eventTs = parseDateSafe(opts.timestamp) || new Date();
+  const eventTsIso = eventTs.toISOString();
+  const reason = (opts.reason || 'Automatic: outbound SMS failed to send').slice(0, 240);
+  const changedBy = opts.changedBy || 'CRM Automation';
+
+  let changed = false;
+  let currentStatus: string | undefined;
+  let previousStatus: string | undefined;
+  let publicLeadId: string | undefined;
+
+  if (isDbConfigured && db) {
+    try {
+      let row:
+        | {
+            id: number;
+            leadId: string;
+            leadStatus: string;
+            rawPayload: unknown;
+          }
+        | undefined;
+
+      if (isNumeric) {
+        const rowsById = await db
+          .select({
+            id: schema.leads.id,
+            leadId: schema.leads.leadId,
+            leadStatus: schema.leads.leadStatus,
+            rawPayload: schema.leads.rawPayload,
+          })
+          .from(schema.leads)
+          .where(and(eq(schema.leads.id, idNum), sql`${schema.leads.deletedAt} IS NULL`))
+          .limit(1);
+        row = rowsById[0];
+      }
+
+      if (!row) {
+        const rowsByLeadId = await db
+          .select({
+            id: schema.leads.id,
+            leadId: schema.leads.leadId,
+            leadStatus: schema.leads.leadStatus,
+            rawPayload: schema.leads.rawPayload,
+          })
+          .from(schema.leads)
+          .where(and(eq(schema.leads.leadId, identifierStr), sql`${schema.leads.deletedAt} IS NULL`))
+          .limit(1);
+        row = rowsByLeadId[0];
+      }
+
+      if (row) {
+        publicLeadId = row.leadId || String(row.id);
+        previousStatus = row.leadStatus || 'New Lead';
+        currentStatus = row.leadStatus;
+        if (isFailSmsTransitionEligible(row.leadStatus)) {
+          const existingPayload = (row.rawPayload as Record<string, any>) || {};
+          const nextPayload = {
+            ...existingPayload,
+            pipeline_stage: 'Fail SMS',
+            last_sms_failed_at: eventTsIso,
+            last_sms_failure_reason: reason,
+            ...(opts.externalMessageId ? { last_failed_sms_id: opts.externalMessageId } : {}),
+          };
+
+          await db
+            .update(schema.leads)
+            .set({
+              leadStatus: 'Fail SMS',
+              archivedAt: null,
+              rawPayload: nextPayload,
+              updatedAt: eventTs,
+            })
+            .where(eq(schema.leads.id, row.id));
+
+          try {
+            await db.insert(schema.leadStatusHistory).values({
+              leadId: row.id,
+              previousStatus,
+              newStatus: 'Fail SMS',
+              changedBy,
+              changeSource: 'Automation',
+              reason,
+            });
+          } catch (histErr: any) {
+            console.warn('markDbLeadFailSms history skipped:', histErr?.message);
+          }
+
+          changed = true;
+          currentStatus = 'Fail SMS';
+        }
+      }
+    } catch (error: any) {
+      console.error('markDbLeadFailSms DB update failed:', error?.message);
+    }
+  }
+
+  const mem =
+    inMemoryLeads.find((l) => !l.deletedAt && isNumeric && l.id === idNum) ||
+    inMemoryLeads.find((l) => !l.deletedAt && String(l.leadId) === identifierStr);
+  if (mem) {
+    publicLeadId = publicLeadId || mem.leadId || String(mem.id);
+    if (isFailSmsTransitionEligible(mem.leadStatus)) {
+      const prev = mem.leadStatus || 'New Lead';
+      previousStatus = previousStatus || prev;
+      mem.leadStatus = 'Fail SMS';
+      mem.archivedAt = null;
+      mem.updatedAt = eventTs;
+      mem.rawPayload = {
+        ...(mem.rawPayload || {}),
+        pipeline_stage: 'Fail SMS',
+        last_sms_failed_at: eventTsIso,
+        last_sms_failure_reason: reason,
+        ...(opts.externalMessageId ? { last_failed_sms_id: opts.externalMessageId } : {}),
+      };
+      mem.statusHistory = mem.statusHistory || [];
+      mem.statusHistory.unshift({
+        id: Date.now() + mem.statusHistory.length,
+        leadId: mem.id,
+        previousStatus: prev,
+        newStatus: 'Fail SMS',
+        changedBy,
+        changeSource: 'Automation',
+        reason,
+        createdAt: eventTs,
+      });
+      changed = true;
+      currentStatus = 'Fail SMS';
+    } else if (!currentStatus) {
+      currentStatus = mem.leadStatus;
+    }
+  }
+
+  return {
+    changed,
+    status: currentStatus,
+    leadId: publicLeadId,
+    previousStatus,
+  };
+}
+
 export async function addDbLeadCall(leadId: string | number, callData: any) {
   // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
 
@@ -3677,13 +3854,20 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
         if (existing[0]) {
           if (
             resolvedLeadDbId !== null &&
-            existing[0].direction?.toLowerCase() !== 'inbound' &&
-            !isFailedSmsStatus(existing[0].status)
+            existing[0].direction?.toLowerCase() !== 'inbound'
           ) {
-            await markDbLeadContacted(resolvedLeadDbId, {
-              channel: 'SMS',
-              timestamp: existing[0].sentAt || existing[0].createdAt || now,
-            }).catch(() => {});
+            if (isFailedSmsStatus(existing[0].status)) {
+              await markDbLeadFailSms(resolvedLeadDbId, {
+                reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+                externalMessageId: existing[0].externalMessageId || externalMsgId,
+                timestamp: existing[0].sentAt || existing[0].createdAt || now,
+              }).catch(() => {});
+            } else {
+              await markDbLeadContacted(resolvedLeadDbId, {
+                channel: 'SMS',
+                timestamp: existing[0].sentAt || existing[0].createdAt || now,
+              }).catch(() => {});
+            }
           }
           return existing[0];
         }
@@ -3705,14 +3889,19 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
           )
           .limit(1);
         if (dupCandidates[0]) {
-          if (
-            normalizedDirection === 'outbound' &&
-            !isFailedSmsStatus(dupCandidates[0].status)
-          ) {
-            await markDbLeadContacted(resolvedLeadDbId, {
-              channel: 'SMS',
-              timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
-            }).catch(() => {});
+          if (normalizedDirection === 'outbound') {
+            if (isFailedSmsStatus(dupCandidates[0].status)) {
+              await markDbLeadFailSms(resolvedLeadDbId, {
+                reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+                externalMessageId: dupCandidates[0].externalMessageId || externalMsgId,
+                timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
+              }).catch(() => {});
+            } else {
+              await markDbLeadContacted(resolvedLeadDbId, {
+                channel: 'SMS',
+                timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
+              }).catch(() => {});
+            }
           }
           return dupCandidates[0];
         }
@@ -3860,13 +4049,24 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
 
   const isOutboundNonFailed =
     String(smsMsg.direction).toLowerCase() === 'outbound' && !isFailed;
+  const isOutboundFailed =
+    String(smsMsg.direction).toLowerCase() === 'outbound' && isFailed;
+  const targetLeadRef = lead ? lead.id : leadId;
 
-  if (isOutboundNonFailed && (lead || (leadId !== undefined && leadId !== null && String(leadId).trim() !== ''))) {
-    await markDbLeadContacted(lead ? lead.id : leadId!, {
+  if (isOutboundNonFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
+    await markDbLeadContacted(targetLeadRef, {
       channel: 'SMS',
       timestamp: now,
     }).catch((err: any) => {
       console.warn('addDbLeadSms markDbLeadContacted warning:', err?.message);
+    });
+  } else if (isOutboundFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
+    await markDbLeadFailSms(targetLeadRef, {
+      reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+      externalMessageId: externalMsgId,
+      timestamp: now,
+    }).catch((err: any) => {
+      console.warn('addDbLeadSms markDbLeadFailSms warning:', err?.message);
     });
   }
 
@@ -5703,6 +5903,7 @@ export async function updateDbSmsDeliveryStatus(params: {
   const now = new Date();
 
   let updatedMem: any = null;
+  let matchedMemLeadId: number | null = null;
   for (const memLead of inMemoryLeads) {
     const match = (memLead.sms || []).find(
       (m: any) => m.externalMessageId === params.externalMessageId
@@ -5713,8 +5914,17 @@ export async function updateDbSmsDeliveryStatus(params: {
         match.deliveredAt = now;
       }
       updatedMem = match;
+      matchedMemLeadId = memLead.id;
       break;
     }
+  }
+
+  if (mappedStatus === 'FAILED' && matchedMemLeadId !== null) {
+    await markDbLeadFailSms(matchedMemLeadId, {
+      reason: `Automatic: SMS delivery failed (${params.providerStatus})`,
+      externalMessageId: params.externalMessageId,
+      timestamp: now,
+    }).catch(() => {});
   }
 
   if (isDbConfigured && db) {
@@ -5731,6 +5941,12 @@ export async function updateDbSmsDeliveryStatus(params: {
         if (mappedStatus === 'DELIVERED' && updated.leadId) {
           await markDbLeadContacted(updated.leadId, {
             channel: 'SMS',
+            timestamp: now,
+          }).catch(() => {});
+        } else if (mappedStatus === 'FAILED' && updated.leadId) {
+          await markDbLeadFailSms(updated.leadId, {
+            reason: `Automatic: SMS delivery failed (${params.providerStatus})`,
+            externalMessageId: params.externalMessageId,
             timestamp: now,
           }).catch(() => {});
         }

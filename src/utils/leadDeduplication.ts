@@ -346,6 +346,8 @@ const US_STATE_ABBR: Record<string, string> = {
 
 const PIPELINE_STAGE_RANK: Record<string, number> = {
   archived: 0,
+  'fail sms': 0,
+  'failed sms': 0,
   'new lead': 1,
   new: 1,
   contacted: 2,

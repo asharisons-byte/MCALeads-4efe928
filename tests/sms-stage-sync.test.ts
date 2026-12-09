@@ -140,7 +140,7 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
     },
   });
 
-  // Also test a lead where ONLY a FAILED outbound SMS was logged stays at New Lead
+  // Also test a lead where ONLY a FAILED outbound SMS was logged transitions to Fail SMS (never Contacted)
   const failedSmsLead: any = await createDbLead({
     lead_id: 'LEAD-SMS-004',
     business_name: 'Failed Send Roofing',
@@ -150,7 +150,7 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
   });
   await addDbLeadSms(failedSmsLead.leadId, {
     phone: '+15035551400',
-    message: 'Should stay New Lead on failure',
+    message: 'Should move to Fail SMS on failure',
     direction: 'Outbound',
     status: 'FAILED',
     externalMessageId: 'ext_failed_1',
@@ -177,8 +177,8 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
   assert.equal(reconciledStuck?.leadStatus, 'Contacted');
   assert.equal(mapDbLeadRowToLead(reconciledStuck).pipeline_stage, 'Contacted');
 
-  const stillNewFailed = allLeads.find((l: any) => l.leadId === failedSmsLead.leadId);
-  assert.equal(stillNewFailed?.leadStatus, 'New Lead');
+  const failedLeadAfter = allLeads.find((l: any) => l.leadId === failedSmsLead.leadId);
+  assert.equal(failedLeadAfter?.leadStatus, 'Fail SMS');
 
   // Failed SMS is still visible inside Lead's chronological SMS History with FAILED status
   const failedHistory = await getDbLeadSmsHistory({ leadIdentifier: failedSmsLead.leadId });

@@ -176,7 +176,7 @@ test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON
     const badJsonBody = await badJsonRes.json();
     assert.equal(badJsonBody.success, false);
 
-    // 3. Telnyx rejection on /api/sms/send returns 422 JSON and keeps lead as New Lead
+    // 3. Telnyx rejection on /api/sms/send returns 422 JSON and converts New Lead to Fail SMS
     const prevKey = process.env.TELNYX_API_KEY;
     const origFetch = globalThis.fetch;
     process.env.TELNYX_API_KEY = 'KEY_ROUTE_TEST';
@@ -215,10 +215,11 @@ test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON
       const sendBody = await sendRes.json();
       assert.equal(sendBody.success, false);
       assert.equal(sendBody.code, '10010');
+      assert.equal(sendBody.leadStage, 'Fail SMS');
       assert.match(sendBody.error || '', /61c07390-c092-47e6-aa37-5d0c3ff8bcad/);
 
       const afterLead = await getDbLeadById(lead.leadId);
-      assert.equal(afterLead?.leadStatus, 'New Lead');
+      assert.equal(afterLead?.leadStatus, 'Fail SMS');
     } finally {
       globalThis.fetch = origFetch;
       if (prevKey === undefined) delete process.env.TELNYX_API_KEY;

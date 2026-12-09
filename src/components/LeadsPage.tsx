@@ -16,6 +16,7 @@ import {
   sendOutboundSMS,
   validateAndNormalizePhone,
   checkSMSEligibility,
+  markLeadFailSmsAfterAttempt,
 } from '../services/messagingService';
 import { generateSophiaEmail, markEmailPrepared, saveEmailDraft, buildGmailComposeUrl } from '../services/emailService';
 import { checkAIBackend, runAICall, INTER_CALL_PAUSE_MS, bulkSleep } from '../services/bulkAICallService';
@@ -510,11 +511,24 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
             (l as any).leadId === item.leadId
         );
         if (!lead) return { success: false, error: 'Lead not found' };
-        if (!lead.phone) return { success: false, error: 'No phone number — skipped' };
+        if (!lead.phone) {
+          await markLeadFailSmsAfterAttempt(
+            lead,
+            'No phone number — SMS failed'
+          ).catch(() => {});
+          return { success: false, error: 'No phone number — moved to Fail SMS' };
+        }
 
         const phoneVal = validateAndNormalizePhone(lead.phone);
         const eligibility = checkSMSEligibility(lead, phoneVal);
         if (!eligibility.canSend) {
+          if (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED') {
+            await markLeadFailSmsAfterAttempt(
+              lead,
+              eligibility.reason || 'Invalid or blocked phone number for SMS',
+              phoneVal.display || lead.phone
+            ).catch(() => {});
+          }
           return { success: false, error: eligibility.reason || 'Not eligible' };
         }
 
@@ -677,6 +691,9 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
             onBulkMoveStage={handleBulkMoveStage}
             onBulkArchive={() => {
               void executeBulkStageUpdate(allSelectedIds, 'Archived');
+            }}
+            onBulkFailSms={() => {
+              void executeBulkStageUpdate(allSelectedIds, 'Fail SMS');
             }}
             onBulkChangeStage={() => setShowChangeStageModal(true)}
             onBulkDelete={() => {

@@ -17,6 +17,7 @@ const VALID_STAGES: PipelineStage[] = [
   'Proposal Sent',
   'Won',
   'Retainer',
+  'Fail SMS',
   'Archived',
 ];
 

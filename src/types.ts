@@ -5,6 +5,7 @@ export type PipelineStage =
   | 'Proposal Sent'
   | 'Won'
   | 'Retainer'
+  | 'Fail SMS'
   | 'Archived';
 
 export type Role =

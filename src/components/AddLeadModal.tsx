@@ -705,6 +705,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   <option value="Proposal Sent">Proposal Sent</option>
                   <option value="Negotiation">Negotiation</option>
                   <option value="Won Retainer">Won Retainer</option>
+                  <option value="Fail SMS">Fail SMS</option>
                 </select>
               </div>
 
