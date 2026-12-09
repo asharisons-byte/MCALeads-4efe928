@@ -472,3 +472,160 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
   });
 });
 
+test('Telnyx 422 error 10004 (Invalid source number) triggers auto-discovery across account numbers & caches working sender', async () => {
+  clearTelnyxSmsSenderCache();
+
+  const calls: Array<{ url: string; body?: any }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url, body });
+
+    if (url === 'https://api.telnyx.com/v2/messages') {
+      if (body?.from === '+18333130053' || body?.from === '+18330001111') {
+        return jsonResponse(422, {
+          errors: [
+            {
+              code: '10004',
+              title: 'Missing required parameter',
+              detail: 'Invalid source number.',
+            },
+          ],
+        });
+      }
+      if (body?.from === '+15037778888') {
+        return jsonResponse(200, { data: { id: 'msg_10004_recovered' } });
+      }
+      return jsonResponse(422, { errors: [{ code: '10004', detail: 'Invalid source number.' }] });
+    }
+
+    if (url.startsWith('https://api.telnyx.com/v2/phone_numbers')) {
+      return jsonResponse(200, {
+        data: [
+          {
+            phone_number: '+18330001111',
+            status: 'active',
+            messaging_profile_id: 'prof_broken',
+            features: [{ name: 'sms' }],
+          },
+          {
+            phone_number: '(503) 777-8888',
+            status: 'active',
+            messaging_profile_id: 'prof_valid',
+            features: [{ name: 'sms' }],
+          },
+        ],
+      });
+    }
+
+    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles')) {
+      return jsonResponse(200, {
+        data: [
+          { id: 'prof_broken', enabled: true },
+          { id: 'prof_valid', enabled: true },
+        ],
+      });
+    }
+
+    return jsonResponse(404, { errors: [{ detail: 'Not found' }] });
+  }) as typeof fetch;
+
+  const first = await sendTelnyxSmsWithAutoDiscovery({
+    apiKey: 'KEY_TEST_10004_RECOVERY',
+    to: '(713) 641-6738',
+    text: 'Hi, checking in on your business profile.',
+    preferredFromNumber: '(833) 313-0053',
+    preferredMessagingProfileId: 'prof_default',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(first.ok, true);
+  assert.equal(first.providerMessageId, 'msg_10004_recovered');
+  assert.equal(first.fromNumber, '+15037778888');
+  assert.equal(first.autoResolved, true);
+  // First attempt normalized formatted preferredFromNumber before sending
+  assert.equal(calls[0].body.from, '+18333130053');
+
+  // Bulk SMS follow-up uses cached resolved sender in a single request
+  const beforeCount = calls.length;
+  const second = await sendTelnyxSmsWithAutoDiscovery({
+    apiKey: 'KEY_TEST_10004_RECOVERY',
+    to: '+17136416739',
+    text: 'Bulk follow-up message',
+    preferredFromNumber: '(833) 313-0053',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.fromNumber, '+15037778888');
+  assert.equal(calls.length - beforeCount, 1);
+});
+
+test('Telnyx 422 error 10004 recovers via messaging profile number pool when no single phone number works', async () => {
+  clearTelnyxSmsSenderCache();
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+    if (url === 'https://api.telnyx.com/v2/messages') {
+      if (!body?.from && body?.messaging_profile_id === 'prof_pool_123') {
+        return jsonResponse(200, {
+          data: { id: 'msg_pool_ok', from: { phone_number: '+15039991234' } },
+        });
+      }
+      return jsonResponse(422, {
+        errors: [
+          {
+            code: '10004',
+            title: 'Missing required parameter',
+            detail: 'Invalid source number.',
+          },
+        ],
+      });
+    }
+
+    if (url.startsWith('https://api.telnyx.com/v2/phone_numbers')) {
+      return jsonResponse(200, { data: [] });
+    }
+
+    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles/') && url.endsWith('/phone_numbers?page[size]=50')) {
+      return jsonResponse(200, { data: [] });
+    }
+
+    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles')) {
+      return jsonResponse(200, {
+        data: [{ id: 'prof_pool_123', name: 'Pool Profile', enabled: true }],
+      });
+    }
+
+    return jsonResponse(404, { errors: [{ detail: 'Not found' }] });
+  }) as typeof fetch;
+
+  const res = await sendTelnyxSmsWithAutoDiscovery({
+    apiKey: 'KEY_TEST_NUMBER_POOL',
+    to: '+17136416738',
+    text: 'Testing profile number pool fallback',
+    preferredFromNumber: '+18333130053',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.providerMessageId, 'msg_pool_ok');
+  assert.equal(res.fromNumber, '+15039991234');
+  assert.equal(res.messagingProfileId, 'prof_pool_123');
+});
+
+test('getAuthoritativeFromNumber normalizes formatted env numbers and rejects invalid/malformed strings', async () => {
+  const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
+  const prev = process.env.TELNYX_FROM_NUMBER;
+  try {
+    process.env.TELNYX_FROM_NUMBER = '"(405) 285-3816"';
+    assert.equal(getAuthoritativeFromNumber(), '+14052853816');
+
+    process.env.TELNYX_FROM_NUMBER = 'invalid-sender';
+    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
+  } finally {
+    if (prev === undefined) delete process.env.TELNYX_FROM_NUMBER;
+    else process.env.TELNYX_FROM_NUMBER = prev;
+  }
+});

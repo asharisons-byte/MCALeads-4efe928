@@ -61,14 +61,40 @@ function getEnv(key: string): string | undefined {
   return undefined;
 }
 
+function stripWrappingQuotes(value: string): string {
+  return value.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
+
+export function normalizeTelnyxPhoneE164(raw?: string): string | null {
+  if (!raw) return null;
+  const cleaned = stripWrappingQuotes(raw);
+  if (!cleaned) return null;
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  if (cleaned.startsWith('+') && digits.length >= 8 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+function isPlaceholderPhone(raw: string, normalized: string | null): boolean {
+  if (PLACEHOLDER_NUMBERS.includes(raw as any)) return true;
+  if (normalized && PLACEHOLDER_NUMBERS.includes(normalized as any)) return true;
+  const digits = (normalized || raw).replace(/\D/g, '');
+  return digits.endsWith('5550199') || digits === '15035550199' || digits === '5035550199';
+}
+
 /**
  * Resolves the active Telnyx Caller ID / SMS From Number.
- * Honors explicit real env overrides while discarding fake 555 placeholder numbers.
+ * Normalizes formatted numbers to E.164 while discarding fake 555 placeholders or invalid values.
  */
 export function getAuthoritativeFromNumber(): string {
   const envVal = getEnv('TELNYX_FROM_NUMBER') || getEnv('VITE_TELNYX_FROM_NUMBER');
-  if (envVal && !PLACEHOLDER_NUMBERS.includes(envVal.trim() as any)) {
-    return envVal.trim();
+  if (envVal) {
+    const cleaned = stripWrappingQuotes(envVal);
+    const normalized = normalizeTelnyxPhoneE164(cleaned);
+    if (normalized && !isPlaceholderPhone(cleaned, normalized)) {
+      return normalized;
+    }
   }
   return TELNYX_CONSTANTS.FROM_NUMBER;
 }
@@ -79,8 +105,11 @@ export function getAuthoritativeFromNumber(): string {
  */
 export function getAuthoritativeConnectionId(): string {
   const envVal = getEnv('TELNYX_CONNECTION_ID');
-  if (envVal && !DEPRECATED_TELNYX.OLD_CONNECTIONS.includes(envVal.trim() as any)) {
-    return envVal.trim();
+  if (envVal) {
+    const cleaned = stripWrappingQuotes(envVal);
+    if (cleaned && !DEPRECATED_TELNYX.OLD_CONNECTIONS.includes(cleaned as any)) {
+      return cleaned;
+    }
   }
   return TELNYX_CONSTANTS.SIP_CONNECTION_ID;
 }
@@ -91,8 +120,11 @@ export function getAuthoritativeConnectionId(): string {
  */
 export function getAuthoritativeSipUsername(): string {
   const envVal = getEnv('TELNYX_SIP_USERNAME') || getEnv('TELNYX_WEBRTC_SIP_USERNAME');
-  if (envVal && !DEPRECATED_TELNYX.OLD_SIP_USERNAMES.includes(envVal.trim() as any)) {
-    return envVal.trim();
+  if (envVal) {
+    const cleaned = stripWrappingQuotes(envVal);
+    if (cleaned && !DEPRECATED_TELNYX.OLD_SIP_USERNAMES.includes(cleaned as any)) {
+      return cleaned;
+    }
   }
   return TELNYX_CONSTANTS.SIP_USERNAME;
 }
@@ -102,7 +134,8 @@ export function getAuthoritativeSipUsername(): string {
  */
 export function getAuthoritativeMessagingProfileId(): string {
   const envVal = getEnv('TELNYX_MESSAGING_PROFILE_ID');
-  return envVal && envVal.trim() ? envVal.trim() : TELNYX_CONSTANTS.MESSAGING_PROFILE_ID;
+  const cleaned = envVal ? stripWrappingQuotes(envVal) : '';
+  return cleaned || TELNYX_CONSTANTS.MESSAGING_PROFILE_ID;
 }
 
 /**
