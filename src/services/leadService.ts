@@ -119,11 +119,44 @@ export async function markLeadContacted(
 // Constants for localStorage keys (fallback only)
 const ACTIVITIES_KEY = 'mca_leads_activities';
 const IMPORT_HISTORY_KEY = 'mca_leads_import_history';
+const MAX_LOCAL_ACTIVITIES = 250;
+const MAX_LOCAL_IMPORT_HISTORY = 50;
+
+function writeLocalStorageArrayCapped(key: string, items: any[], maxItems: number): void {
+  if (typeof localStorage === 'undefined') return;
+  let candidate = items.slice(0, maxItems);
+  while (candidate.length >= 0) {
+    try {
+      localStorage.setItem(key, JSON.stringify(candidate));
+      return;
+    } catch (e: any) {
+      if (candidate.length <= 1) {
+        try {
+          localStorage.setItem(key, '[]');
+        } catch {}
+        console.warn(`Failed to write ${key} within localStorage quota`, e);
+        return;
+      }
+      candidate = candidate.slice(0, Math.floor(candidate.length / 2));
+    }
+  }
+}
 
 // Cloud SQL Database Synchronization State
 let isDbSyncing = false;
 let lastDbSyncTime: string | null = null;
 let dbSyncStatus: 'connected' | 'syncing' | 'offline' = 'connected';
+let inFlightGetLeadsPromise: Promise<Lead[]> | null = null;
+let lastLeadsFetchError: string | null = null;
+let lastLeadUpdateError: string | null = null;
+
+export function getLastLeadsFetchError(): string | null {
+  return lastLeadsFetchError;
+}
+
+export function getLastLeadUpdateError(): string | null {
+  return lastLeadUpdateError;
+}
 
 export function getDatabaseSyncStatus() {
   return {
@@ -198,29 +231,47 @@ export async function syncWithDatabase(): Promise<Lead[]> {
   return [];
 }
 
-// Get all leads from Neon database
+// Get all leads from Neon database (deduplicated across concurrent callers)
 export async function getLeads(): Promise<Lead[]> {
-  try {
-    const token = await getAuthToken();
-    const headers: Record<string, string> = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    console.log('Fetching leads from /api/leads...');
-    const res = await fetch('/api/leads', { headers });
-    console.log('Fetch response status:', res.status, 'ok:', res.ok);
-    if (res.ok) {
-      const data = await res.json();
-      if (data && Array.isArray(data.leads)) {
-        return data.leads.map((l: any) => mapDbLeadToModel(l));
-      }
-      console.error('Fetch success but unexpected data format:', data);
-    } else {
-      const errorText = await res.text();
-      console.error('Fetch failed with status:', res.status, errorText);
-    }
-  } catch (err) {
-    console.error('Error fetching leads:', err);
+  if (inFlightGetLeadsPromise) {
+    return await inFlightGetLeadsPromise;
   }
-  return [];
+
+  inFlightGetLeadsPromise = (async () => {
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const res = await fetch('/api/leads', { headers });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.leads)) {
+          lastLeadsFetchError = null;
+          dbSyncStatus = 'connected';
+          lastDbSyncTime = new Date().toISOString();
+          return data.leads.map((l: any) => mapDbLeadToModel(l));
+        }
+        lastLeadsFetchError = 'Unexpected /api/leads response format';
+        console.error('Fetch success but unexpected data format:', data);
+      } else {
+        const errorText = await res.text().catch(() => '');
+        lastLeadsFetchError = `Failed to load leads (HTTP ${res.status})`;
+        dbSyncStatus = 'offline';
+        console.error('Fetch failed with status:', res.status, errorText);
+      }
+    } catch (err: any) {
+      lastLeadsFetchError = err?.message || 'Network error while fetching leads';
+      dbSyncStatus = 'offline';
+      console.error('Error fetching leads:', err);
+    }
+    return [];
+  })();
+
+  try {
+    return await inFlightGetLeadsPromise;
+  } finally {
+    inFlightGetLeadsPromise = null;
+  }
 }
 
 // Save leads to Neon database (bulk operation)
@@ -787,6 +838,7 @@ export async function updateLead(
     delete updates.pipeline_stage;
     if (Object.keys(updates).length === 0) return leadToValidate;
   }
+  lastLeadUpdateError = null;
   const token = await getAuthToken();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -799,6 +851,8 @@ export async function updateLead(
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
+    lastLeadUpdateError =
+      errorData?.error || errorData?.message || `Failed to update lead (HTTP ${res.status})`;
     console.error(`Failed to update lead ${leadId}:`, res.status, errorData);
     return null;
   }
@@ -1465,7 +1519,7 @@ export function getActivities(): ActivityEvent[] {
 export function addActivity(event: ActivityEvent): void {
   try {
     const current = getActivities();
-    // Prepend new activity; never delete or overwrite previous activities
+    // Prepend new activity while capping browser storage to avoid 5MB QuotaExceededError
     const updated = [
       {
         ...event,
@@ -1474,7 +1528,7 @@ export function addActivity(event: ActivityEvent): void {
       },
       ...current,
     ];
-    localStorage.setItem(ACTIVITIES_KEY, JSON.stringify(updated));
+    writeLocalStorageArrayCapped(ACTIVITIES_KEY, updated, MAX_LOCAL_ACTIVITIES);
   } catch (e) {
     console.error('Failed to add activity', e);
   }
@@ -1734,7 +1788,7 @@ export function addImportHistory(item: ImportHistoryItem): void {
   try {
     const current = getImportHistory();
     const updated = [item, ...current];
-    localStorage.setItem(IMPORT_HISTORY_KEY, JSON.stringify(updated));
+    writeLocalStorageArrayCapped(IMPORT_HISTORY_KEY, updated, MAX_LOCAL_IMPORT_HISTORY);
   } catch (e) {
     console.error('Failed to save import history', e);
   }

@@ -3,7 +3,7 @@ import { Lead, SMSMessage } from '../types';
 import { SearchSuggestions } from './SearchSuggestions';
 import { ChevronDown, MessageSquare } from 'lucide-react';
 import {
-  getSMSMessages,
+  fetchUnreadSMSMessages,
   getCachedSMSMessages,
   markSingleSMSMessageAsRead,
   sortSMSMessages,
@@ -103,45 +103,55 @@ export const Header: React.FC<HeaderProps> = ({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [showSmsDropdown]);
 
-  // Poll for unread SMS and react immediately to SSE pushes and local read/cache updates
+  // Load lightweight unread SMS initially and sync via App.tsx's single unread poll + SSE pushes
   useEffect(() => {
     let cancelled = false;
 
-    async function loadUnread(forceSync = false) {
+    async function loadUnread() {
       try {
-        const all = await getSMSMessages(undefined, forceSync);
+        const unread = await fetchUnreadSMSMessages();
         if (!cancelled) {
-          setUnreadSms(filterUnreadInboundSms(all));
+          setUnreadSms(filterUnreadInboundSms(unread));
         }
       } catch {
         // Ignore transient fetch errors
       }
     }
 
-    loadUnread(false);
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden') {
-        loadUnread(false);
-      }
-    }, 10000);
+    loadUnread();
 
     const handleSseSms = () => {
-      loadUnread(true);
+      loadUnread();
+    };
+    const handleUnreadSync = (e: Event) => {
+      if (cancelled) return;
+      const detail = (e as CustomEvent)?.detail;
+      if (Array.isArray(detail?.unreadMessages)) {
+        setUnreadSms(filterUnreadInboundSms(detail.unreadMessages));
+      } else {
+        loadUnread();
+      }
     };
     const handleCacheSync = () => {
       if (!cancelled) {
-        setUnreadSms(filterUnreadInboundSms(getCachedSMSMessages()));
+        const cached = getCachedSMSMessages();
+        if (cached.length > 0) {
+          setUnreadSms(filterUnreadInboundSms(cached));
+        } else {
+          loadUnread();
+        }
       }
     };
 
     window.addEventListener('mca-new-sms', handleSseSms);
+    window.addEventListener('mca-unread-sms-sync', handleUnreadSync);
     window.addEventListener('sms-messages-updated', handleCacheSync);
     window.addEventListener('sms-unread-changed', handleCacheSync);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
       window.removeEventListener('mca-new-sms', handleSseSms);
+      window.removeEventListener('mca-unread-sms-sync', handleUnreadSync);
       window.removeEventListener('sms-messages-updated', handleCacheSync);
       window.removeEventListener('sms-unread-changed', handleCacheSync);
     };

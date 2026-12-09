@@ -154,6 +154,24 @@ export async function ensureLeadsYelpUrlColumn(): Promise<void> {
   if (!leadsYelpColumnInitPromise) {
     leadsYelpColumnInitPromise = (async () => {
       try {
+        const colRes: any = await db.execute(
+          sql.raw(`
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'leads'
+              AND column_name IN ('yelp_url', 'normalized_phone', 'normalized_domain', 'normalized_name_city');
+          `)
+        );
+        const existingCols = new Set((colRes?.rows || []).map((r: any) => String(r.column_name)));
+        if (
+          existingCols.has('yelp_url') &&
+          existingCols.has('normalized_phone') &&
+          existingCols.has('normalized_domain') &&
+          existingCols.has('normalized_name_city')
+        ) {
+          return;
+        }
         await db.execute(
           sql.raw(`
             ALTER TABLE "leads"
@@ -234,6 +252,29 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
     leadDedupProtectionInitPromise = (async () => {
       try {
         await ensureLeadsYelpUrlColumn();
+
+        const idxRes: any = await db.execute(
+          sql.raw(`
+            SELECT indexname
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND tablename = 'leads'
+              AND indexname IN (
+                'leads_unique_active_phone_idx',
+                'leads_unique_active_domain_idx',
+                'leads_normalized_name_city_idx'
+              );
+          `)
+        );
+        const existingIndexes = new Set((idxRes?.rows || []).map((r: any) => String(r.indexname)));
+        if (
+          existingIndexes.has('leads_unique_active_phone_idx') &&
+          existingIndexes.has('leads_unique_active_domain_idx') &&
+          existingIndexes.has('leads_normalized_name_city_idx')
+        ) {
+          return;
+        }
+
         await ensureLeadDedupBackupsTable();
 
         // Consolidate any pre-existing confirmed duplicates first with reversible backup
@@ -595,7 +636,7 @@ function reconcileInMemorySmsState(): SmsReconciliationResult {
 
 export async function reconcileDbContactedFromSms(force = false): Promise<SmsReconciliationResult> {
   const nowMs = Date.now();
-  if (!force && smsContactedReconcilePromise) {
+  if (smsContactedReconcilePromise) {
     return await smsContactedReconcilePromise;
   }
   if (!force && nowMs - lastSmsContactedReconcileAt < 30000) {
@@ -1320,7 +1361,6 @@ export async function getDbLeads(params: {
   if (isDbConfigured) {
     try {
       await ensureLeadDeduplicationProtection();
-      await reconcileDbContactedFromSms();
 
       const conditions = [];
       conditions.push(sql`${schema.leads.deletedAt} IS NULL`);
@@ -1374,7 +1414,7 @@ export async function getDbLeads(params: {
       
       const rows = await query
         .orderBy(desc(schema.leads.createdAt), desc(schema.leads.leadScore))
-        .limit(params.limit || 5000)
+        .limit(params.limit || 25000)
         .offset(params.offset || 0);
 
       return rows || [];
@@ -1386,7 +1426,6 @@ export async function getDbLeads(params: {
   }
 
   // Resilient In-Memory Fallback
-  await reconcileDbContactedFromSms();
   let filtered = inMemoryLeads.filter((l) => !l.deletedAt);
 
   if (params.search && params.search.trim()) {
@@ -1439,7 +1478,7 @@ export async function getDbLeads(params: {
   });
 
   const offset = params.offset || 0;
-  const limit = params.limit || 5000;
+  const limit = params.limit || 25000;
   return filtered.slice(offset, offset + limit);
 }
 
@@ -5666,12 +5705,18 @@ export interface LeadUnreadSmsSummary {
   latestAt: string;
 }
 
-export async function getDbUnreadSmsSummary(user: { id: number; role: string }): Promise<{
+export async function getDbUnreadSmsSummary(
+  user: { id: number; role: string },
+  options?: { includeMessages?: boolean; maxMessages?: number }
+): Promise<{
   unreadByLead: Record<string, LeadUnreadSmsSummary>;
   totalUnread: number;
+  unreadMessages?: any[];
 }> {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);
+  const includeMessages = Boolean(options?.includeMessages);
+  const maxMessages = Math.min(Math.max(Number(options?.maxMessages || 100), 1), 500);
 
   if (isDbConfigured && db) {
     try {
@@ -5699,7 +5744,15 @@ export async function getDbUnreadSmsSummary(user: { id: number; role: string }):
           smsId: schema.smsMessages.id,
           leadDbId: schema.leads.id,
           leadId: schema.leads.leadId,
+          businessName: schema.leads.businessName,
+          contactName: schema.leads.contactName,
+          phone: schema.smsMessages.phone,
           message: schema.smsMessages.message,
+          direction: schema.smsMessages.direction,
+          status: schema.smsMessages.status,
+          provider: schema.smsMessages.provider,
+          externalMessageId: schema.smsMessages.externalMessageId,
+          sentAt: schema.smsMessages.sentAt,
           createdAt: schema.smsMessages.createdAt,
         })
         .from(schema.smsMessages)
@@ -5718,6 +5771,7 @@ export async function getDbUnreadSmsSummary(user: { id: number; role: string }):
         );
 
       const unreadByLead: Record<string, LeadUnreadSmsSummary> = {};
+      const unreadMessages: any[] = [];
       let totalUnread = 0;
 
       for (const r of rows) {
@@ -5736,9 +5790,30 @@ export async function getDbUnreadSmsSummary(user: { id: number; role: string }):
         } else {
           existing.unreadCount += 1;
         }
+        if (includeMessages && unreadMessages.length < maxMessages) {
+          unreadMessages.push({
+            id: r.smsId,
+            leadDbId: r.leadDbId,
+            leadId: r.leadId,
+            businessName: r.businessName || undefined,
+            contactName: r.contactName || undefined,
+            phone: r.phone || '',
+            message: r.message || '',
+            direction: r.direction || 'Inbound',
+            status: r.status || 'RECEIVED',
+            provider: r.provider || 'Telnyx Inbound Webhook',
+            externalMessageId: r.externalMessageId || undefined,
+            sentAt: r.sentAt ? new Date(r.sentAt).toISOString() : ts,
+            createdAt: ts,
+            isRead: false,
+            readAt: null,
+          });
+        }
       }
 
-      return { unreadByLead, totalUnread };
+      return includeMessages
+        ? { unreadByLead, totalUnread, unreadMessages }
+        : { unreadByLead, totalUnread };
     } catch (error: any) {
       console.error('[Unread SMS] Summary query failed:', error?.message);
       throw error;
@@ -5747,6 +5822,7 @@ export async function getDbUnreadSmsSummary(user: { id: number; role: string }):
 
   // In-memory parity
   const unreadByLead: Record<string, LeadUnreadSmsSummary> = {};
+  const unreadMessages: any[] = [];
   let totalUnread = 0;
 
   for (const l of inMemoryLeads) {
@@ -5779,7 +5855,31 @@ export async function getDbUnreadSmsSummary(user: { id: number; role: string }):
       } else {
         unreadByLead[l.leadId].unreadCount += 1;
       }
+      if (includeMessages) {
+        unreadMessages.push({
+          id: m.id,
+          leadDbId: l.id,
+          leadId: l.leadId,
+          businessName: l.businessName || undefined,
+          contactName: l.contactName || undefined,
+          phone: m.phone || l.phone || '',
+          message: m.message || '',
+          direction: m.direction || 'Inbound',
+          status: m.status || 'RECEIVED',
+          provider: m.provider || 'Telnyx Inbound Webhook',
+          externalMessageId: m.externalMessageId || undefined,
+          sentAt: m.sentAt ? new Date(m.sentAt).toISOString() : ts,
+          createdAt: ts,
+          isRead: false,
+          readAt: null,
+        });
+      }
     }
+  }
+
+  if (includeMessages) {
+    unreadMessages.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return { unreadByLead, totalUnread, unreadMessages: unreadMessages.slice(0, maxMessages) };
   }
 
   return { unreadByLead, totalUnread };

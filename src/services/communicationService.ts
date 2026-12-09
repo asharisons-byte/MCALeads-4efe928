@@ -10,6 +10,26 @@ import {
 } from '../types';
 
 const COMMUNICATIONS_STORAGE_KEY = 'mca_communications_v1';
+const MAX_LOCAL_COMMUNICATIONS = 250;
+
+function writeCommunicationsCapped(items: Communication[]): void {
+  let candidate = items.slice(0, MAX_LOCAL_COMMUNICATIONS);
+  while (candidate.length >= 0) {
+    try {
+      localStorage.setItem(COMMUNICATIONS_STORAGE_KEY, JSON.stringify(candidate));
+      return;
+    } catch (e) {
+      if (candidate.length <= 1) {
+        try {
+          localStorage.setItem(COMMUNICATIONS_STORAGE_KEY, '[]');
+        } catch {}
+        console.error('Failed to save communication to storage', e);
+        return;
+      }
+      candidate = candidate.slice(0, Math.floor(candidate.length / 2));
+    }
+  }
+}
 
 /**
  * Retrieve all logged communications across all leads or for a specific lead.
@@ -59,11 +79,7 @@ export function saveCommunication(
   };
 
   const updated = [newComm, ...all];
-  try {
-    localStorage.setItem(COMMUNICATIONS_STORAGE_KEY, JSON.stringify(updated));
-  } catch (e) {
-    console.error('Failed to save communication to storage', e);
-  }
+  writeCommunicationsCapped(updated);
 
   return newComm;
 }

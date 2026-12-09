@@ -386,6 +386,7 @@ export function detectSMSPersonalizationLevel(lead: Lead): PersonalizationLevel 
 let lastSmsSync = 0;
 let lastSmsSyncIso: string | null = null;
 let smsSyncSeq = 0;
+let inFlightSmsSyncPromise: Promise<void> | null = null;
 const optimisticReadMsgIds = new Map<number, number>();
 const optimisticReadLeadKeys = new Map<string, number>();
 let optimisticReadAllUntil = 0;
@@ -616,6 +617,10 @@ function mapServerSmsRecord(r: any): SMSMessage {
  * Throttled so frequent callers don't spam the API.
  */
 async function syncSMSMessagesFromServer(force = false): Promise<void> {
+  if (inFlightSmsSyncPromise) {
+    return await inFlightSmsSyncPromise;
+  }
+
   const now = Date.now();
   if (!force && now - lastSmsSync < 6000) return;
 
@@ -624,13 +629,14 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
 
   lastSmsSync = now;
   const mySeq = ++smsSyncSeq;
-  try {
-    const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
-    const syncLimit = sinceParam ? 500 : 2000;
-    let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
-      cache: 'no-store',
-      headers: { Authorization: `Bearer ${token}` },
-    });
+  inFlightSmsSyncPromise = (async () => {
+    try {
+      const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
+      const syncLimit = sinceParam ? 500 : 2000;
+      let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${token}` },
+      });
     if (res.status === 404) {
       res = await fetch('/api/sms/inbound', {
         cache: 'no-store',
@@ -825,8 +831,15 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     } else {
       lastSmsSyncIso = computeNextSyncIso(serverRows);
     }
-  } catch (e) {
-    console.warn('Server SMS sync skipped', e);
+    } catch (e) {
+      console.warn('Server SMS sync skipped', e);
+    }
+  })();
+
+  try {
+    await inFlightSmsSyncPromise;
+  } finally {
+    inFlightSmsSyncPromise = null;
   }
 }
 
@@ -868,36 +881,53 @@ export async function reconcileSmsStatusOnServer(): Promise<{
   }
 }
 
-export async function fetchUnreadSMSSummary(): Promise<{
+export async function fetchUnreadSMSSummary(includeMessages = false): Promise<{
   unreadByLead: Record<string, LeadSMSUnreadInfo>;
   totalUnread: number;
+  unreadMessages?: SMSMessage[];
 }> {
   const token = await getAuthToken();
   if (!token) {
-    return { unreadByLead: {}, totalUnread: 0 };
+    return { unreadByLead: {}, totalUnread: 0, ...(includeMessages ? { unreadMessages: [] } : {}) };
   }
 
   try {
-    const res = await fetch('/api/sms/unread', {
+    const url = includeMessages ? '/api/sms/unread?includeMessages=true' : '/api/sms/unread';
+    const res = await fetch(url, {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) {
-      return { unreadByLead: {}, totalUnread: 0 };
+      return { unreadByLead: {}, totalUnread: 0, ...(includeMessages ? { unreadMessages: [] } : {}) };
     }
     const parsed = await parseJsonResponseSafe<any>(res, 'SMS unread summary');
     if (parsed.isHtml || !parsed.data) {
-      return { unreadByLead: {}, totalUnread: 0 };
+      return { unreadByLead: {}, totalUnread: 0, ...(includeMessages ? { unreadMessages: [] } : {}) };
     }
     const data = parsed.data;
+    const mappedMessages =
+      includeMessages && Array.isArray(data?.unreadMessages)
+        ? sortSMSMessages(
+            data.unreadMessages.map((r: any) => applyOptimisticReadOverride(mapServerSmsRecord(r))),
+            { prioritizeUnread: false }
+          )
+        : undefined;
     return {
       unreadByLead: (data?.unreadByLead && typeof data.unreadByLead === 'object' ? data.unreadByLead : {}) as Record<string, LeadSMSUnreadInfo>,
       totalUnread: Number(data?.totalUnread || 0),
+      ...(mappedMessages !== undefined ? { unreadMessages: mappedMessages } : {}),
     };
   } catch (e) {
     console.warn('Failed to fetch unread SMS summary', e);
-    return { unreadByLead: {}, totalUnread: 0 };
+    return { unreadByLead: {}, totalUnread: 0, ...(includeMessages ? { unreadMessages: [] } : {}) };
   }
+}
+
+export async function fetchUnreadSMSMessages(): Promise<SMSMessage[]> {
+  const res = await fetchUnreadSMSSummary(true);
+  return (res.unreadMessages || []).filter(
+    (m) => String(m.direction || '').toUpperCase() === 'INBOUND' && !m.read_at && !m.is_read
+  );
 }
 
 export function getCachedSMSMessages(leadId?: string): SMSMessage[] {
@@ -1416,7 +1446,127 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     if (p10.length >= 10) byPhoneLast10.set(p10, l);
   }
 
-  // Fetch existing server SMS to avoid redundant POSTs
+  interface RawLocalSmsCandidate {
+    lead: Lead;
+    phone: string;
+    message: string;
+    direction: 'Outbound' | 'Inbound';
+    status: string;
+    externalMessageId: string;
+    sentAt: string;
+    bucket: number;
+    p10: string;
+  }
+
+  const rawCandidates: RawLocalSmsCandidate[] = [];
+  const seenLocalKeys = new Set<string>();
+
+  const collectCandidate = (
+    leadRef: string | undefined,
+    phoneRef: string | undefined,
+    messageText: string,
+    direction: 'Outbound' | 'Inbound',
+    status: string,
+    extId: string,
+    tsIso: string
+  ) => {
+    const msg = String(messageText || '').trim();
+    if (!msg) return;
+    const p10 = normalizePhoneLast10(phoneRef);
+    const lead =
+      (leadRef ? byLeadId.get(String(leadRef)) || byDbId.get(String(leadRef)) : undefined) ||
+      (p10.length >= 10 ? byPhoneLast10.get(p10) : undefined);
+    if (!lead) return;
+
+    const tsMs = new Date(tsIso).getTime();
+    const bucket = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 120000) : 0;
+    const dirKey = direction.toLowerCase();
+    const localKey = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
+    if (seenLocalKeys.has(localKey)) return;
+    seenLocalKeys.add(localKey);
+
+    rawCandidates.push({
+      lead,
+      phone: phoneRef || lead.phone_e164 || lead.phone || '',
+      message: msg,
+      direction,
+      status,
+      externalMessageId: extId || `local-backfill-${lead.lead_id}-${tsMs || Date.now()}`,
+      sentAt: Number.isFinite(tsMs) && tsMs > 0 ? new Date(tsMs).toISOString() : new Date().toISOString(),
+      bucket,
+      p10,
+    });
+  };
+
+  // Source 1: in-memory SMS store (skip records that already came from server with db_id)
+  try {
+    const msgs: SMSMessage[] = [...inMemorySmsMessages];
+    for (const m of msgs) {
+      if (typeof m.db_id === 'number') continue;
+      collectCandidate(
+        m.lead_id,
+        m.phone_e164 || m.phone_number || m.raw_phone,
+        m.content,
+        m.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
+        m.status || (m.direction === 'INBOUND' ? 'RECEIVED' : 'SENT'),
+        m.provider_message_id || m.sms_id,
+        m.sent_at || m.received_at || m.created_at
+      );
+    }
+  } catch {
+    // ignore storage parse failure
+  }
+
+  // Source 2: mca_communications_v1
+  try {
+    const comms = getCommunications();
+    for (const c of comms) {
+      if (c.channel !== 'SMS') continue;
+      collectCandidate(
+        c.lead_id,
+        c.metadata?.phone_e164 || c.metadata?.phone_number,
+        c.content,
+        c.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
+        String(c.status || '').toUpperCase() === 'FAILED'
+          ? 'FAILED'
+          : c.direction === 'INBOUND'
+          ? 'RECEIVED'
+          : 'SENT',
+        c.metadata?.provider_message_id || c.metadata?.sms_id || c.communication_id,
+        c.timestamp
+      );
+    }
+  } catch {
+    // ignore comms read failure
+  }
+
+  // Source 3: mca_leads_activities (sms_sent)
+  try {
+    const acts = getActivities();
+    for (const a of acts) {
+      const t = a.activity_type || a.type;
+      if (t !== 'sms_sent' && t !== 'sms_received') continue;
+      const st = String((a.metadata as any)?.status || '').toUpperCase() || (t === 'sms_received' ? 'RECEIVED' : 'SENT');
+      collectCandidate(
+        a.lead_id,
+        (a.metadata as any)?.phone_e164 || (a.metadata as any)?.phone_number,
+        a.description,
+        t === 'sms_received' ? 'Inbound' : 'Outbound',
+        st,
+        (a.metadata as any)?.provider_message_id || (a.metadata as any)?.sms_id || a.id,
+        a.timestamp
+      );
+    }
+  } catch {
+    // ignore activity read failure
+  }
+
+  // Fast exit: avoid downloading 5,000 SMS rows when there are no local candidates to backfill
+  if (rawCandidates.length === 0) {
+    return { uploadedCount: 0, correctedLeads: 0 };
+  }
+
+  // Fetch existing server SMS only when local candidates exist
   const serverExtIds = new Set<string>();
   const serverBuckets = new Set<string>();
   try {
@@ -1443,123 +1593,16 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     return { uploadedCount: 0, correctedLeads: 0 };
   }
 
-  interface LocalSmsCandidate {
-    lead: Lead;
-    phone: string;
-    message: string;
-    direction: 'Outbound' | 'Inbound';
-    status: string;
-    externalMessageId: string;
-    sentAt: string;
-  }
-
-  const candidates: LocalSmsCandidate[] = [];
-  const seenLocalKeys = new Set<string>();
-
-  const pushCandidate = (
-    leadRef: string | undefined,
-    phoneRef: string | undefined,
-    messageText: string,
-    direction: 'Outbound' | 'Inbound',
-    status: string,
-    extId: string,
-    tsIso: string
-  ) => {
-    const msg = String(messageText || '').trim();
-    if (!msg) return;
-    const p10 = normalizePhoneLast10(phoneRef);
-    const lead =
-      (leadRef ? byLeadId.get(String(leadRef)) || byDbId.get(String(leadRef)) : undefined) ||
-      (p10.length >= 10 ? byPhoneLast10.get(p10) : undefined);
-    if (!lead) return;
-
-    const tsMs = new Date(tsIso).getTime();
-    const bucket = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 120000) : 0;
-    const dirKey = direction.toLowerCase();
-    const localKey = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
-    if (seenLocalKeys.has(localKey)) return;
-    seenLocalKeys.add(localKey);
-
-    if (extId && serverExtIds.has(extId)) return;
-    const serverLeadBucket = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
-    const serverPhoneBucket = p10 ? `${p10}:${dirKey}:${bucket}:${msg}` : '';
+  const candidates = rawCandidates.filter((item) => {
+    if (item.externalMessageId && serverExtIds.has(item.externalMessageId)) return false;
+    const dirKey = item.direction.toLowerCase();
+    const serverLeadBucket = `${item.lead.lead_id}:${dirKey}:${item.bucket}:${item.message}`;
+    const serverPhoneBucket = item.p10 ? `${item.p10}:${dirKey}:${item.bucket}:${item.message}` : '';
     if (serverBuckets.has(serverLeadBucket) || (serverPhoneBucket && serverBuckets.has(serverPhoneBucket))) {
-      return;
+      return false;
     }
-
-    candidates.push({
-      lead,
-      phone: phoneRef || lead.phone_e164 || lead.phone || '',
-      message: msg,
-      direction,
-      status,
-      externalMessageId: extId || `local-backfill-${lead.lead_id}-${tsMs || Date.now()}`,
-      sentAt: Number.isFinite(tsMs) && tsMs > 0 ? new Date(tsMs).toISOString() : new Date().toISOString(),
-    });
-  };
-
-  // Source 1: in-memory SMS store (skip records that already came from server with db_id)
-  try {
-    const msgs: SMSMessage[] = [...inMemorySmsMessages];
-    for (const m of msgs) {
-      if (typeof m.db_id === 'number') continue;
-      pushCandidate(
-        m.lead_id,
-        m.phone_e164 || m.phone_number || m.raw_phone,
-        m.content,
-        m.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
-        m.status || (m.direction === 'INBOUND' ? 'RECEIVED' : 'SENT'),
-        m.provider_message_id || m.sms_id,
-        m.sent_at || m.received_at || m.created_at
-      );
-    }
-  } catch {
-    // ignore storage parse failure
-  }
-
-  // Source 2: mca_communications_v1
-  try {
-    const comms = getCommunications();
-    for (const c of comms) {
-      if (c.channel !== 'SMS') continue;
-      pushCandidate(
-        c.lead_id,
-        c.metadata?.phone_e164 || c.metadata?.phone_number,
-        c.content,
-        c.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
-        String(c.status || '').toUpperCase() === 'FAILED'
-          ? 'FAILED'
-          : c.direction === 'INBOUND'
-          ? 'RECEIVED'
-          : 'SENT',
-        c.metadata?.provider_message_id || c.metadata?.sms_id || c.communication_id,
-        c.timestamp
-      );
-    }
-  } catch {
-    // ignore comms read failure
-  }
-
-  // Source 3: mca_leads_activities (sms_sent)
-  try {
-    const acts = getActivities();
-    for (const a of acts) {
-      const t = a.activity_type || a.type;
-      if (t !== 'sms_sent' && t !== 'sms_received') continue;
-      const st = String((a.metadata as any)?.status || '').toUpperCase() || (t === 'sms_received' ? 'RECEIVED' : 'SENT');
-      pushCandidate(
-        a.lead_id,
-        (a.metadata as any)?.phone_e164 || (a.metadata as any)?.phone_number,
-        a.description,
-        t === 'sms_received' ? 'Inbound' : 'Outbound',
-        st,
-        (a.metadata as any)?.provider_message_id || (a.metadata as any)?.sms_id || a.id,
-        a.timestamp
-      );
-    }
-  } catch {
-    // ignore activity read failure
-  }
+    return true;
+  });
 
   let uploadedCount = 0;
   for (const item of candidates) {

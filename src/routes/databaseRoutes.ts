@@ -154,10 +154,13 @@ router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) =
       });
     }
 
-    const summary = await getDbUnreadSmsSummary(dbUser);
+    const includeMessages =
+      req.query.includeMessages === 'true' || req.query.includeMessages === '1';
+    const summary = await getDbUnreadSmsSummary(dbUser, { includeMessages });
     return res.json({
       unreadByLead: summary.unreadByLead,
       totalUnread: summary.totalUnread,
+      ...(includeMessages ? { unreadMessages: summary.unreadMessages || [] } : {}),
       userId: dbUser.id,
     });
   } catch (err: any) {
@@ -439,7 +442,8 @@ router.post('/sms/reconcile', requireAuth, async (req: AuthRequest, res: Respons
       return res.status(403).json({ error: 'Forbidden: User account is suspended' });
     }
 
-    const report = await reconcileDbContactedFromSms(true);
+    const force = req.body?.force === true;
+    const report = await reconcileDbContactedFromSms(force);
     return res.json({ success: true, ...report });
   } catch (err: any) {
     console.error('POST /api/sms/reconcile error:', err);

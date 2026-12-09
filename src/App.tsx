@@ -57,6 +57,8 @@ import { getFollowUpTasks } from './services/callIntelligenceService';
 import { getAIApprovals, recalculateAndUpdateLeadScore } from './services/aiWorkforceService';
 import {
   getLeads,
+  getLastLeadsFetchError,
+  getLastLeadUpdateError,
   clearAllLeads,
   addLead,
   updateLead,
@@ -123,7 +125,10 @@ export function App() {
   const [targetSmsThread, setTargetSmsThread] = useState<{ lead: Lead; nonce: number } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
+  const leadsRef = useRef<Lead[]>(leads);
+  leadsRef.current = leads;
   const optimisticContactedRef = useRef<
     Map<
       string,
@@ -422,7 +427,7 @@ export function App() {
       stageRefreshTimerRef.current = null;
       const seq = ++stageRefreshSeqRef.current;
       const fresh = await getLeads();
-      if (seq !== stageRefreshSeqRef.current || fresh.length === 0) return;
+      if (seq !== stageRefreshSeqRef.current || getLastLeadsFetchError() || fresh.length === 0) return;
       const merged = mergeOptimisticContacted(fresh);
       setLeads(merged);
       setSelectedLead((prev) =>
@@ -434,7 +439,7 @@ export function App() {
             ) || prev
           : prev
       );
-    }, 250);
+    }, 1500);
   }, [mergeOptimisticContacted]);
 
   // Outreach (SMS / email / call) can auto-advance a lead New Lead -> Contacted in the DB;
@@ -610,32 +615,42 @@ export function App() {
     async function initData() {
       const loadedLeads = await getLeads();
       if (!active) return;
-      setLeads(mergeOptimisticContacted(loadedLeads));
+      const fetchErr = getLastLeadsFetchError();
+      if (fetchErr) {
+        setSyncNotice(fetchErr);
+      } else {
+        setSyncNotice(null);
+        setLeads(mergeOptimisticContacted(loadedLeads));
+      }
       const loadedActivities = getActivities();
       setActivities(loadedActivities);
 
-      // Upload any historical browser-only SMS to Neon first, then run global server reconciliation
+      // Upload any historical browser-only SMS to Neon first (0 requests when local store is empty),
+      // then run server reconciliation if needed
       await backfillLocalSmsToServer(loadedLeads).catch(() => null);
-      await reconcileSmsStatusOnServer().catch(() => null);
+      const reconcileRes = await reconcileSmsStatusOnServer().catch(() => null);
 
-      const messages = await getSMSMessages(undefined, true);
+      const messages = await getSMSMessages(undefined, false);
       if (!active) return;
       setSmsCount(messages.length);
 
-      const dbLeads = await syncWithDatabase();
-      if (!active) return;
-      if (dbLeads && dbLeads.length > 0) {
-        const merged = mergeOptimisticContacted(dbLeads);
-        setLeads(merged);
-        setSelectedLead((prev) =>
-          prev
-            ? merged.find(
-                (l) =>
-                  l.lead_id === prev.lead_id ||
-                  (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
-              ) || prev
-            : prev
-        );
+      // Only re-fetch /api/leads if reconciliation actually corrected stage statuses on the server
+      if (reconcileRes && reconcileRes.correctedLeads > 0) {
+        const refreshed = await getLeads();
+        if (!active) return;
+        if (!getLastLeadsFetchError() && refreshed.length > 0) {
+          const merged = mergeOptimisticContacted(refreshed);
+          setLeads(merged);
+          setSelectedLead((prev) =>
+            prev
+              ? merged.find(
+                  (l) =>
+                    l.lead_id === prev.lead_id ||
+                    (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+                ) || prev
+              : prev
+          );
+        }
       }
       initSyncedRef.current = true;
 
@@ -659,9 +674,17 @@ export function App() {
       return;
     }
     try {
-      const { unreadByLead } = await fetchUnreadSMSSummary();
+      const { unreadByLead, unreadMessages } = await fetchUnreadSMSSummary(true);
       const safeMap = unreadByLead || {};
       setUnreadSmsByLead(safeMap);
+
+      if (typeof window !== 'undefined' && Array.isArray(unreadMessages)) {
+        window.dispatchEvent(
+          new CustomEvent('mca-unread-sms-sync', {
+            detail: { unreadMessages },
+          })
+        );
+      }
 
       const nextSig = Object.keys(safeMap)
         .sort()
@@ -670,23 +693,42 @@ export function App() {
       const prevSig = lastUnreadSigRef.current;
       lastUnreadSigRef.current = nextSig;
 
-      // Whenever unread SMS state changes (e.g., new live inbound reply arrived), immediately sync messages and leads
+      // Whenever unread SMS state changes (e.g., new live inbound reply arrived), incrementally sync messages
+      // and only refresh leads if an unread lead is new or still shows New Lead locally
       if (prevSig !== null && prevSig !== nextSig) {
-        const syncedMsgs = await getSMSMessages(undefined, true);
+        const syncedMsgs = await getSMSMessages(undefined, false);
         setSmsCount(syncedMsgs.length);
-        const freshLeads = await getLeads();
-        if (freshLeads.length > 0) {
-          const merged = mergeOptimisticContacted(freshLeads);
-          setLeads(merged);
-          setSelectedLead((prev) =>
-            prev
-              ? merged.find(
-                  (l) =>
-                    l.lead_id === prev.lead_id ||
-                    (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
-                ) || prev
-              : prev
+
+        const currentLeads = leadsRef.current;
+        const needsLeadRefresh = Object.keys(safeMap).some((unreadLeadId) => {
+          const found = currentLeads.find(
+            (l) =>
+              String(l.lead_id) === unreadLeadId ||
+              (l.id !== undefined && String(l.id) === String(safeMap[unreadLeadId]?.leadDbId))
           );
+          if (!found) return true;
+          const stageNorm = String(found.pipeline_stage || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[-_\s]+/g, ' ');
+          return !stageNorm || stageNorm === 'new lead' || stageNorm === 'new' || stageNorm === 'new leads';
+        });
+
+        if (needsLeadRefresh) {
+          const freshLeads = await getLeads();
+          if (!getLastLeadsFetchError() && freshLeads.length > 0) {
+            const merged = mergeOptimisticContacted(freshLeads);
+            setLeads(merged);
+            setSelectedLead((prev) =>
+              prev
+                ? merged.find(
+                    (l) =>
+                      l.lead_id === prev.lead_id ||
+                      (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
+                  ) || prev
+                : prev
+            );
+          }
         }
       }
     } catch (e) {
@@ -987,25 +1029,32 @@ export function App() {
         }
         setActivities(getActivities()); // Optional: Refresh activities if needed
       } else {
-        // 4. On failure, revert state from source of truth
-        console.warn(`Lead update for ${leadId} failed (returned null) - re-syncing...`);
+        // 4. On failure, surface why and revert safely without wiping leads on a failed fetch
+        const errMsg = getLastLeadUpdateError() || 'Failed to save lead update. Please try again.';
+        console.warn(`Lead update for ${leadId} failed (returned null): ${errMsg}`);
+        setSyncNotice(errMsg);
         const freshLeads = await getLeads();
+        if (!getLastLeadsFetchError() && freshLeads.length > 0) {
+          setLeads(freshLeads);
+          if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
+            setSelectedLead(
+              freshLeads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) || null
+            );
+          }
+        }
+      }
+    } catch (error: any) {
+      // 4. On failure, surface error and revert safely
+      console.error(`Update failed for ${leadId}, reverting...`, error);
+      setSyncNotice(error?.message || getLastLeadUpdateError() || 'Failed to save lead update.');
+      const freshLeads = await getLeads();
+      if (!getLastLeadsFetchError() && freshLeads.length > 0) {
         setLeads(freshLeads);
         if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
           setSelectedLead(
             freshLeads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) || null
           );
         }
-      }
-    } catch (error) {
-      // 4. On failure, revert state
-      console.error(`Update failed for ${leadId}, reverting...`, error);
-      const freshLeads = await getLeads();
-      setLeads(freshLeads);
-      if (selectedLead && (selectedLead.lead_id === leadId || String(selectedLead.id) === String(leadId))) {
-        setSelectedLead(
-          freshLeads.find((l) => l.lead_id === leadId || String(l.id) === String(leadId)) || null
-        );
       }
     }
   };
@@ -1549,6 +1598,18 @@ export function App() {
 
         {/* View Routing */}
         <main className="hud-main-content flex-1 flex flex-col overflow-y-auto min-h-0">
+          {syncNotice && (
+            <div className="mx-5 mt-3 px-4 py-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
+              <span>{syncNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSyncNotice(null)}
+                className="text-amber-300 hover:text-white font-semibold px-2 py-0.5 rounded"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {selectedLead ? (
             <LeadDetail
               key={selectedLead.lead_id}
