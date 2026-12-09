@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express, { Request, Response } from 'express';
 import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
@@ -56,6 +57,10 @@ import {
   getDbLeadSmsHistory,
   reconcileDbContactedFromSms,
   getDbSmsDiagnostics,
+  getNoReplySmsArchiveSummary,
+  archiveNoReplySmsLeads,
+  updateDbNoReplySmsArchiveSettings,
+  runAutoArchiveNoReplySmsIfDue,
 } from '../db/repository.js';
 import {
   getSmsConversationAnalyzerOverview,
@@ -451,6 +456,176 @@ router.post('/sms/reconcile', requireAuth, async (req: AuthRequest, res: Respons
   }
 });
 
+// ── No-Reply SMS Auto-Archive Automation ───────────────────────────────
+router.get('/sms/no-reply-archive/preview', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
+    }
+
+    const summary = await getNoReplySmsArchiveSummary(dbUser);
+    return res.json({ success: true, ...summary });
+  } catch (err: any) {
+    console.error('GET /api/sms/no-reply-archive/preview error:', err);
+    return res.status(500).json({ error: 'Failed to preview no-reply SMS archive candidates' });
+  }
+});
+
+router.post('/sms/no-reply-archive/run', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
+    }
+
+    const rawMinAge = req.body?.minAgeDays;
+    let minAgeDays = 0;
+    if (rawMinAge !== undefined && rawMinAge !== null) {
+      const parsed = Number(rawMinAge);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 90) {
+        return res.status(400).json({ error: 'minAgeDays must be an integer between 0 and 90' });
+      }
+      minAgeDays = parsed;
+    }
+
+    if (req.body?.dryRun !== undefined && typeof req.body.dryRun !== 'boolean') {
+      return res.status(400).json({ error: 'dryRun must be a boolean' });
+    }
+    const dryRun = req.body?.dryRun === true;
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 240)
+        : undefined;
+
+    const result = await archiveNoReplySmsLeads({
+      minAgeDays,
+      dryRun,
+      dbUser,
+      changedBy: dbUser.displayName || dbUser.email || 'Agency User',
+      changeSource: 'User',
+      reason,
+    });
+
+    const summary = await getNoReplySmsArchiveSummary(dbUser);
+    return res.json({
+      success: true,
+      ...result,
+      summary,
+    });
+  } catch (err: any) {
+    console.error('POST /api/sms/no-reply-archive/run error:', err);
+    return res.status(500).json({ error: 'Failed to archive no-reply SMS leads' });
+  }
+});
+
+function canManageAutoArchiveRole(rawRole?: string | null): boolean {
+  const roleStr = String(rawRole || '').trim();
+  const canonicalRole = normalizeAppRole(roleStr) || roleStr.toUpperCase().replace(/\s+/g, '_');
+  return ['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'DIRECTOR', 'ADMIN', 'MANAGER'].includes(
+    canonicalRole.toUpperCase()
+  );
+}
+
+function verifyCronSecretBearer(authHeader: string, cronSecret?: string): boolean {
+  if (!cronSecret || !cronSecret.trim()) return false;
+  const expected = `Bearer ${cronSecret}`;
+  const a = Buffer.from(authHeader, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+router.put('/sms/no-reply-archive/settings', requireAuth, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser || dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
+    }
+
+    if (!canManageAutoArchiveRole(dbUser.role as string)) {
+      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to update auto-archive settings' });
+    }
+
+    const { enabled, afterDays, applyNow } = req.body || {};
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled must be a boolean' });
+    }
+    if (afterDays !== undefined) {
+      const parsedDays = Number(afterDays);
+      if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 30) {
+        return res.status(400).json({ error: 'afterDays must be an integer between 1 and 30' });
+      }
+    }
+
+    const settings = await updateDbNoReplySmsArchiveSettings({
+      enabled: typeof enabled === 'boolean' ? enabled : undefined,
+      afterDays: afterDays !== undefined ? Number(afterDays) : undefined,
+      updatedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+    });
+
+    let autoSweepResult = null;
+    if (settings.enabled && applyNow !== false) {
+      autoSweepResult = await runAutoArchiveNoReplySmsIfDue({ force: true });
+    }
+
+    const summary = await getNoReplySmsArchiveSummary(dbUser);
+    return res.json({
+      success: true,
+      settings: summary.settings,
+      autoArchivedCount: autoSweepResult?.archivedCount || 0,
+      archivedIds: autoSweepResult?.archivedIds || [],
+      summary,
+    });
+  } catch (err: any) {
+    console.error('PUT /api/sms/no-reply-archive/settings error:', err);
+    return res.status(500).json({ error: 'Failed to update no-reply SMS auto-archive settings' });
+  }
+});
+
+router.get('/cron/auto-archive-sms', async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    const cronSecret = process.env.CRON_SECRET;
+    const authHeader = req.headers.authorization || '';
+    const matchesCronSecret = verifyCronSecretBearer(authHeader, cronSecret);
+
+    if (!matchesCronSecret) {
+      const authUser = await resolveOptionalAuthUser(req);
+      if (!authUser?.uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing authentication' });
+      }
+      const dbUser = await resolveDbUserByAuth(authUser);
+      if (!dbUser || dbUser.status === 'suspended' || !canManageAutoArchiveRole(dbUser.role as string)) {
+        return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
+      }
+    }
+
+    const result = await runAutoArchiveNoReplySmsIfDue({ force: true });
+    return res.json({
+      success: true,
+      archivedCount: result?.archivedCount || 0,
+      archivedIds: result?.archivedIds || [],
+      ranAt: result?.ranAt || new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('GET /api/cron/auto-archive-sms error:', err);
+    return res.status(500).json({ error: 'Failed to execute auto-archive cron sweep' });
+  }
+});
+
 // ── Sophia AI Analyzer – SMS Swarm Inbox Intelligence ──────────────────
 router.get('/sms/analyzer/summary', requireAuth, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
@@ -760,6 +935,10 @@ router.get('/leads', async (req: Request, res: Response) => {
       if (userRows[0]) {
         assignedUserIdFilter = userRows[0].id;
       }
+    }
+
+    if (!process.env.NODE_TEST_CONTEXT) {
+      await runAutoArchiveNoReplySmsIfDue().catch(() => null);
     }
 
     const leads = await getDbLeads({

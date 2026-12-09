@@ -881,6 +881,129 @@ export async function reconcileSmsStatusOnServer(): Promise<{
   }
 }
 
+export interface NoReplySmsArchiveSettings {
+  enabled: boolean;
+  afterDays: number;
+  lastAutoRunAt: string | null;
+  lastAutoArchivedCount: number;
+}
+
+export interface NoReplySmsArchiveCandidate {
+  id: number;
+  leadId: string;
+  businessName: string;
+  phone: string;
+  leadStatus: string;
+  firstOutboundAt: string;
+  daysSinceFirstOutbound: number;
+}
+
+export interface NoReplySmsArchiveSummary {
+  settings: NoReplySmsArchiveSettings;
+  allNoReplyCount: number;
+  autoEligibleCount: number;
+  allCandidates: NoReplySmsArchiveCandidate[];
+  autoEligibleCandidates: NoReplySmsArchiveCandidate[];
+}
+
+export interface NoReplySmsArchiveRunResult {
+  success: boolean;
+  dryRun: boolean;
+  minAgeDays: number;
+  archivedCount: number;
+  eligibleCount: number;
+  archivedIds: string[];
+  candidates: NoReplySmsArchiveCandidate[];
+  ranAt: string;
+  summary?: NoReplySmsArchiveSummary;
+}
+
+export async function fetchNoReplySmsArchiveSummary(): Promise<NoReplySmsArchiveSummary | null> {
+  const token = await getAuthToken();
+  if (!token) return null;
+
+  const res = await fetch('/api/sms/no-reply-archive/preview', {
+    cache: 'no-store',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const parsed = await parseJsonResponseSafe<any>(res, 'No-reply SMS archive preview');
+  if (!res.ok || parsed.isHtml || !parsed.data) {
+    throw new Error(parsed.data?.error || `Failed to load no-reply archive summary (HTTP ${res.status}).`);
+  }
+  return {
+    settings: parsed.data.settings,
+    allNoReplyCount: Number(parsed.data.allNoReplyCount || 0),
+    autoEligibleCount: Number(parsed.data.autoEligibleCount || 0),
+    allCandidates: Array.isArray(parsed.data.allCandidates) ? parsed.data.allCandidates : [],
+    autoEligibleCandidates: Array.isArray(parsed.data.autoEligibleCandidates)
+      ? parsed.data.autoEligibleCandidates
+      : [],
+  };
+}
+
+export async function runNoReplySmsArchive(options: {
+  minAgeDays: number;
+  dryRun?: boolean;
+  reason?: string;
+}): Promise<NoReplySmsArchiveRunResult> {
+  const token = await getAuthToken();
+  if (!token) {
+    throw new Error('Authentication required to archive no-reply SMS leads.');
+  }
+
+  const res = await fetch('/api/sms/no-reply-archive/run', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      minAgeDays: options.minAgeDays,
+      dryRun: Boolean(options.dryRun),
+      ...(options.reason ? { reason: options.reason } : {}),
+    }),
+  });
+
+  const parsed = await parseJsonResponseSafe<any>(res, 'No-reply SMS archive run');
+  if (!res.ok || parsed.isHtml || !parsed.data) {
+    throw new Error(parsed.data?.error || `Failed to archive no-reply SMS leads (HTTP ${res.status}).`);
+  }
+  return parsed.data as NoReplySmsArchiveRunResult;
+}
+
+export async function updateNoReplySmsArchiveSettings(options: {
+  enabled?: boolean;
+  afterDays?: number;
+  applyNow?: boolean;
+}): Promise<{
+  settings: NoReplySmsArchiveSettings;
+  autoArchivedCount: number;
+  archivedIds: string[];
+  summary?: NoReplySmsArchiveSummary;
+}> {
+  const token = await getAuthToken();
+  if (!token) {
+    throw new Error('Authentication required to update auto-archive settings.');
+  }
+
+  const res = await fetch('/api/sms/no-reply-archive/settings', {
+    method: 'PUT',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(options),
+  });
+
+  const parsed = await parseJsonResponseSafe<any>(res, 'No-reply SMS auto-archive settings');
+  if (!res.ok || parsed.isHtml || !parsed.data) {
+    throw new Error(parsed.data?.error || `Failed to update auto-archive settings (HTTP ${res.status}).`);
+  }
+  return parsed.data;
+}
+
 export async function fetchUnreadSMSSummary(includeMessages = false): Promise<{
   unreadByLead: Record<string, LeadSMSUnreadInfo>;
   totalUnread: number;

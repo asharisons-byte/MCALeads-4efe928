@@ -16,6 +16,10 @@ import {
   getLatestSMSMessageTimestampMs,
   isSMSMessageUnread,
   sortSMSMessages,
+  fetchNoReplySmsArchiveSummary,
+  runNoReplySmsArchive,
+  updateNoReplySmsArchiveSettings,
+  NoReplySmsArchiveSummary,
 } from '../services/messagingService';
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
@@ -38,6 +42,9 @@ import {
   Flame,
   X,
   Plus,
+  Archive,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 
 interface SMSOutreachViewProps {
@@ -46,6 +53,7 @@ interface SMSOutreachViewProps {
   onSelectLead: (lead: Lead) => void;
   onRefreshLeads?: () => void;
   initialThreadLead?: { lead: Lead; nonce: number } | null;
+  currentUserRole?: string | null;
 }
 
 function buildFallbackLeadFromMessage(msg: SMSMessage): Lead {
@@ -94,9 +102,35 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   onSelectLead,
   onRefreshLeads,
   initialThreadLead = null,
+  currentUserRole = null,
 }) => {
   const [messages, setMessages] = useState<SMSMessage[]>(() => getCachedSMSMessages());
   const [isMarkingAllRead, setIsMarkingAllRead] = useState(false);
+  const [archiveSummary, setArchiveSummary] = useState<NoReplySmsArchiveSummary | null>(null);
+  const [loadingArchiveSummary, setLoadingArchiveSummary] = useState(false);
+  const [runningArchiveMode, setRunningArchiveMode] = useState<'all' | '3d' | 'toggle' | null>(null);
+  const [confirmArchiveMode, setConfirmArchiveMode] = useState<'all' | '3d' | null>(null);
+  const [archiveNotice, setArchiveNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const canManageAutoArchive = useMemo(() => {
+    const roleUpper = String(currentUserRole || '').trim().toUpperCase().replace(/\s+/g, '_');
+    return (
+      !currentUserRole ||
+      ['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'DIRECTOR', 'ADMIN', 'MANAGER', 'SUPER_ADMIN', 'AGENCY_OWNER'].includes(roleUpper)
+    );
+  }, [currentUserRole]);
+
+  const loadArchiveSummary = useCallback(async () => {
+    setLoadingArchiveSummary(true);
+    try {
+      const summary = await fetchNoReplySmsArchiveSummary();
+      if (summary) setArchiveSummary(summary);
+    } catch {
+      // ignore initial preview error if auth token not ready yet
+    } finally {
+      setLoadingArchiveSummary(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -134,6 +168,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     window.addEventListener('focus', onFocus);
     window.addEventListener('sms-messages-updated', onCacheUpdated);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
+    loadArchiveSummary();
     return () => {
       cancelled = true;
       clearInterval(timer);
@@ -142,7 +177,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       window.removeEventListener('sms-messages-updated', onCacheUpdated);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);
     };
-  }, []);
+  }, [loadArchiveSummary]);
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'ALL' | 'OUTBOUND' | 'INBOUND' | 'OPTED_OUT'>('ALL');
@@ -178,7 +213,76 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     const fresh = await getSMSMessages(undefined, true);
     setMessages(fresh);
     setOptOuts(getOptOutRegistry());
+    await loadArchiveSummary();
     if (onRefreshLeads) onRefreshLeads();
+  }
+
+  async function handleRunNoReplyArchive(mode: 'all' | '3d') {
+    if (runningArchiveMode) return;
+    setRunningArchiveMode(mode);
+    setArchiveNotice(null);
+    setConfirmArchiveMode(null);
+    try {
+      const days = mode === '3d' ? (archiveSummary?.settings?.afterDays ?? 3) : 0;
+      const result = await runNoReplySmsArchive({ minAgeDays: days });
+      if (result.summary) {
+        setArchiveSummary(result.summary);
+      } else {
+        await loadArchiveSummary();
+      }
+      if (onRefreshLeads) {
+        await onRefreshLeads();
+      }
+      setArchiveNotice({
+        type: 'success',
+        text:
+          result.archivedCount > 0
+            ? `Archived ${result.archivedCount} lead${result.archivedCount === 1 ? '' : 's'} with no SMS reply after 1st SMS.`
+            : 'No eligible no-reply leads needed archiving right now.',
+      });
+    } catch (err: any) {
+      setArchiveNotice({
+        type: 'error',
+        text: err?.message || 'Failed to archive no-reply SMS leads.',
+      });
+    } finally {
+      setRunningArchiveMode(null);
+    }
+  }
+
+  async function handleToggleAutoArchive() {
+    if (runningArchiveMode || !archiveSummary) return;
+    setRunningArchiveMode('toggle');
+    setArchiveNotice(null);
+    try {
+      const nextEnabled = !archiveSummary.settings.enabled;
+      const res = await updateNoReplySmsArchiveSettings({
+        enabled: nextEnabled,
+        afterDays: archiveSummary.settings.afterDays || 3,
+        applyNow: nextEnabled,
+      });
+      if (res.summary) {
+        setArchiveSummary(res.summary);
+      } else {
+        await loadArchiveSummary();
+      }
+      if (nextEnabled && res.autoArchivedCount > 0 && onRefreshLeads) {
+        await onRefreshLeads();
+      }
+      setArchiveNotice({
+        type: 'success',
+        text: nextEnabled
+          ? `3-day auto-archive enabled${res.autoArchivedCount > 0 ? ` (${res.autoArchivedCount} overdue leads archived now)` : ''}.`
+          : '3-day auto-archive paused.',
+      });
+    } catch (err: any) {
+      setArchiveNotice({
+        type: 'error',
+        text: err?.message || 'Failed to update auto-archive setting.',
+      });
+    } finally {
+      setRunningArchiveMode(null);
+    }
   }
 
   const resolveLeadForMessage = useCallback(
@@ -372,6 +476,146 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             >
               <Plus className="w-4 h-4" />
               <span>Compose New SMS</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* No-Reply SMS Archive & 3-Day Auto-Archive Rule Bar */}
+      <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 shrink-0 mt-0.5">
+            <Archive className="w-4 h-4" />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold text-white">No-Reply SMS Auto-Archive</span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                  archiveSummary?.settings?.enabled ?? true
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {(archiveSummary?.settings?.enabled ?? true)
+                  ? `Auto after ${archiveSummary?.settings?.afterDays ?? 3} days: ON`
+                  : 'Auto-Archive: OFF'}
+              </span>
+              {loadingArchiveSummary && (
+                <RefreshCw className="w-3 h-3 text-slate-400 animate-spin" />
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              {archiveSummary ? (
+                <>
+                  <span className="text-slate-200 font-semibold">{archiveSummary.allNoReplyCount}</span>{' '}
+                  lead{archiveSummary.allNoReplyCount === 1 ? '' : 's'} sent 1st SMS with no reply yet
+                  {' · '}
+                  <span className="text-amber-300 font-semibold">{archiveSummary.autoEligibleCount}</span>{' '}
+                  overdue ({archiveSummary.settings.afterDays}+ days no response). Inbound replies are always kept active.
+                </>
+              ) : (
+                'Automatically moves leads to Archived if no inbound SMS reply is received 3 days after your 1st outbound SMS.'
+              )}
+            </p>
+            {archiveNotice && (
+              <div
+                className={`flex items-center gap-1.5 text-[11px] font-medium pt-0.5 ${
+                  archiveNotice.type === 'success' ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+              >
+                {archiveNotice.type === 'success' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{archiveNotice.text}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          {canManageAutoArchive && archiveSummary && (
+            <button
+              type="button"
+              onClick={handleToggleAutoArchive}
+              disabled={runningArchiveMode !== null}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              {archiveSummary.settings.enabled ? 'Pause 3-Day Auto' : 'Enable 3-Day Auto'}
+            </button>
+          )}
+
+          {(archiveSummary?.autoEligibleCount ?? 0) > 0 &&
+            (confirmArchiveMode === '3d' ? (
+              <div className="flex items-center gap-1.5 bg-slate-950 border border-amber-500/40 rounded-lg px-2 py-1">
+                <span className="text-[11px] text-amber-200">
+                  Archive {archiveSummary?.autoEligibleCount} overdue?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRunNoReplyArchive('3d')}
+                  disabled={runningArchiveMode !== null}
+                  className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmArchiveMode(null)}
+                  className="px-1.5 py-0.5 rounded text-slate-400 hover:text-white text-[11px]"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmArchiveMode('3d')}
+                disabled={runningArchiveMode !== null}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-semibold transition-colors disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Archive 3+ Days ({archiveSummary?.autoEligibleCount})</span>
+              </button>
+            ))}
+
+          {confirmArchiveMode === 'all' ? (
+            <div className="flex items-center gap-1.5 bg-slate-950 border border-rose-500/40 rounded-lg px-2 py-1">
+              <span className="text-[11px] text-rose-200">
+                Archive all {archiveSummary?.allNoReplyCount ?? 0} no-reply leads?
+              </span>
+              <button
+                type="button"
+                onClick={() => handleRunNoReplyArchive('all')}
+                disabled={runningArchiveMode !== null}
+                className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold"
+              >
+                {runningArchiveMode === 'all' ? 'Archiving...' : 'Confirm All'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmArchiveMode(null)}
+                className="px-1.5 py-0.5 rounded text-slate-400 hover:text-white text-[11px]"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmArchiveMode('all')}
+              disabled={runningArchiveMode !== null || (archiveSummary?.allNoReplyCount ?? 0) === 0}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-semibold transition-colors disabled:opacity-50 flex items-center gap-1.5"
+              title="Archive all leads that have no inbound SMS reply after your 1st outbound SMS"
+            >
+              <Archive className="w-3.5 h-3.5 text-amber-400" />
+              <span>
+                {runningArchiveMode === 'all'
+                  ? 'Archiving...'
+                  : `Archive All No-Reply (${archiveSummary?.allNoReplyCount ?? 0})`}
+              </span>
             </button>
           )}
         </div>

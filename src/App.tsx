@@ -1870,6 +1870,7 @@ export function App() {
               onSelectLead={(lead) => setSelectedLead(lead)}
               onRefreshLeads={async () => setLeads(await getLeads())}
               initialThreadLead={targetSmsThread}
+              currentUserRole={currentUserRole}
             />
           ) : currentTab === 'calls' ? (
             <CallsView

@@ -4692,6 +4692,16 @@ if (
     initDatabaseDefaults().catch((err) => {
       console.error('[Cloud SQL Initializer Warning]:', err);
     });
+    const autoArchiveTimer = setInterval(() => {
+      import('./src/db/repository.js')
+        .then(({ runAutoArchiveNoReplySmsIfDue }) => runAutoArchiveNoReplySmsIfDue())
+        .catch((err) => {
+          console.warn('[Auto-Archive SMS Timer Warning]:', err?.message);
+        });
+    }, 15 * 60 * 1000);
+    if (typeof autoArchiveTimer.unref === 'function') {
+      autoArchiveTimer.unref();
+    }
   });
 }
 
