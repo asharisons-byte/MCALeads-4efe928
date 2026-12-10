@@ -29,6 +29,11 @@ import {
   __resetInMemorySmsAnalyses,
   markSmsConversationNeedsAnalysis,
 } from './smsAnalysisRepository.js';
+import {
+  SmsMediaAttachment,
+  normalizeSmsMediaList,
+  formatMmsPreviewText,
+} from '../utils/smsMedia.js';
 
 export class LeadDuplicateConflictError extends Error {
   statusCode = 409;
@@ -1040,6 +1045,7 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
     smsReadInitPromise = (async () => {
       try {
         await db.execute(sql.raw(`
+          ALTER TABLE sms_messages ADD COLUMN IF NOT EXISTS media_urls JSONB;
           CREATE TABLE IF NOT EXISTS sms_read_states (
             id SERIAL PRIMARY KEY,
             sms_message_id INTEGER NOT NULL REFERENCES sms_messages(id) ON DELETE CASCADE,
@@ -3821,6 +3827,8 @@ export async function addDbLeadEmail(leadId: string | number, emailData: any) {
 }
 
 export async function addDbLeadSms(leadId: string | number | null | undefined, smsData: any) {
+  await ensureSmsReadStatesInitialized();
+
   let lead = leadId !== undefined && leadId !== null && String(leadId).trim() !== ''
     ? await getDbLeadById(leadId)
     : null;
@@ -3841,6 +3849,10 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
   const direction = smsData.direction || 'Outbound';
   const normalizedDirection = String(direction).toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
   const trimmedMessage = String(smsData.message || '').trim();
+  const normalizedMedia = normalizeSmsMediaList(
+    smsData.mediaUrls ?? smsData.media_urls ?? smsData.media
+  );
+  const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
 
   // Idempotency check in DB: externalMessageId OR (leadId, normalized direction, identical trimmed text within ±2 minutes)
   if (isDbConfigured && db) {
@@ -3911,16 +3923,19 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     }
   }
 
-  // In-memory idempotency check as well (externalMessageId or same lead + direction + message within ±2 min)
+  // In-memory idempotency check as well (externalMessageId or same lead + direction + non-empty message within ±2 min)
   const memPool = lead?.sms || inMemoryOrphanSms;
   const memDup = memPool.find((m: any) => {
     if (externalMsgId && m.externalMessageId === externalMsgId) return true;
     const mDir = String(m.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
     const mTs = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
+    if (mDir !== normalizedDirection || Math.abs(mTs - now.getTime()) > 120_000) return false;
+    if (trimmedMessage !== '') {
+      return String(m.message || '').trim() === trimmedMessage;
+    }
     return (
-      mDir === normalizedDirection &&
-      String(m.message || '').trim() === trimmedMessage &&
-      Math.abs(mTs - now.getTime()) <= 120_000
+      normalizedMedia.length > 0 &&
+      JSON.stringify(normalizeSmsMediaList(m.mediaUrls)) === JSON.stringify(normalizedMedia)
     );
   });
   if (memDup) {
@@ -3933,6 +3948,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     leadId: resolvedLeadDbId,
     phone: smsData.phone || (lead ? lead.phone : ''),
     message: smsData.message || '',
+    mediaUrls: mediaUrlsValue,
     direction,
     status: normalizedStatus,
     provider: smsData.provider || 'Telnyx',
@@ -3955,6 +3971,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       leadId: resolvedLeadDbId,
       phone: smsMsg.phone,
       message: smsMsg.message,
+      mediaUrls: mediaUrlsValue,
       direction: smsMsg.direction,
       status: smsMsg.status,
       provider: smsMsg.provider,
@@ -3985,6 +4002,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     }
   }
 
+  const hasMedia = normalizedMedia.length > 0;
   const activityType = isFailed
     ? 'sms_failed'
     : normalizedDirection === 'inbound'
@@ -3993,13 +4011,13 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       : 'sms_received'
     : 'sms_sent';
   const activityTitle = isFailed
-    ? `SMS Failed to ${smsMsg.phone}`
+    ? `${hasMedia ? 'MMS' : 'SMS'} Failed to ${smsMsg.phone}`
     : normalizedDirection === 'inbound'
     ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
       ? `Contact Opted Out via SMS (${smsMsg.phone})`
-      : `Inbound SMS Received from ${smsMsg.phone}`
-    : `SMS Sent to ${smsMsg.phone}`;
-  const activityDescription = String(smsMsg.message || '').slice(0, 120);
+      : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received from ${smsMsg.phone}`
+    : `${hasMedia ? 'MMS' : 'SMS'} Sent to ${smsMsg.phone}`;
+  const activityDescription = formatMmsPreviewText(smsMsg.message, normalizedMedia).slice(0, 120);
   const activityMeta = {
     smsId: persistedSms.id,
     externalMessageId: persistedSms.externalMessageId,
@@ -4007,7 +4025,8 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     phone: smsMsg.phone,
     status: smsMsg.status,
     direction: String(smsMsg.direction).toUpperCase(),
-    method: 'SMS',
+    method: hasMedia ? 'MMS' : 'SMS',
+    ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
   };
 
   inMemoryActivities.unshift({
@@ -4091,7 +4110,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     contactName: lead?.contactName || null,
     messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
     direction: normalizedDirection === 'inbound' ? 'INBOUND' : 'OUTBOUND',
-    content: smsMsg.message,
+    content: smsMsg.message || formatMmsPreviewText('', normalizedMedia),
     status: smsMsg.status,
     messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
     isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
@@ -5673,12 +5692,16 @@ function isInboundOptOutText(text: string): boolean {
 export async function recordDbInboundSms(params: {
   phone: string;
   message: string;
+  mediaUrls?: SmsMediaAttachment[];
   externalMessageId?: string;
   aiClassification?: any;
   leadId?: string | number;
   receivedAt?: string | Date;
 }) {
   await ensureSmsReadStatesInitialized();
+
+  const normalizedMedia = normalizeSmsMediaList(params.mediaUrls);
+  const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
 
   // Check DB idempotency first if configured and externalMessageId provided
   if (isDbConfigured && db && params.externalMessageId) {
@@ -5725,7 +5748,8 @@ export async function recordDbInboundSms(params: {
     id: memId,
     leadId,
     phone: params.phone,
-    message: params.message,
+    message: params.message || '',
+    mediaUrls: mediaUrlsValue,
     direction: 'Inbound',
     status: isOptOut ? 'OPTED_OUT' : 'RECEIVED',
     provider: 'Telnyx Messaging v2',
@@ -5766,7 +5790,8 @@ export async function recordDbInboundSms(params: {
           .values({
             leadId,
             phone: params.phone,
-            message: params.message,
+            message: params.message || '',
+            mediaUrls: mediaUrlsValue,
             direction: 'Inbound',
             status: smsMsg.status,
             provider: 'Telnyx Messaging v2',
@@ -5796,11 +5821,13 @@ export async function recordDbInboundSms(params: {
     }
   }
 
+  const hasMedia = normalizedMedia.length > 0;
+  const previewText = formatMmsPreviewText(params.message, normalizedMedia);
   const activityType = isOptOut ? 'contact_opted_out' : 'sms_received';
   const activityTitle = isOptOut
     ? `Contact Opted Out via SMS: ${lead ? lead.businessName : params.phone}`
-    : `Inbound SMS Received: ${lead ? lead.businessName : params.phone}`;
-  const activityDesc = `"${params.message.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`;
+    : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received: ${lead ? lead.businessName : params.phone}`;
+  const activityDesc = `"${previewText.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`;
   const activityMeta = {
     smsId: persistedSms.id,
     externalMessageId: persistedSms.externalMessageId,
@@ -5808,7 +5835,8 @@ export async function recordDbInboundSms(params: {
     phone: params.phone,
     optOut: isOptOut,
     direction: 'INBOUND',
-    method: 'SMS',
+    method: hasMedia ? 'MMS' : 'SMS',
+    ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
   };
 
   inMemoryActivities.unshift({
@@ -5861,8 +5889,8 @@ export async function recordDbInboundSms(params: {
     } else if (!isOptOut) {
       // Preserve existing pipeline stage beyond New Lead; only advance New Lead -> Contacted if needed & update last_activity_at
       await markDbLeadContacted(leadId, {
-        channel: 'SMS reply',
-        reason: 'Automatic: lead replied by SMS',
+        channel: hasMedia ? 'MMS reply' : 'SMS reply',
+        reason: `Automatic: lead replied by ${hasMedia ? 'MMS' : 'SMS'}`,
         timestamp: now,
       }).catch(() => {});
     }
@@ -5876,7 +5904,7 @@ export async function recordDbInboundSms(params: {
     contactName: lead?.contactName || null,
     messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
     direction: 'INBOUND',
-    content: params.message,
+    content: params.message || previewText,
     status: smsMsg.status,
     messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
     isOptOut,
@@ -5893,6 +5921,7 @@ export async function updateDbSmsDeliveryStatus(params: {
   phone?: string;
 }) {
   if (!params.externalMessageId) return null;
+  await ensureSmsReadStatesInitialized();
   const raw = String(params.providerStatus || '').trim().toLowerCase();
   const mappedStatus =
     raw === 'delivered' || raw === 'received'
@@ -6012,6 +6041,7 @@ export async function getDbUnreadSmsSummary(
           contactName: schema.leads.contactName,
           phone: schema.smsMessages.phone,
           message: schema.smsMessages.message,
+          mediaUrls: schema.smsMessages.mediaUrls,
           direction: schema.smsMessages.direction,
           status: schema.smsMessages.status,
           provider: schema.smsMessages.provider,
@@ -6040,6 +6070,8 @@ export async function getDbUnreadSmsSummary(
 
       for (const r of rows) {
         totalUnread += 1;
+        const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
+        const displaySnippet = r.message || formatMmsPreviewText('', mediaUrls);
         const existing = unreadByLead[r.leadId];
         const ts = r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString();
         if (!existing) {
@@ -6047,7 +6079,7 @@ export async function getDbUnreadSmsSummary(
             leadDbId: r.leadDbId,
             leadId: r.leadId,
             unreadCount: 1,
-            latestMessage: r.message || '',
+            latestMessage: displaySnippet,
             latestMessageId: r.smsId,
             latestAt: ts,
           };
@@ -6063,6 +6095,7 @@ export async function getDbUnreadSmsSummary(
             contactName: r.contactName || undefined,
             phone: r.phone || '',
             message: r.message || '',
+            ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
             direction: r.direction || 'Inbound',
             status: r.status || 'RECEIVED',
             provider: r.provider || 'Telnyx Inbound Webhook',
@@ -6106,13 +6139,15 @@ export async function getDbUnreadSmsSummary(
       if (isRead) continue;
 
       totalUnread += 1;
+      const mediaUrls = normalizeSmsMediaList(m.mediaUrls);
+      const displaySnippet = m.message || formatMmsPreviewText('', mediaUrls);
       const ts = m.createdAt ? new Date(m.createdAt).toISOString() : new Date().toISOString();
       if (!unreadByLead[l.leadId]) {
         unreadByLead[l.leadId] = {
           leadDbId: l.id,
           leadId: l.leadId,
           unreadCount: 1,
-          latestMessage: m.message || '',
+          latestMessage: displaySnippet,
           latestMessageId: m.id,
           latestAt: ts,
         };
@@ -6128,6 +6163,7 @@ export async function getDbUnreadSmsSummary(
           contactName: l.contactName || undefined,
           phone: m.phone || l.phone || '',
           message: m.message || '',
+          ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: m.direction || 'Inbound',
           status: m.status || 'RECEIVED',
           provider: m.provider || 'Telnyx Inbound Webhook',
@@ -6183,6 +6219,7 @@ export async function getDbLeadUnreadSms(
         leadDbId: schema.smsMessages.leadId,
         phone: schema.smsMessages.phone,
         message: schema.smsMessages.message,
+        mediaUrls: schema.smsMessages.mediaUrls,
         externalMessageId: schema.smsMessages.externalMessageId,
         createdAt: schema.smsMessages.createdAt,
       })
@@ -6205,7 +6242,14 @@ export async function getDbLeadUnreadSms(
       leadDbId: lead.id,
       leadId: lead.leadId,
       unreadCount: rows.length,
-      messages: rows.map((r) => ({ ...r, leadId: lead.leadId })),
+      messages: rows.map((r) => {
+        const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
+        return {
+          ...r,
+          ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
+          leadId: lead.leadId,
+        };
+      }),
     };
   }
 
@@ -6215,15 +6259,19 @@ export async function getDbLeadUnreadSms(
       const rs = inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id);
       return !(rs && rs.isRead);
     })
-    .map((m: any) => ({
-      id: m.id,
-      leadDbId: lead.id,
-      leadId: lead.leadId,
-      phone: m.phone,
-      message: m.message,
-      externalMessageId: m.externalMessageId,
-      createdAt: m.createdAt,
-    }));
+    .map((m: any) => {
+      const mediaUrls = normalizeSmsMediaList(m.mediaUrls);
+      return {
+        id: m.id,
+        leadDbId: lead.id,
+        leadId: lead.leadId,
+        phone: m.phone,
+        message: m.message,
+        ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
+        externalMessageId: m.externalMessageId,
+        createdAt: m.createdAt,
+      };
+    });
 
   return {
     status: 'ok' as const,
@@ -6232,6 +6280,63 @@ export async function getDbLeadUnreadSms(
     unreadCount: unread.length,
     messages: unread,
   };
+}
+
+export async function getDbSmsMessageForUser(
+  user: { id: number; role: string },
+  smsMessageId: number
+) {
+  await ensureSmsReadStatesInitialized();
+  if (!Number.isInteger(smsMessageId) || smsMessageId <= 0) {
+    return { status: 'not_found' as const };
+  }
+
+  if (isDbConfigured && db) {
+    const rows = await db
+      .select({
+        id: schema.smsMessages.id,
+        leadId: schema.smsMessages.leadId,
+        mediaUrls: schema.smsMessages.mediaUrls,
+        assignedUserId: schema.leads.assignedUserId,
+        deletedAt: schema.leads.deletedAt,
+      })
+      .from(schema.smsMessages)
+      .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+      .where(eq(schema.smsMessages.id, smsMessageId))
+      .limit(1);
+
+    const row = rows[0];
+    if (!row || row.deletedAt) {
+      return { status: 'not_found' as const };
+    }
+    if (!canUserAccessLead(user, { assignedUserId: row.assignedUserId })) {
+      return { status: 'forbidden' as const };
+    }
+    return {
+      status: 'ok' as const,
+      smsId: row.id,
+      leadDbId: row.leadId,
+      mediaUrls: normalizeSmsMediaList(row.mediaUrls),
+    };
+  }
+
+  for (const l of inMemoryLeads) {
+    if (l.deletedAt) continue;
+    const match = (l.sms || []).find((m: any) => Number(m.id) === smsMessageId);
+    if (match) {
+      if (!canUserAccessLead(user, l)) {
+        return { status: 'forbidden' as const };
+      }
+      return {
+        status: 'ok' as const,
+        smsId: match.id,
+        leadDbId: l.id,
+        mediaUrls: normalizeSmsMediaList(match.mediaUrls),
+      };
+    }
+  }
+
+  return { status: 'not_found' as const };
 }
 
 export async function markDbSmsMessagesAsRead(params: {
@@ -6715,6 +6820,7 @@ export async function getDbInboundSms(
             leadId: schema.leads.leadId,
             phone: schema.smsMessages.phone,
             message: schema.smsMessages.message,
+            mediaUrls: schema.smsMessages.mediaUrls,
             direction: schema.smsMessages.direction,
             status: schema.smsMessages.status,
             provider: schema.smsMessages.provider,
@@ -6747,12 +6853,14 @@ export async function getDbInboundSms(
             r.readStateIsRead !== null && r.readStateIsRead !== undefined
               ? Boolean(r.readStateIsRead)
               : Boolean(isHistoricalBeforeTracking);
+          const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
           return {
             id: r.id,
             leadDbId: r.leadDbId,
             leadId: r.leadId,
             phone: r.phone,
             message: r.message,
+            ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
             direction: r.direction,
             status: r.status,
             provider: r.provider,
@@ -6771,6 +6879,7 @@ export async function getDbInboundSms(
           leadId: schema.leads.leadId,
           phone: schema.smsMessages.phone,
           message: schema.smsMessages.message,
+          mediaUrls: schema.smsMessages.mediaUrls,
           externalMessageId: schema.smsMessages.externalMessageId,
           createdAt: schema.smsMessages.createdAt,
         })
@@ -6782,7 +6891,13 @@ export async function getDbInboundSms(
           desc(schema.smsMessages.id)
         )
         .limit(200);
-      return rows;
+      return rows.map((r) => {
+        const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
+        return {
+          ...r,
+          ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
+        };
+      });
     } catch (error: any) {
       console.error('[Inbound SMS] feed query failed:', error?.message);
     }
@@ -6799,12 +6914,14 @@ export async function getDbInboundSms(
       const rs = user
         ? inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id)
         : undefined;
+      const mediaUrls = normalizeSmsMediaList(m.mediaUrls);
       out.push({
         id: m.id,
         leadDbId: l.id,
         leadId: l.leadId,
         phone: m.phone,
         message: m.message,
+        ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
         direction: m.direction,
         status: m.status,
         provider: m.provider,
@@ -6872,6 +6989,7 @@ export async function getDbAllSmsMessages(options?: {
               contactName: schema.leads.contactName,
               phone: schema.smsMessages.phone,
               message: schema.smsMessages.message,
+              mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
               provider: schema.smsMessages.provider,
@@ -6906,6 +7024,7 @@ export async function getDbAllSmsMessages(options?: {
               contactName: schema.leads.contactName,
               phone: schema.smsMessages.phone,
               message: schema.smsMessages.message,
+              mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
               provider: schema.smsMessages.provider,
@@ -6933,6 +7052,7 @@ export async function getDbAllSmsMessages(options?: {
             ? Boolean(r.readStateIsRead)
             : Boolean(isHistoricalBeforeTracking)
           : true;
+        const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
         return {
           id: r.id,
           leadDbId: r.leadDbId,
@@ -6941,6 +7061,7 @@ export async function getDbAllSmsMessages(options?: {
           contactName: r.contactName,
           phone: r.phone,
           message: r.message,
+          ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: r.direction,
           status: r.status,
           provider: r.provider,
@@ -6975,6 +7096,7 @@ export async function getDbAllSmsMessages(options?: {
         isInbound && user
           ? inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id)
           : undefined;
+      const mediaUrls = normalizeSmsMediaList(m.mediaUrls);
       out.push({
         id: m.id,
         leadDbId: targetLead ? targetLead.id : l.id,
@@ -6983,6 +7105,7 @@ export async function getDbAllSmsMessages(options?: {
         contactName: l.contactName,
         phone: m.phone,
         message: m.message,
+        ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
         direction: m.direction,
         status: m.status,
         provider: m.provider,
@@ -7034,6 +7157,7 @@ export async function getDbLeadSmsHistory(options: {
               leadDbId: schema.smsMessages.leadId,
               phone: schema.smsMessages.phone,
               message: schema.smsMessages.message,
+              mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
               provider: schema.smsMessages.provider,
@@ -7060,6 +7184,7 @@ export async function getDbLeadSmsHistory(options: {
               leadDbId: schema.smsMessages.leadId,
               phone: schema.smsMessages.phone,
               message: schema.smsMessages.message,
+              mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
               provider: schema.smsMessages.provider,
@@ -7090,6 +7215,7 @@ export async function getDbLeadSmsHistory(options: {
             ? Boolean(r.readStateIsRead)
             : Boolean(isHistoricalBeforeTracking)
           : true;
+        const mediaUrls = normalizeSmsMediaList(r.mediaUrls);
 
         dedup.set(key, {
           id: r.id,
@@ -7099,6 +7225,7 @@ export async function getDbLeadSmsHistory(options: {
           contactName: lead.contactName,
           phone: r.phone,
           message: r.message,
+          ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: r.direction,
           status: r.status,
           provider: r.provider,
@@ -7151,6 +7278,7 @@ export async function getDbLeadSmsHistory(options: {
       isInbound && options.user
         ? inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === options.user!.id)
         : undefined;
+    const mediaUrls = normalizeSmsMediaList(m.mediaUrls);
     dedup.set(key, {
       id: m.id,
       leadDbId: lead.id,
@@ -7159,6 +7287,7 @@ export async function getDbLeadSmsHistory(options: {
       contactName: lead.contactName,
       phone: m.phone,
       message: m.message,
+      ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
       direction: m.direction,
       status: m.status,
       provider: m.provider,

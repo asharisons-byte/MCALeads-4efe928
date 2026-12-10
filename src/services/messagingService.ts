@@ -13,6 +13,7 @@ import {
 import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
+import { normalizeSmsMediaList } from '../utils/smsMedia.js';
 
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
 
@@ -578,6 +579,7 @@ function mapServerSmsRecord(r: any): SMSMessage {
   const rawPhone = String(r.phone || '');
   const norm = validateAndNormalizePhone(rawPhone);
   const text = String(r.message || r.content || '');
+  const mediaUrls = normalizeSmsMediaList(r.mediaUrls ?? r.media_urls ?? r.media);
   const pid = r.externalMessageId || `srv_${dirUpper === 'INBOUND' ? 'in' : 'out'}_${r.id}`;
   const status = normalizeServerSmsStatus(r.status, dirUpper, text);
   const { characterCount, segmentsCount } = calculateSmsSegments(text);
@@ -593,9 +595,10 @@ function mapServerSmsRecord(r: any): SMSMessage {
     raw_phone: rawPhone,
     direction: dirUpper,
     content: text,
+    ...(mediaUrls.length > 0 ? { media_urls: mediaUrls, message_type: 'MMS' as const } : { message_type: 'SMS' as const }),
     status,
     provider_message_id: pid,
-    segments_count: segmentsCount,
+    segments_count: mediaUrls.length > 0 && !text.trim() ? 0 : segmentsCount,
     character_count: characterCount,
     sent_at: dirUpper === 'OUTBOUND' ? ts : undefined,
     delivered_at: deliveredIso,
@@ -721,13 +724,16 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
             business_name: mapped.business_name || cur.business_name,
             contact_name: mapped.contact_name || cur.contact_name,
           };
+          const mediaChanged =
+            JSON.stringify(cur.media_urls || []) !== JSON.stringify(mergedRow.media_urls || []);
           if (
             cur.is_read !== mergedRow.is_read ||
             cur.read_at !== mergedRow.read_at ||
             cur.status !== mergedRow.status ||
             cur.created_at !== mergedRow.created_at ||
             cur.db_id !== mergedRow.db_id ||
-            cur.lead_id !== mergedRow.lead_id
+            cur.lead_id !== mergedRow.lead_id ||
+            mediaChanged
           ) {
             changed = true;
           }
@@ -783,6 +789,8 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         const nextReadAt = mapped.read_at ?? cur.read_at ?? null;
         const nextLeadId = mapped.lead_id || cur.lead_id;
         const nextPid = mapped.provider_message_id || cur.provider_message_id;
+        const nextMedia = mapped.media_urls && mapped.media_urls.length > 0 ? mapped.media_urls : cur.media_urls;
+        const mediaChanged = JSON.stringify(cur.media_urls || []) !== JSON.stringify(nextMedia || []);
         if (
           cur.db_id !== mapped.db_id ||
           cur.status !== nextStatus ||
@@ -791,7 +799,8 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
           cur.read_at !== nextReadAt ||
           cur.lead_id !== nextLeadId ||
           cur.provider_message_id !== nextPid ||
-          cur.created_at !== mapped.created_at
+          cur.created_at !== mapped.created_at ||
+          mediaChanged
         ) {
           existing[existingIdx] = {
             ...cur,
@@ -800,6 +809,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
             lead_id: nextLeadId,
             business_name: mapped.business_name || cur.business_name,
             contact_name: mapped.contact_name || cur.contact_name,
+            ...(nextMedia && nextMedia.length > 0 ? { media_urls: nextMedia, message_type: 'MMS' as const } : {}),
             status: nextStatus,
             delivered_at: nextDeliveredAt,
             sent_at: mapped.sent_at ?? cur.sent_at,
@@ -1400,6 +1410,8 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
       if (contentKey) contentKeyToPrimaryKey.set(contentKey, matchedKey);
       return;
     }
+    const mergedMedia =
+      m.media_urls && m.media_urls.length > 0 ? m.media_urls : existing.media_urls;
     const merged: SMSMessage = {
       ...existing,
       ...m,
@@ -1410,6 +1422,9 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
         : m.db_id !== undefined
         ? m.provider_message_id || existing.provider_message_id
         : existing.provider_message_id || m.provider_message_id,
+      ...(mergedMedia && mergedMedia.length > 0
+        ? { media_urls: mergedMedia, message_type: 'MMS' as const }
+        : {}),
       reply_analysis: existing.reply_analysis || m.reply_analysis,
       sms_type: existing.sms_type || m.sms_type,
       is_read: typeof m.is_read === 'boolean' ? m.is_read : existing.is_read,

@@ -33,6 +33,7 @@ import {
   TELNYX_CONSTANTS,
 } from './src/config/telnyxConfig.js';
 import { sendTelnyxSmsWithAutoDiscovery } from './src/services/telnyxSmsSender.js';
+import { extractInboundMmsMediaFromWebhook } from './src/utils/smsMedia.js';
 
 dotenv.config({ override: true });
 
@@ -203,6 +204,7 @@ app.use(
     type: ['application/json', 'application/*+json'],
   })
 );
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 app.use((req, res, next) => {
   if (req.path.includes('/sms/webhook') || req.path.includes('/webhooks/telnyx')) {
@@ -331,7 +333,8 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
     const isJsonContentType =
       !contentType ||
       contentType.includes('application/json') ||
-      contentType.includes('+json');
+      contentType.includes('+json') ||
+      contentType.includes('application/x-www-form-urlencoded');
 
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       console.warn('[SMS Webhook] Rejected non-JSON or malformed payload');
@@ -346,12 +349,27 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
     const dataObj = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
     const eventType = String(dataObj?.event_type || payload?.event_type || '').toLowerCase();
     const eventId = String(dataObj?.id || payload?.id || '');
-    const message =
+    let message: any =
       dataObj?.payload && typeof dataObj.payload === 'object'
         ? dataObj.payload
         : payload?.payload && typeof payload.payload === 'object'
         ? payload.payload
         : null;
+
+    // Support flat Twilio-style inbound SMS/MMS webhooks (From, To, Body, NumMedia, MediaUrl0)
+    const isTwilioInbound =
+      !message &&
+      typeof payload?.From === 'string' &&
+      (payload?.Body !== undefined || Number(payload?.NumMedia || 0) > 0);
+    if (isTwilioInbound) {
+      message = {
+        id: payload.MessageSid || payload.SmsSid || undefined,
+        direction: 'inbound',
+        from: payload.From,
+        to: payload.To,
+        text: typeof payload.Body === 'string' ? payload.Body : '',
+      };
+    }
 
     if (!message) {
       await recordDbWebhookEvent({
@@ -379,16 +397,25 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
         console.warn('[SMS Webhook] Inbound event without sender, ignoring');
         return res.status(200).json({ success: true, received: true, ignored: true, reason: 'no_sender' });
       }
-      const text = typeof message.text === 'string' ? message.text : String(message.text || '');
+      const rawText = typeof message.text === 'string' ? message.text : String(message.text || '');
+      const subjectText = typeof message.subject === 'string' ? message.subject.trim() : '';
+      const text =
+        subjectText && rawText.trim()
+          ? `Subject: ${subjectText}\n${rawText}`
+          : subjectText && !rawText.trim()
+          ? `Subject: ${subjectText}`
+          : rawText;
+      const mediaUrls = extractInboundMmsMediaFromWebhook(message, payload);
       const messageId = message.id ? String(message.id) : undefined;
 
       console.log(
-        `[SMS Webhook] Inbound SMS path=${req.path} sender=${senderPhone} destination=${destinationPhone || 'n/a'} msgId=${messageId || 'n/a'}`
+        `[SMS Webhook] Inbound ${mediaUrls.length > 0 ? 'MMS' : 'SMS'} path=${req.path} sender=${senderPhone} destination=${destinationPhone || 'n/a'} msgId=${messageId || 'n/a'} mediaCount=${mediaUrls.length}`
       );
 
       const stored = await recordDbInboundSms({
         phone: senderPhone,
         message: text,
+        mediaUrls,
         externalMessageId: messageId,
         receivedAt,
       });
@@ -405,6 +432,7 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
           from: senderPhone,
           to: destinationPhone,
           messageId,
+          mediaCount: mediaUrls.length,
           matchedLeadId: stored?.leadId ?? null,
           smsId: stored?.id ?? null,
         },
@@ -417,6 +445,7 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
         eventType: eventType || 'message.received',
         matchedLeadId: stored?.leadId ?? null,
         smsId: stored?.id ?? null,
+        mediaCount: mediaUrls.length,
       });
     }
 

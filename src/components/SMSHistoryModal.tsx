@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Lead, SMSMessage } from '../types';
 import { getLeadSMSHistory, validateAndNormalizePhone } from '../services/messagingService';
+import { SMSMediaAttachments } from './SMSMediaAttachments';
 import {
   X,
   History,
@@ -353,9 +354,26 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
                     </div>
                   </div>
 
-                  <p className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed bg-slate-950/60 rounded-lg p-2.5 border border-slate-800/80">
-                    {msg.content}
-                  </p>
+                  {msg.media_urls && msg.media_urls.length > 0 && (
+                    <div className="bg-slate-950/60 rounded-lg p-2.5 border border-slate-800/80 mb-2">
+                      <SMSMediaAttachments
+                        media={msg.media_urls}
+                        smsDbId={msg.db_id}
+                        variant="bubble"
+                        isOutbound={!isInbound}
+                      />
+                    </div>
+                  )}
+
+                  {msg.content && msg.content.trim() ? (
+                    <p className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed bg-slate-950/60 rounded-lg p-2.5 border border-slate-800/80">
+                      {msg.content}
+                    </p>
+                  ) : (!msg.media_urls || msg.media_urls.length === 0) ? (
+                    <p className="text-xs text-slate-500 italic bg-slate-950/60 rounded-lg p-2.5 border border-slate-800/80">
+                      (Empty message)
+                    </p>
+                  ) : null}
 
                   {isFailed && msg.metadata?.error && (
                     <div className="mt-2 text-[11px] text-rose-300 flex items-center gap-1.5">
@@ -367,14 +385,19 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
                     <div className="flex flex-wrap items-center gap-2">
                       <span>{msg.phone_number || msg.phone_e164}</span>
-                      {msg.segments_count && (
+                      {msg.media_urls && msg.media_urls.length > 0 ? (
+                        <>
+                          <span>•</span>
+                          <span>MMS • {msg.media_urls.length} {msg.media_urls.length === 1 ? 'file' : 'files'}</span>
+                        </>
+                      ) : typeof msg.segments_count === 'number' && msg.segments_count > 0 ? (
                         <>
                           <span>•</span>
                           <span>
                             {msg.segments_count} {msg.segments_count === 1 ? 'segment' : 'segments'}
                           </span>
                         </>
-                      )}
+                      ) : null}
                       {msg.delivered_at && msg.delivered_at !== primaryTs && (
                         <>
                           <span>•</span>

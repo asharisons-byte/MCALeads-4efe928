@@ -7,6 +7,10 @@ import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../u
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { generateAiSmsReply, AiSmsReplyError } from '../utils/aiSmsReply.js';
 import {
+  normalizeSmsMediaList,
+  isPrivateOrRestrictedHostname,
+} from '../utils/smsMedia.js';
+import {
   initDatabaseDefaults,
   getDbLeads,
   getDbLeadById,
@@ -49,6 +53,7 @@ import {
   resolveDbUserByAuth,
   getDbUnreadSmsSummary,
   getDbLeadUnreadSms,
+  getDbSmsMessageForUser,
   markDbSmsMessagesAsRead,
   markDbSingleSmsMessageAsRead,
   markDbAllSmsMessagesAsRead,
@@ -431,6 +436,143 @@ router.get('/sms/history/:leadId', requireAuth, async (req: AuthRequest, res: Re
   } catch (err: any) {
     console.error('GET /api/sms/history/:leadId error:', err);
     return res.status(500).json({ error: 'Failed to load lead SMS history' });
+  }
+});
+
+const SAFE_PROXY_INLINE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/3gpp',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/amr',
+  'application/pdf',
+  'text/plain',
+  'text/vcard',
+  'text/csv',
+]);
+
+router.get('/sms/media-proxy', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+    }
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
+      return res.status(403).json({ error: 'Forbidden: User account not registered' });
+    }
+    if (dbUser.status === 'suspended') {
+      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
+    }
+
+    const smsId = Number(req.query.smsId);
+    const idx = req.query.idx !== undefined ? Number(req.query.idx) : 0;
+    if (!Number.isInteger(smsId) || smsId <= 0 || !Number.isInteger(idx) || idx < 0 || idx >= 20) {
+      return res.status(400).json({ error: 'Valid smsId and attachment index are required' });
+    }
+
+    const record = await getDbSmsMessageForUser(dbUser, smsId);
+    if (record.status === 'not_found') {
+      return res.status(404).json({ error: 'SMS message not found' });
+    }
+    if (record.status === 'forbidden') {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this attachment' });
+    }
+
+    const attachment = record.mediaUrls[idx];
+    if (!attachment?.url) {
+      return res.status(404).json({ error: 'MMS attachment not found' });
+    }
+
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(attachment.url);
+    } catch {
+      return res.status(400).json({ error: 'Malformed attachment URL' });
+    }
+
+    if (
+      (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') ||
+      isPrivateOrRestrictedHostname(targetUrl.hostname)
+    ) {
+      return res.status(403).json({ error: 'Blocked restricted media host' });
+    }
+
+    const fetchWithSafeRedirect = async (urlObj: URL, allowTelnyxAuth: boolean): Promise<globalThis.Response> => {
+      const headers: Record<string, string> = {};
+      if (allowTelnyxAuth && urlObj.hostname === 'api.telnyx.com' && process.env.TELNYX_API_KEY) {
+        headers.Authorization = `Bearer ${process.env.TELNYX_API_KEY}`;
+      }
+      const resp = await fetch(urlObj.toString(), {
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (loc) {
+          const nextUrl = new URL(loc, urlObj);
+          if (
+            (nextUrl.protocol === 'https:' || nextUrl.protocol === 'http:') &&
+            !isPrivateOrRestrictedHostname(nextUrl.hostname)
+          ) {
+            return await fetch(nextUrl.toString(), {
+              redirect: 'manual',
+              signal: AbortSignal.timeout(12_000),
+            });
+          }
+        }
+      }
+      return resp;
+    };
+
+    const upstream = await fetchWithSafeRedirect(targetUrl, true);
+    if (!upstream.ok) {
+      return res.status(upstream.status === 404 ? 404 : 502).json({
+        error: `Upstream media fetch returned ${upstream.status}`,
+      });
+    }
+
+    const contentLen = Number(upstream.headers.get('content-length') || 0);
+    if (Number.isFinite(contentLen) && contentLen > 15 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Attachment exceeds maximum allowed size' });
+    }
+
+    const arrayBuf = await upstream.arrayBuffer();
+    if (arrayBuf.byteLength > 15 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Attachment exceeds maximum allowed size' });
+    }
+
+    const rawMime = String(
+      upstream.headers.get('content-type') || attachment.content_type || 'application/octet-stream'
+    )
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    const safeMime = SAFE_PROXY_INLINE_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    if (safeMime === 'application/octet-stream') {
+      const safeName = (attachment.filename || 'attachment').replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
+    return res.send(Buffer.from(arrayBuf));
+  } catch (err: any) {
+    console.error('GET /api/sms/media-proxy error:', err?.message || err);
+    return res.status(502).json({ error: 'Failed to load MMS media attachment' });
   }
 });
 
@@ -1778,14 +1920,18 @@ router.post('/leads/:id/sms', async (req: AuthRequest, res: Response) => {
   try {
     const leadParam = String(req.params.id || '').trim();
     const messageText = String(req.body?.message || '').trim();
-    if (!leadParam || !messageText) {
-      return res.status(400).json({ error: 'Valid lead id and non-empty SMS message are required' });
+    const mediaUrls = normalizeSmsMediaList(
+      req.body?.mediaUrls ?? req.body?.media_urls ?? req.body?.media
+    );
+    if (!leadParam || (!messageText && mediaUrls.length === 0)) {
+      return res.status(400).json({ error: 'Valid lead id and SMS message or media attachment are required' });
     }
     const authUser = await resolveOptionalAuthUser(req);
     const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
     const sms = await addDbLeadSms(leadParam, {
       ...req.body,
       message: messageText,
+      ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
       user: dbUser || undefined,
     });
     return res.status(201).json({ sms });

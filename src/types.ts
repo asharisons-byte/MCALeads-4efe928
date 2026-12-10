@@ -306,6 +306,14 @@ export interface SMSMessage {
   db_id?: number;
   is_read?: boolean;
   read_at?: string | null;
+  media_urls?: Array<{
+    url: string;
+    content_type?: string;
+    filename?: string;
+    size?: number;
+    sha256?: string;
+  }>;
+  message_type?: 'SMS' | 'MMS';
   metadata?: Record<string, any>;
 }
 

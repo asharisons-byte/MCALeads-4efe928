@@ -9,6 +9,7 @@ import {
   sortSMSMessages,
   getLatestSMSMessageTimestampMs,
 } from '../services/messagingService';
+import { formatMmsPreviewText } from '../utils/smsMedia';
 
 interface HeaderProps {
   searchQuery: string;
@@ -380,7 +381,9 @@ export const Header: React.FC<HeaderProps> = ({
                               </span>
                             </div>
                             <p className="text-xs text-slate-300 line-clamp-2 mt-0.5 leading-snug">
-                              {msg.content || '(Empty message)'}
+                              {msg.content && msg.content.trim()
+                                ? msg.content
+                                : formatMmsPreviewText('', msg.media_urls) || '(Empty message)'}
                             </p>
                             {msg.phone_number && msg.phone_number !== businessLabel && (
                               <span className="text-[10px] font-mono text-slate-500 mt-1 block">

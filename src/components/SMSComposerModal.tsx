@@ -15,6 +15,7 @@ import {
   calculateSmsSegments,
   getLeadSMSHistory,
 } from '../services/messagingService';
+import { SMSMediaAttachments } from './SMSMediaAttachments';
 import {
   X,
   Sparkles,
@@ -535,9 +536,22 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
                         </div>
                       </div>
 
-                      <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap">
-                        {msg.content}
-                      </p>
+                      {msg.media_urls && msg.media_urls.length > 0 && (
+                        <SMSMediaAttachments
+                          media={msg.media_urls}
+                          smsDbId={msg.db_id}
+                          variant="bubble"
+                          isOutbound={!isInbound}
+                        />
+                      )}
+
+                      {msg.content && msg.content.trim() ? (
+                        <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap">
+                          {msg.content}
+                        </p>
+                      ) : (!msg.media_urls || msg.media_urls.length === 0) ? (
+                        <p className="text-xs text-slate-500 italic">(Empty message)</p>
+                      ) : null}
 
                       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
                         <span>
@@ -547,8 +561,9 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
                           </span>
                         </span>
                         <span>
-                          {msg.segments_count || 1}{' '}
-                          {(msg.segments_count || 1) === 1 ? 'segment' : 'segments'}
+                          {msg.media_urls && msg.media_urls.length > 0
+                            ? `MMS • ${msg.media_urls.length} ${msg.media_urls.length === 1 ? 'file' : 'files'}`
+                            : `${msg.segments_count || 1} ${(msg.segments_count || 1) === 1 ? 'segment' : 'segments'}`}
                         </span>
                       </div>
                     </div>

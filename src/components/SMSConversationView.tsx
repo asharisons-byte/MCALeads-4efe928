@@ -11,6 +11,8 @@ import {
 } from '../services/messagingService';
 import { generateSMSReply } from '../services/geminiService';
 import { SMSHistoryModal } from './SMSHistoryModal';
+import { SMSMediaAttachments } from './SMSMediaAttachments';
+import { formatMmsPreviewText } from '../utils/smsMedia';
 import {
   MessageSquare,
   Send,
@@ -197,7 +199,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
       .map((m) => ({
         direction: m.direction,
-        content: m.content,
+        content: m.content || formatMmsPreviewText('', m.media_urls),
       }));
 
     try {
@@ -207,7 +209,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         niche: lead.niche,
         recommendedService: lead.recommended_service,
         conversationHistory: structuredHistory,
-        inboundMessage: inboundMsg.content,
+        inboundMessage: inboundMsg.content || formatMmsPreviewText('', inboundMsg.media_urls),
       });
       if (aiReplyRequestIdRef.current !== requestId) return;
       setAiReplyContent(reply);
@@ -527,14 +529,30 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                       : 'bg-slate-800 text-slate-100 border border-slate-700/60 rounded-tl-none'
                   }`}
                 >
-                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                  {msg.media_urls && msg.media_urls.length > 0 && (
+                    <SMSMediaAttachments
+                      media={msg.media_urls}
+                      smsDbId={msg.db_id}
+                      variant="bubble"
+                      isOutbound={isOutbound}
+                    />
+                  )}
+                  {msg.content && msg.content.trim() ? (
+                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                  ) : (!msg.media_urls || msg.media_urls.length === 0) ? (
+                    <p className="italic opacity-65">(Empty message)</p>
+                  ) : null}
 
                   <div className="flex items-center justify-end gap-2 mt-1.5 pt-1 text-[10px] opacity-80">
-                    {msg.segments_count && (
+                    {msg.media_urls && msg.media_urls.length > 0 ? (
+                      <span>
+                        MMS • {msg.media_urls.length} {msg.media_urls.length === 1 ? 'file' : 'files'}
+                      </span>
+                    ) : typeof msg.segments_count === 'number' && msg.segments_count > 0 ? (
                       <span>
                         {msg.segments_count} {msg.segments_count === 1 ? 'segment' : 'segments'}
                       </span>
-                    )}
+                    ) : null}
                     {isOutbound && (
                       <span className="flex items-center gap-1">
                         {msg.status === 'FAILED' ? (

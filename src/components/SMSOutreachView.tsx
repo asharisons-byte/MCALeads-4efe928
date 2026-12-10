@@ -24,6 +24,8 @@ import {
 import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
 import { SophiaSmsAnalyzerPanel } from './SophiaSmsAnalyzerPanel';
+import { SMSMediaAttachments } from './SMSMediaAttachments';
+import { formatMmsPreviewText } from '../utils/smsMedia';
 import {
   MessageSquare,
   Search,
@@ -431,7 +433,16 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         const matchPhone = m.phone_number?.toLowerCase().includes(q) || m.phone_e164?.includes(q);
         const matchText = m.content.toLowerCase().includes(q);
         const matchIntent = m.reply_analysis?.intent.toLowerCase().includes(q);
-        return matchBiz || matchPhone || matchText || matchIntent;
+        const matchMedia =
+          (m.media_urls && m.media_urls.length > 0 && 'mms attachment'.includes(q)) ||
+          Boolean(
+            m.media_urls?.some(
+              (att) =>
+                att.filename?.toLowerCase().includes(q) ||
+                att.content_type?.toLowerCase().includes(q)
+            )
+          );
+        return matchBiz || matchPhone || matchText || matchIntent || matchMedia;
       }
       return true;
     });
@@ -907,6 +918,12 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                             </span>
                           )}
 
+                          {msg.media_urls && msg.media_urls.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-violet-500/20 text-violet-300 border border-violet-500/30">
+                              MMS
+                            </span>
+                          )}
+
                           {msg.opt_out_status && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300">
                               OPTED OUT
@@ -914,13 +931,34 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                           )}
                         </div>
 
-                        <p
-                          className={`text-xs line-clamp-2 leading-relaxed ${
-                            unread ? 'text-white font-medium' : 'text-slate-300'
-                          }`}
-                        >
-                          "{msg.content}"
-                        </p>
+                        {msg.content && msg.content.trim() ? (
+                          <p
+                            className={`text-xs line-clamp-2 leading-relaxed ${
+                              unread ? 'text-white font-medium' : 'text-slate-300'
+                            }`}
+                          >
+                            "{msg.content}"
+                          </p>
+                        ) : msg.media_urls && msg.media_urls.length > 0 ? (
+                          <p
+                            className={`text-xs leading-relaxed ${
+                              unread ? 'text-white font-medium' : 'text-slate-300'
+                            }`}
+                          >
+                            {formatMmsPreviewText('', msg.media_urls)}
+                          </p>
+                        ) : (
+                          <p className="text-xs italic text-slate-500">(Empty message)</p>
+                        )}
+
+                        {msg.media_urls && msg.media_urls.length > 0 && (
+                          <SMSMediaAttachments
+                            media={msg.media_urls}
+                            smsDbId={msg.db_id}
+                            variant="compact"
+                            isOutbound={isOutbound}
+                          />
+                        )}
 
                         <div className="flex items-center gap-3 mt-1.5 text-[11px] text-slate-400">
                           <span className="font-mono text-slate-400">{msg.phone_number}</span>
@@ -928,12 +966,17 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                           <span className={unread ? 'text-sky-300 font-semibold' : ''}>
                             {displayTimeLabel}
                           </span>
-                          {msg.segments_count && (
+                          {msg.media_urls && msg.media_urls.length > 0 ? (
+                            <>
+                              <span>•</span>
+                              <span>{msg.media_urls.length} {msg.media_urls.length === 1 ? 'media' : 'media files'}</span>
+                            </>
+                          ) : typeof msg.segments_count === 'number' && msg.segments_count > 0 ? (
                             <>
                               <span>•</span>
                               <span>{msg.segments_count} {msg.segments_count === 1 ? 'seg' : 'segs'}</span>
                             </>
-                          )}
+                          ) : null}
                         </div>
                       </div>
 

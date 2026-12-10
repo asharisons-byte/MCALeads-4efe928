@@ -379,6 +379,15 @@ export const smsMessages = pgTable('sms_messages', {
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   phone: text('phone').notNull(),
   message: text('message').notNull(),
+  mediaUrls: jsonb('media_urls').$type<
+    Array<{
+      url: string;
+      content_type?: string;
+      filename?: string;
+      size?: number;
+      sha256?: string;
+    }> | null
+  >(),
   direction: text('direction').notNull().default('Outbound'), // Outbound, Inbound
   status: text('status').notNull().default('Sent'), // Draft, Sent, Delivered, Failed, Replied
   provider: text('provider').default('Telnyx'),
