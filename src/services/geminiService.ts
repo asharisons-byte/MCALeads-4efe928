@@ -229,8 +229,16 @@ export async function generateSMSReply(options: {
   city?: string;
   niche?: string;
   recommendedService?: string;
+  leadId?: string;
+  phone?: string;
+  targetTimestamp?: string;
   conversationThread?: string;
-  conversationHistory?: Array<{ direction: 'INBOUND' | 'OUTBOUND' | string; content: string }>;
+  conversationHistory?: Array<{
+    direction: 'INBOUND' | 'OUTBOUND' | string;
+    content: string;
+    created_at?: string;
+    status?: string;
+  }>;
   inboundMessage: string;
 }): Promise<string> {
   const {
@@ -238,6 +246,9 @@ export async function generateSMSReply(options: {
     city,
     niche,
     recommendedService,
+    leadId,
+    phone,
+    targetTimestamp,
     conversationThread,
     conversationHistory: explicitHistory,
     inboundMessage,
@@ -248,20 +259,29 @@ export async function generateSMSReply(options: {
     throw new Error('Cannot generate a reply for an empty message.');
   }
 
+  const MAX_CLIENT_HISTORY = 80;
+
   const conversationHistory =
     Array.isArray(explicitHistory) && explicitHistory.length > 0
       ? explicitHistory
-          .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
-          .slice(-12)
+          .filter((m) => {
+            if (!m || typeof m.content !== 'string' || !m.content.trim()) return false;
+            const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+            if (isOutbound && String(m.status || '').toUpperCase() === 'FAILED') return false;
+            return true;
+          })
+          .slice(-MAX_CLIENT_HISTORY)
           .map((m) => ({
             direction: String(m.direction || '').toUpperCase() === 'OUTBOUND' ? 'OUTBOUND' : 'INBOUND',
             content: m.content.trim(),
+            ...(m.created_at ? { created_at: m.created_at } : {}),
+            ...(m.status ? { status: m.status } : {}),
           }))
       : conversationThread
       ? conversationThread
           .split('\n')
           .filter((line) => line.trim().length > 0)
-          .slice(-12)
+          .slice(-MAX_CLIENT_HISTORY)
           .map((line) => ({
             direction: line.startsWith('Sophia (us):') ? 'OUTBOUND' : 'INBOUND',
             content: line.replace(/^[^:]+:\s*/, '').trim(),
@@ -271,25 +291,43 @@ export async function generateSMSReply(options: {
   const payload = JSON.stringify({
     replyText: trimmedInbound,
     lead: {
+      lead_id: leadId,
+      phone,
       business_name: businessName,
       city,
       niche,
       recommended_service: recommendedService,
     },
+    leadId,
+    phone,
+    targetTimestamp,
     conversationHistory,
   });
+
+  let authToken: string | null = null;
+  try {
+    const { auth } = await import('../lib/firebase.js');
+    authToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+  } catch {
+    authToken = null;
+  }
 
   const maxClientAttempts = 2;
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= maxClientAttempts; attempt++) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 42000);
 
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+
       const res = await fetch('/api/ai/analyze-sms-reply', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: payload,
         signal: controller.signal,
       });

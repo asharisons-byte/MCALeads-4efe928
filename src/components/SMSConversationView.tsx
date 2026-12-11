@@ -182,35 +182,105 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
     setAiReplyError(null);
     setAiReplyLoading(true);
 
-    // Merge local freshly-fetched lead messages with any parent propMessages to avoid stale or partial context
-    const combinedByKey = new Map<string, SMSMessage>();
-    const addMessages = (list?: SMSMessage[]) => {
-      if (!Array.isArray(list)) return;
-      for (const m of list) {
-        if (!messageMatchesLead(m, lead)) continue;
-        const key = m.sms_id || (m.db_id ? `db-${m.db_id}` : `${m.direction}-${m.created_at}-${m.content}`);
-        combinedByKey.set(key, m);
-      }
-    };
-    addMessages(propMessages);
-    addMessages(messages);
-    addMessages([inboundMsg]);
-
-    const structuredHistory = Array.from(combinedByKey.values())
-      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-      .map((m) => ({
-        direction: m.direction,
-        content: m.content || formatMmsPreviewText('', m.media_urls),
-      }));
-
     try {
+      // Ensure we have full server + local history even if user clicked before initial sync completed
+      const freshHistory =
+        messages.length <= 1 ? await getLeadSMSHistory(lead, true).catch(() => messages) : messages;
+      if (aiReplyRequestIdRef.current !== requestId) return;
+
+      const combinedByKey = new Map<string, SMSMessage>();
+      const contentKeyToPrimary = new Map<string, string>();
+      const getMsgTimestamp = (m: SMSMessage) =>
+        new Date(m.sent_at || m.received_at || m.created_at || 0).getTime();
+
+      const addMessages = (list?: SMSMessage[]) => {
+        if (!Array.isArray(list)) return;
+        for (const m of list) {
+          if (!messageMatchesLead(m, lead)) continue;
+          const ts = getMsgTimestamp(m);
+          const trimmed = String(m.content || '').trim();
+          const primaryKey =
+            typeof m.db_id === 'number'
+              ? `db:${m.db_id}`
+              : m.provider_message_id
+              ? `pid:${m.provider_message_id}`
+              : m.sms_id
+              ? `sid:${m.sms_id}`
+              : `txt:${m.direction}:${ts}:${trimmed}`;
+          const contentBucket =
+            trimmed && Number.isFinite(ts) && ts > 0
+              ? `${m.direction}:${Math.floor(ts / 120000)}:${trimmed}`
+              : null;
+
+          const matchedKey = combinedByKey.has(primaryKey)
+            ? primaryKey
+            : contentBucket && contentKeyToPrimary.has(contentBucket)
+            ? contentKeyToPrimary.get(contentBucket)!
+            : primaryKey;
+
+          const existing = combinedByKey.get(matchedKey);
+          combinedByKey.set(matchedKey, existing ? { ...existing, ...m } : m);
+          if (contentBucket) contentKeyToPrimary.set(contentBucket, matchedKey);
+        }
+      };
+
+      addMessages(propMessages);
+      addMessages(freshHistory);
+      addMessages([inboundMsg]);
+
+      const sortedThread = Array.from(combinedByKey.values()).sort((a, b) => {
+        const diff = getMsgTimestamp(a) - getMsgTimestamp(b);
+        if (diff !== 0) return diff;
+        return (Number(a.db_id) || 0) - (Number(b.db_id) || 0);
+      });
+
+      const targetIndex = sortedThread.findIndex((m) => {
+        if (typeof inboundMsg.db_id === 'number' && m.db_id === inboundMsg.db_id) return true;
+        if (inboundMsg.provider_message_id && m.provider_message_id === inboundMsg.provider_message_id) return true;
+        if (inboundMsg.sms_id && m.sms_id === inboundMsg.sms_id) return true;
+        return (
+          m.direction === inboundMsg.direction &&
+          getMsgTimestamp(m) === getMsgTimestamp(inboundMsg) &&
+          String(m.content || '').trim() === String(inboundMsg.content || '').trim()
+        );
+      });
+
+      const threadUpToTarget =
+        targetIndex >= 0 ? sortedThread.slice(0, targetIndex + 1) : sortedThread;
+
+      const formatMessageForPrompt = (m: SMSMessage): string => {
+        const text = String(m.content || '').trim();
+        const mediaPreview =
+          m.media_urls && m.media_urls.length > 0
+            ? formatMmsPreviewText('', m.media_urls)
+            : '';
+        if (text && mediaPreview) return `${text} (${mediaPreview})`;
+        return text || mediaPreview;
+      };
+
+      const structuredHistory = threadUpToTarget
+        .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+        .map((m) => ({
+          direction: m.direction,
+          content: formatMessageForPrompt(m),
+          created_at: m.sent_at || m.received_at || m.created_at,
+          status: m.status,
+        }))
+        .filter((m) => Boolean(m.content));
+
+      const targetInboundContent = formatMessageForPrompt(inboundMsg);
+      const targetTsIso = inboundMsg.received_at || inboundMsg.sent_at || inboundMsg.created_at;
+
       const reply = await generateSMSReply({
         businessName: lead.business_name,
         city: lead.city,
         niche: lead.niche,
         recommendedService: lead.recommended_service,
+        leadId: lead.lead_id,
+        phone: lead.phone_e164 || lead.phone,
+        targetTimestamp: targetTsIso,
         conversationHistory: structuredHistory,
-        inboundMessage: inboundMsg.content || formatMmsPreviewText('', inboundMsg.media_urls),
+        inboundMessage: targetInboundContent,
       });
       if (aiReplyRequestIdRef.current !== requestId) return;
       setAiReplyContent(reply);
@@ -699,7 +769,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
 
           {/* Replying to preview */}
           <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-400 italic">
-            Replying to: "{aiReplyTarget.content}"
+            Replying to: "{aiReplyTarget.content || formatMmsPreviewText('', aiReplyTarget.media_urls)}"
           </div>
 
           {/* Generated content */}

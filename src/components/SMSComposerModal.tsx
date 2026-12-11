@@ -149,11 +149,12 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
 
   const { characterCount, segmentsCount } = calculateSmsSegments(content);
 
-  async function loadSmsHistory() {
+  async function loadSmsHistory(): Promise<SMSMessage[]> {
     setIsHistoryLoading(true);
     try {
       const history = await getLeadSMSHistory(lead, true);
       setHistoryMessages(history);
+      return history;
     } finally {
       setIsHistoryLoading(false);
     }
@@ -164,14 +165,16 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
     setActiveView('compose');
     setHistoryFilter('ALL');
     setHistorySearch('');
-    loadSmsHistory();
   }, [isOpen, lead.lead_id]);
 
-  // Resolve async initial SMS type & auto-generate on open if empty
+  // Load history first, then resolve async initial SMS type & auto-generate on open if empty
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
     async function initTypeAndDraft() {
+      const loadedHistory = await loadSmsHistory();
+      if (cancelled) return;
+
       let resolvedType = initialType;
       if (!resolvedType) {
         try {
@@ -184,9 +187,9 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
       setSmsType(resolvedType);
       if (!content && eligibility.canSend) {
         if (isConfirmFirstType(resolvedType)) {
-          handleGenerate(resolvedType);
+          handleGenerate(resolvedType, loadedHistory);
         } else {
-          handleGenerate(resolvedType);
+          handleGenerate(resolvedType, loadedHistory);
         }
       }
     }
@@ -237,13 +240,14 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
 
   if (!isOpen) return null;
 
-  async function handleGenerate(overrideSmsType?: SMSType) {
+  async function handleGenerate(overrideSmsType?: SMSType, overrideHistory?: SMSMessage[]) {
     setIsGenerating(true);
     setErrorMessage(null);
     try {
       const result = await generateSophiaSMS(lead, {
         smsType: overrideSmsType ?? smsType,
         personalizationLevel,
+        conversationHistory: overrideHistory ?? historyMessages,
       });
       setContent(result.content);
     } catch (err: any) {

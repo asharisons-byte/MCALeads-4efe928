@@ -100,9 +100,10 @@ async function generateAiContent(
     return null;
   }
 
+  const bypassCache = params.cacheTtlMs === 0;
   // Cache check
-  const cacheKey = `${params.responseMimeType || ''}_${params.temperature ?? 0.3}_${params.systemInstruction || ''}_${params.prompt.length}_${params.prompt.slice(0, 160)}`;
-  const cached = aiResponseCache.get(cacheKey);
+  const cacheKey = `${params.responseMimeType || ''}_${params.temperature ?? 0.3}_${params.systemInstruction || ''}_${params.prompt.length}_${params.prompt.slice(0, 160)}_${params.prompt.slice(-160)}`;
+  const cached = !bypassCache ? aiResponseCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > now) {
     return cached.data;
   }
@@ -131,7 +132,7 @@ async function generateAiContent(
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     }, 8000);
     const result = { text: resp?.text || '' };
-    aiResponseCache.set(cacheKey, { data: result, expiresAt: now + (params.cacheTtlMs || 300000) });
+    if (!bypassCache) aiResponseCache.set(cacheKey, { data: result, expiresAt: now + (params.cacheTtlMs ?? 300000) });
     return result;
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -651,7 +652,7 @@ app.post('/api/ai/generate-email', async (req, res) => {
 // Server-side AI SMS Generation Endpoint (Phase 2C)
 app.post('/api/ai/generate-sms', async (req, res) => {
   try {
-    const { lead, smsType, personalizationLevel, agencyConfig } = req.body;
+    const { lead, smsType, personalizationLevel, agencyConfig, conversationHistory } = req.body;
     if (!lead) {
       return res.status(400).json({ error: 'Lead data is required' });
     }
@@ -670,7 +671,8 @@ app.post('/api/ai/generate-sms', async (req, res) => {
         lead,
         smsType || 'Initial Outreach',
         personalizationLevel || 'High',
-        agencyConfig
+        agencyConfig,
+        Array.isArray(conversationHistory) ? conversationHistory : undefined
       );
       return res.json({
         source: 'gemini',
@@ -2746,7 +2748,8 @@ async function generateSMSWithGemini(
   lead: any,
   smsType: string = 'Initial Outreach',
   personalizationLevel: string = 'High',
-  agencyConfig?: any
+  agencyConfig?: any,
+  conversationHistory?: Array<{ direction?: string; content?: string; status?: string }>
 ): Promise<any> {
   const orig = lead.original_data || {};
   const gaps = lead.gaps || [];
@@ -2761,13 +2764,35 @@ async function generateSMSWithGemini(
     ? lead.notes.slice(0, 2).map((n: any) => n.content).join('; ')
     : 'None';
 
+  const validHistory = Array.isArray(conversationHistory)
+    ? conversationHistory
+        .filter((m) => {
+          if (!m || typeof m.content !== 'string' || !m.content.trim()) return false;
+          const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+          if (isOutbound && String(m.status || '').toUpperCase() === 'FAILED') return false;
+          return true;
+        })
+        .slice(-80)
+    : [];
+
+  const threadSummary =
+    validHistory.length > 0
+      ? validHistory
+          .map((m, idx) => {
+            const speaker =
+              String(m.direction || '').toUpperCase() === 'OUTBOUND' ? 'Sophia (us)' : businessName;
+            return `[${idx + 1}] ${speaker}: ${String(m.content || '').trim().slice(0, 1200)}`;
+          })
+          .join('\n')
+      : '';
+
   // ── LOOM VIDEO SMS — updated conversational prompt ─────────────────────────
   if (smsType === 'Loom Video Offer' || smsType === 'loom_video') {
     const loomPrompt = `You are Sophia, AI Sales Rep for ${senderAgency}.
 Write ONE short SMS to ${contactName || 'the owner'} at ${businessName} (${niche}, ${city}).
 
 CONTEXT: We identified an opportunity regarding ${businessName}'s online presence: ${gaps[0] || 'local search visibility'}.
-We have created a short 30-second Loom video showing exactly what we found.
+We have created a short 30-second Loom video showing exactly what we found.${threadSummary ? `\n\nPRIOR CHAT HISTORY (read all messages above so you do not repeat yourself):\n${threadSummary}` : ''}
 
 THE SMS MUST:
 1. Use this conversational structure:
@@ -2778,7 +2803,12 @@ THE SMS MUST:
 
 Return JSON: { "content": "SMS text here", "sms_type": "Loom Video Offer" }`;
 
-    const response = await generateAiContent(ai, { prompt: loomPrompt, responseMimeType: 'application/json', temperature: 0.4, cacheTtlMs: 300000 });
+    const response = await generateAiContent(ai, {
+      prompt: loomPrompt,
+      responseMimeType: 'application/json',
+      temperature: 0.4,
+      cacheTtlMs: threadSummary ? 0 : 300000,
+    });
     const parsed = safeJsonParse(response?.text, {});
     const content = parsed.content || `Hi ${contactName || 'there'} — Sophia from ${senderAgency} here. I noticed an opportunity with ${businessName}'s online presence in ${city} that could be worth a quick look. We created a short 30 second Loom Video for you, if you allow I can share? — Sophia`;
     const { characterCount, segmentsCount } = calculateSmsSegments(content);
@@ -2786,7 +2816,7 @@ Return JSON: { "content": "SMS text here", "sms_type": "Loom Video Offer" }`;
   }
 
   const prompt = `You are Sophia, the AI Sales Representative for ${senderAgency}.
-You must write a concise, conversational, highly professional B2B cold outreach SMS to this contractor/business.
+You must write ONE concise, conversational, highly professional B2B SMS to this contractor/business.
 
 ACTUAL VERIFIED PROSPECT DATA:
 - Business: ${businessName}
@@ -2799,18 +2829,21 @@ ACTUAL VERIFIED PROSPECT DATA:
 - Recommended Service: ${service}
 - Pipeline Stage: ${lead.pipeline_stage || 'New Lead'}
 - CRM Notes / Prior Context: ${notesSummary}
-
+${threadSummary ? `
+FULL CHRONOLOGICAL CHAT HISTORY (oldest to newest — read EVERY message above before deciding this SMS):
+${threadSummary}
+` : ''}
 SMS PARAMETERS:
 - Message Type: ${smsType} (Initial Outreach, Follow-Up, Audit Follow-Up, Information Follow-Up, Proposal Follow-Up, Re-Engagement)
 - Personalization Level: ${personalizationLevel} (Low, Medium, High)
 
 STRICT SMS CONSTRAINTS:
-1. PREFERRED LENGTH: Under 280 characters (strictly max 320 characters).
+1. PREFERRED LENGTH: Under 280 characters (strictly max 320 characters). Write ONLY ONE SMS message.
 2. TONE: Short, natural, professional, conversational, easy to read on mobile.
 3. NEVER use spammy words, fake urgency ("Act now!", "Urgent"), guaranteed numbers ("$10k guaranteed"), ALL CAPS, excessive punctuation, or generic placeholders like [Name].
 4. NEVER invent technical bugs or fake metrics if not in verified data.
-5. Identify yourself naturally as Sophia from ${senderAgency}.
-6. Low-friction conversational question at the end (e.g. "Would you be open to a quick breakdown?").
+5. ${threadSummary ? 'READ ALL ABOVE CHAT CAREFULLY: Do NOT re-introduce yourself if you already introduced yourself above, do NOT re-ask questions the prospect already answered, and directly build on their latest messages and the full thread context.' : `Identify yourself naturally as Sophia from ${senderAgency}.`}
+6. Low-friction conversational question or next step at the end aligned with what has already been discussed.
 
 Return a JSON object conforming strictly to this format:
 {
@@ -2823,7 +2856,7 @@ Return a JSON object conforming strictly to this format:
     prompt,
     responseMimeType: 'application/json',
     temperature: 0.3,
-    cacheTtlMs: 900000,
+    cacheTtlMs: threadSummary ? 0 : 900000,
   });
 
   const parsed = safeJsonParse(response?.text, {});

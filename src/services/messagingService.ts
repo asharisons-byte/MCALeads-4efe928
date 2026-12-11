@@ -1797,7 +1797,11 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
  */
 export async function generateSophiaSMS(
   lead: Lead,
-  options: { smsType?: SMSType; personalizationLevel?: PersonalizationLevel } = {}
+  options: {
+    smsType?: SMSType;
+    personalizationLevel?: PersonalizationLevel;
+    conversationHistory?: SMSMessage[];
+  } = {}
 ): Promise<{
   content: string;
   sms_type: SMSType;
@@ -1821,15 +1825,42 @@ export async function generateSophiaSMS(
     return generateLocalDeterministicSMS(lead, smsType, personalizationLevel, agencyConfig);
   }
 
+  let rawHistory = options.conversationHistory;
+  if (!Array.isArray(rawHistory) || rawHistory.length === 0) {
+    rawHistory = await getLeadSMSHistory(lead, false).catch(() => []);
+  }
+  const formattedHistory = (Array.isArray(rawHistory) ? rawHistory : [])
+    .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+    .sort((a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b))
+    .slice(-80)
+    .map((m) => {
+      const text = String(m.content || '').trim();
+      const mediaCount = Array.isArray(m.media_urls) ? m.media_urls.length : 0;
+      const mediaNote = mediaCount > 0 ? `[MMS with ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]` : '';
+      const content = text && mediaNote ? `${text} (${mediaNote})` : text || mediaNote;
+      return {
+        direction: m.direction,
+        content,
+        created_at: m.sent_at || m.received_at || m.created_at,
+        status: m.status,
+      };
+    })
+    .filter((m) => Boolean(m.content));
+
   try {
+    const token = await getAuthToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
     const res = await fetch('/api/ai/generate-sms', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         lead,
         smsType,
         personalizationLevel,
         agencyConfig,
+        conversationHistory: formattedHistory,
       }),
     });
 
@@ -2317,9 +2348,18 @@ export async function receiveInboundSMS(options: ReceiveSMSOptions): Promise<{
   const optOutCheck = detectOptOutKeyword(content);
   const isOptOut = optOutCheck.isOptOut;
 
-  // Analyze reply with Sophia (provide chronological ascending history)
-  const history = [...(await getSMSMessages(leadId))].sort(
-    (a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b)
+  // Analyze reply with Sophia (provide full chronological ascending history from DB + local cache)
+  const historyTargetLead =
+    lead ||
+    ({
+      lead_id: leadId,
+      phone: phoneVal.e164 || fromNumber || '',
+      phone_e164: phoneVal.e164 || '',
+    } as Lead);
+  const history = await getLeadSMSHistory(historyTargetLead, true).catch(async () =>
+    [...(await getSMSMessages(leadId))].sort(
+      (a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b)
+    )
   );
   const analysis = await analyzeSophiaReply(content, lead, history);
 
@@ -2476,13 +2516,37 @@ export async function analyzeSophiaReply(
   }
 
   try {
+    const formattedHistory = (Array.isArray(conversationHistory) ? conversationHistory : [])
+      .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+      .sort((a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b))
+      .slice(-80)
+      .map((m) => {
+        const text = String(m.content || '').trim();
+        const mediaCount = Array.isArray(m.media_urls) ? m.media_urls.length : 0;
+        const mediaNote = mediaCount > 0 ? `[MMS with ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]` : '';
+        const content = text && mediaNote ? `${text} (${mediaNote})` : text || mediaNote;
+        return {
+          direction: m.direction,
+          content,
+          created_at: m.sent_at || m.received_at || m.created_at,
+          status: m.status,
+        };
+      })
+      .filter((m) => Boolean(m.content));
+
+    const token = await getAuthToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
     const res = await fetch('/api/ai/analyze-sms-reply', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         replyText,
         lead,
-        conversationHistory,
+        leadId: lead?.lead_id,
+        phone: lead?.phone_e164 || lead?.phone,
+        conversationHistory: formattedHistory,
       }),
     });
 

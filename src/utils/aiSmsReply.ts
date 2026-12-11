@@ -3,6 +3,9 @@ import { GoogleGenAI, ThinkingLevel, type GenerateContentParameters } from '@goo
 export interface SmsConversationMessageInput {
   direction?: string;
   content?: string;
+  created_at?: string;
+  status?: string;
+  sms_type?: string;
 }
 
 export interface SmsReplyLeadInput {
@@ -42,9 +45,10 @@ export interface CandidateModelSpec {
 }
 
 export const SMS_REPLY_CANDIDATE_MODELS: CandidateModelSpec[] = [
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 9000 },
-  { model: 'gemini-3.1-flash-lite', timeoutMs: 7000 },
-  { model: 'gemini-2.5-flash', timeoutMs: 7000 },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 15000 },
+  { model: 'gemini-3.1-flash-lite', timeoutMs: 9000 },
+  { model: 'gemini-3.5-flash-lite', timeoutMs: 9000 },
+  { model: 'gemini-2.5-flash', timeoutMs: 8000 },
 ];
 
 export type GenerateContentInvoker = (params: GenerateContentParameters) => Promise<{
@@ -95,6 +99,9 @@ export function getSharedGeminiClient(): GoogleGenAI | null {
   return cachedGeminiClient;
 }
 
+const MAX_HISTORY_MESSAGES = 80;
+const MAX_THREAD_CHARS = 14000;
+
 export function buildSmsReplyPrompts(params: GenerateAiSmsReplyParams): {
   systemInstruction: string;
   contents: string;
@@ -105,42 +112,70 @@ export function buildSmsReplyPrompts(params: GenerateAiSmsReplyParams): {
   const recommendedService =
     String(params.lead?.recommended_service || 'Website Development').trim() || 'Website Development';
 
-  const recentHistory = Array.isArray(params.conversationHistory)
+  const normalizedHistory = Array.isArray(params.conversationHistory)
     ? params.conversationHistory
-        .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
-        .slice(-12)
+        .filter((m) => {
+          if (!m || typeof m.content !== 'string' || !m.content.trim()) return false;
+          const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+          const status = String(m.status || '').toUpperCase();
+          // Exclude undelivered failed outbound attempts so Sophia does not assume the prospect read them
+          if (isOutbound && status === 'FAILED') return false;
+          return true;
+        })
+        .slice(-MAX_HISTORY_MESSAGES)
     : [];
 
+  const formattedLines = normalizedHistory.map((m, idx) => {
+    const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+    const speaker = isOutbound ? 'Sophia (us)' : businessName;
+    const cleanedContent = String(m.content || '').trim().slice(0, 1200);
+    return `[${idx + 1}] ${speaker}: ${cleanedContent}`;
+  });
+
+  // Fit within MAX_THREAD_CHARS while preserving all recent messages (and opening line if truncated)
+  let selectedLines = formattedLines;
+  if (formattedLines.join('\n').length > MAX_THREAD_CHARS && formattedLines.length > 2) {
+    const kept: string[] = [];
+    let totalChars = 0;
+    const openingLine = formattedLines[0];
+    const reserve = openingLine.length + 40;
+    for (let i = formattedLines.length - 1; i >= 1; i--) {
+      const line = formattedLines[i];
+      if (totalChars + line.length + 1 > MAX_THREAD_CHARS - reserve) break;
+      kept.unshift(line);
+      totalChars += line.length + 1;
+    }
+    selectedLines = [openingLine, '... (earlier messages omitted for length) ...', ...kept];
+  }
+
   const thread =
-    recentHistory.length > 0
-      ? recentHistory
-          .map((m) => {
-            const speaker =
-              String(m.direction || '').toUpperCase() === 'OUTBOUND' ? 'Sophia (us)' : businessName;
-            const cleanedContent = String(m.content || '').trim().slice(0, 600);
-            return `${speaker}: ${cleanedContent}`;
-          })
-          .join('\n')
+    selectedLines.length > 0
+      ? selectedLines.join('\n')
       : 'No prior messages.';
 
   const latestReply = String(params.replyText || '').trim().slice(0, 1200);
 
   const systemInstruction = [
     'You are Sophia, a professional B2B SMS outreach agent for Marketing Charm Agency. You help local service businesses get websites and improve their online presence.',
-    'Write a single short, natural, conversational SMS reply (ideally under 160 characters, strictly max 320 characters).',
+    'CRITICAL INSTRUCTION: Before writing your reply, read the ENTIRE chronological chat history above from message [1] through the latest message.',
+    'Use the full chat above to decide the most accurate single reply:',
+    '- Track what stage the conversation is already in (whether you already introduced yourself, whether identity was already confirmed, what offers/links/demos/prices were already discussed, and what commitments or scheduling details were already mentioned).',
+    '- Remember every detail the prospect already told you earlier in the chat (such as whether they already have a website, their concerns, budget, availability, or objections) — NEVER re-ask a question they already answered or repeat a pitch you already sent earlier.',
+    '- If the prospect sent multiple consecutive SMS messages or a brief reply like "Yes", "Okay", "Sounds good", "How much?", or "Tomorrow works", interpret it in light of ALL preceding messages above it and address every open question cleanly.',
+    'Write ONE single short, natural, conversational SMS reply (ideally under 160 characters, strictly max 320 characters).',
     'Rules:',
     '- Sound human, warm, respectful, and not salesy.',
-    '- If they confirmed identity -> ask about their website or how customers request a quote.',
-    '- If skeptical or think it is a scam -> briefly reassure them you are Sophia from Marketing Charm Agency doing local business outreach, and pivot naturally.',
-    '- If they already have a website -> acknowledge it and pivot to improving visibility or getting more leads.',
-    '- If interested -> suggest a quick call or sharing the demo site you built for them.',
-    '- If they want to handle it via text -> continue naturally via text and ask about their quote process.',
+    '- Introduce yourself as Sophia from Marketing Charm Agency ONLY if you have not already done so earlier in the thread.',
+    '- If they confirmed identity and you have not yet asked about their website or quote process -> ask about their website or how customers request a quote.',
+    '- If skeptical or think it is a scam -> briefly reassure them you are Sophia from Marketing Charm Agency doing local business outreach, and pivot naturally based on prior messages.',
+    '- If they already have a website (stated now or earlier in the chat) -> acknowledge it and pivot to improving visibility, reviews, or getting more leads rather than pitching a brand-new site.',
+    '- If interested -> suggest the next concrete step based on the thread (e.g., a quick call or sharing the demo site if not already shared).',
+    '- If they want to handle it via text -> continue naturally via text.',
     '- If they say they have no website -> treat as a positive opening and pivot cleanly to the value of a quick demo.',
     '- If hostile, blunt, angry, or not interested (even if rude) -> stay calm and polite, thank them briefly for their time, and respectfully close the conversation without arguing or pushing.',
     '- Never mention that you are an AI.',
-    '- Introduce yourself as Sophia from Marketing Charm Agency only if you have not already done so in the thread.',
     '- No hashtags; no emojis unless the prospect used one.',
-    '- Output ONLY the SMS reply text itself — no labels, no preamble, and no surrounding quotation marks.',
+    '- Output ONLY the single SMS reply text itself — no labels, no preamble, no bullet lists, and no surrounding quotation marks.',
   ].join('\n');
 
   const contents = [
@@ -150,10 +185,10 @@ export function buildSmsReplyPrompts(params: GenerateAiSmsReplyParams): {
     `- Trade: ${niche}`,
     `- Service we offer them: ${recommendedService}`,
     '',
-    'CONVERSATION SO FAR:',
+    'FULL CHRONOLOGICAL CHAT HISTORY (oldest to newest — read all messages above before replying):',
     thread,
     '',
-    'THEIR LATEST INBOUND SMS (respond professionally as Sophia):',
+    'LATEST INBOUND SMS TO REPLY TO (write one proper Sophia reply accounting for the full chat above):',
     latestReply,
   ].join('\n');
 
@@ -200,7 +235,7 @@ function extractTextFromResponse(response: any): string {
 }
 
 function classifyGeminiError(err: any): {
-  kind: 'auth' | 'not_found' | 'rate_limit' | 'transient' | 'other';
+  kind: 'auth' | 'not_found' | 'rate_limit' | 'timeout' | 'transient' | 'other';
   status?: number;
   message: string;
 } {
@@ -241,16 +276,21 @@ function classifyGeminiError(err: any): {
 
   if (
     status === 408 ||
+    status === 504 ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('TIMED OUT') ||
+    upper.includes('ETIMEDOUT')
+  ) {
+    return { kind: 'timeout', status: status || 504, message };
+  }
+
+  if (
     status === 500 ||
     status === 502 ||
     status === 503 ||
-    status === 504 ||
     upper.includes('UNAVAILABLE') ||
     upper.includes('OVERLOADED') ||
-    upper.includes('TIMEOUT') ||
-    upper.includes('TIMED OUT') ||
     upper.includes('ECONNRESET') ||
-    upper.includes('ETIMEDOUT') ||
     upper.includes('FETCH FAILED') ||
     upper.includes('NETWORK')
   ) {
@@ -307,7 +347,7 @@ export async function generateAiSmsReply(
 
   const candidateModels = options?.candidateModels ?? SMS_REPLY_CANDIDATE_MODELS;
   const baseRetryDelayMs = options?.retryDelayMs ?? 450;
-  const overallBudgetMs = options?.overallBudgetMs ?? 24000;
+  const overallBudgetMs = options?.overallBudgetMs ?? 36000;
   const startedAt = Date.now();
 
   const { systemInstruction, contents } = buildSmsReplyPrompts(params);
@@ -354,7 +394,7 @@ export async function generateAiSmsReply(
           response?.candidates?.[0]?.finishReason ||
           response?.promptFeedback?.blockReason ||
           'EMPTY_TEXT';
-        console.warn(
+        console.info(
           `[AI SMS Reply] Model ${spec.model} returned empty text (attempt ${attempt}, reason=${lastFinishReason}).`
         );
 
@@ -378,12 +418,19 @@ export async function generateAiSmsReply(
         }
 
         if (classified.kind === 'not_found') {
-          console.warn(`[AI SMS Reply] Model ${spec.model} unavailable (404), falling back to next model.`);
+          console.info(`[AI SMS Reply] Model ${spec.model} unavailable (404), falling back to next model.`);
           break; // Immediately move to next model
         }
 
-        console.warn(
-          `[AI SMS Reply] Model ${spec.model} failed (attempt ${attempt}, kind=${classified.kind}): ${classified.message}`
+        if (classified.kind === 'timeout') {
+          console.info(
+            `[AI SMS Reply] Model ${spec.model} timed out after ${callTimeoutMs}ms, failing over immediately to next model.`
+          );
+          break; // Do not spend another full timeout retrying the same slow model
+        }
+
+        console.info(
+          `[AI SMS Reply] Model ${spec.model} recoverable error (attempt ${attempt}, kind=${classified.kind}): ${classified.message}`
         );
 
         const canRetrySameModel =

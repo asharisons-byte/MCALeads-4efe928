@@ -265,4 +265,64 @@ test('AI SMS Smart Reply generation & resilience', async (t) => {
       }
     }
   });
+
+  await t.test('reads full >12 message chat above, excludes failed outbound attempts, and enforces single-SMS reply instructions', () => {
+    const history = [
+      { direction: 'OUTBOUND', content: 'Opening message #1: We already noticed your website oakridgeplumbing.com' },
+      { direction: 'INBOUND', content: 'Yes, we built oakridgeplumbing.com last year' },
+      { direction: 'OUTBOUND', content: 'Undelivered error draft that failed to send', status: 'FAILED' },
+      ...Array.from({ length: 14 }, (_, idx) => ({
+        direction: idx % 2 === 0 ? 'OUTBOUND' : 'INBOUND',
+        content: `Turn message #${idx + 3}`,
+      })),
+      { direction: 'INBOUND', content: 'Sounds good, Tuesday afternoon works' },
+    ];
+
+    const { systemInstruction, contents } = buildSmsReplyPrompts({
+      replyText: 'Sounds good, Tuesday afternoon works',
+      lead: { business_name: 'Oakridge Plumbing', city: 'Bend' },
+      conversationHistory: history,
+    });
+
+    assert.match(systemInstruction, /read the ENTIRE chronological chat history/i);
+    assert.match(systemInstruction, /Write ONE single short/i);
+    assert.ok(contents.includes('Opening message #1: We already noticed your website oakridgeplumbing.com'));
+    assert.ok(contents.includes('Yes, we built oakridgeplumbing.com last year'));
+    assert.ok(contents.includes('Turn message #16'));
+    assert.ok(contents.includes('Sounds good, Tuesday afternoon works'));
+    assert.equal(contents.includes('Undelivered error draft that failed to send'), false);
+  });
+
+  await t.test('fails over immediately on timeout without retrying the slow timed-out model', async () => {
+    const attemptedModels: string[] = [];
+
+    const result = await generateAiSmsReply(
+      {
+        replyText: 'Sounds good, when can we talk?',
+        lead: { business_name: 'Cascade Heating' },
+      },
+      {
+        retryDelayMs: 5,
+        candidateModels: [
+          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 25 },
+          { model: 'gemini-3.1-flash-lite', timeoutMs: 200 },
+        ],
+        invoker: async (params) => {
+          attemptedModels.push(params.model);
+          if (params.model === 'gemini-4-hydrogen') {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            return { text: 'Too slow' };
+          }
+          return { text: 'Does tomorrow around 10am work for a quick 5-minute call?' };
+        },
+      }
+    );
+
+    assert.deepEqual(attemptedModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.equal(result.model, 'gemini-3.1-flash-lite');
+    assert.equal(
+      result.suggested_response,
+      'Does tomorrow around 10am work for a quick 5-minute call?'
+    );
+  });
 });

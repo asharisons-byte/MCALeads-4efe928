@@ -91,16 +91,99 @@ router.get('/ai/env-check', async (req: Request, res: Response) => {
 
 router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
   try {
-    const { replyText, lead, conversationHistory } = req.body || {};
+    const {
+      replyText,
+      lead,
+      conversationHistory,
+      leadId,
+      phone,
+      targetTimestamp,
+    } = req.body || {};
 
     if (!replyText || !String(replyText).trim()) {
       return res.status(400).json({ error: 'replyText is required' });
     }
 
+    let mergedHistory: Array<{
+      direction?: string;
+      content?: string;
+      created_at?: string;
+      status?: string;
+    }> = Array.isArray(conversationHistory) ? conversationHistory : [];
+
+    const resolvedLeadId =
+      (typeof leadId === 'string' && leadId.trim()) ||
+      (lead && typeof lead.lead_id === 'string' && lead.lead_id.trim()) ||
+      (lead && typeof lead.id === 'number' ? String(lead.id) : '');
+    const resolvedPhone =
+      (typeof phone === 'string' && phone.trim()) ||
+      (lead && typeof lead.phone_e164 === 'string' && lead.phone_e164.trim()) ||
+      (lead && typeof lead.phone === 'string' && lead.phone.trim()) ||
+      '';
+
+    // If caller is authenticated and provides a lead/phone reference, merge server DB history
+    // so AI Reply always has the full chronological chat above even if client state was partial.
+    if (resolvedLeadId || resolvedPhone) {
+      try {
+        const authUser = await resolveOptionalAuthUser(req);
+        if (authUser?.uid) {
+          const dbUser = await resolveDbUserByAuth(authUser);
+          if (dbUser) {
+            const dbHistoryResult = await getDbLeadSmsHistory({
+              user: dbUser,
+              leadIdentifier: resolvedLeadId || `unlinked:${resolvedPhone}`,
+              phone: resolvedPhone || undefined,
+            });
+            if (dbHistoryResult.status === 'ok' && Array.isArray(dbHistoryResult.messages) && dbHistoryResult.messages.length > 0) {
+              const targetTs =
+                typeof targetTimestamp === 'string' && targetTimestamp.trim()
+                  ? new Date(targetTimestamp).getTime()
+                  : Number.isFinite(Number(targetTimestamp))
+                  ? Number(targetTimestamp)
+                  : NaN;
+
+              const dbItems = dbHistoryResult.messages
+                .filter((m: any) => {
+                  const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+                  if (isOutbound && String(m.status || '').toUpperCase() === 'FAILED') return false;
+                  if (Number.isFinite(targetTs) && targetTs > 0) {
+                    const mTs = new Date(m.sentAt || m.createdAt || 0).getTime();
+                    if (Number.isFinite(mTs) && mTs > targetTs + 1000) return false;
+                  }
+                  return true;
+                })
+                .map((m: any) => {
+                  const mediaCount = Array.isArray(m.mediaUrls) ? m.mediaUrls.length : 0;
+                  const text = String(m.message || '').trim();
+                  const content =
+                    text ||
+                    (mediaCount > 0
+                      ? `[MMS with ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
+                      : '');
+                  return {
+                    direction: String(m.direction || 'OUTBOUND').toUpperCase(),
+                    content,
+                    created_at: m.sentAt || m.createdAt || undefined,
+                    status: m.status,
+                  };
+                })
+                .filter((m: any) => Boolean(m.content));
+
+              if (dbItems.length > mergedHistory.length) {
+                mergedHistory = dbItems;
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: continue with client-provided conversationHistory
+      }
+    }
+
     const result = await generateAiSmsReply({
       replyText: String(replyText),
       lead,
-      conversationHistory,
+      conversationHistory: mergedHistory,
     });
 
     return res.json({
