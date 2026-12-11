@@ -22,6 +22,9 @@ import {
   Activity,
   Layers,
   Zap,
+  Search,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   fetchIntegrationsStatus,
@@ -46,6 +49,11 @@ export const IntegrationsView: React.FC = () => {
   const [webhookEvents, setWebhookEvents] = useState<WebhookEventRecord[]>([]);
   const [automationRuns, setAutomationRuns] = useState<AutomationRunRecord[]>([]);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [webhookLimit, setWebhookLimit] = useState<number>(250);
+  const [webhookStatusFilter, setWebhookStatusFilter] = useState<string>('ALL');
+  const [webhookSearch, setWebhookSearch] = useState<string>('');
+  const [loadingWebhooks, setLoadingWebhooks] = useState<boolean>(false);
+  const [expandedWebhookIds, setExpandedWebhookIds] = useState<Set<number>>(new Set());
 
   // Simulation Studio State
   const [simPhone, setSimPhone] = useState<string>('+15035550144');
@@ -65,12 +73,34 @@ export const IntegrationsView: React.FC = () => {
   const [triggeringWorkflow, setTriggeringWorkflow] = useState<boolean>(false);
   const [workflowResult, setWorkflowResult] = useState<any>(null);
 
+  const reloadWebhooks = async (overrides?: {
+    limit?: number;
+    status?: string;
+    search?: string;
+  }) => {
+    setLoadingWebhooks(true);
+    try {
+      const w = await fetchWebhookEvents({
+        limit: overrides?.limit ?? webhookLimit,
+        status: overrides?.status ?? webhookStatusFilter,
+        search: overrides?.search ?? webhookSearch,
+      });
+      setWebhookEvents(w);
+    } finally {
+      setLoadingWebhooks(false);
+    }
+  };
+
   const loadAll = async () => {
     setRefreshing(true);
     try {
       const [statusRes, webhooks, runs] = await Promise.all([
         fetchIntegrationsStatus(),
-        fetchWebhookEvents(),
+        fetchWebhookEvents({
+          limit: webhookLimit,
+          status: webhookStatusFilter,
+          search: webhookSearch,
+        }),
         fetchAutomationRuns(),
       ]);
       setStatusData(statusRes.integrations);
@@ -640,31 +670,80 @@ export const IntegrationsView: React.FC = () => {
       {/* TAB 3: WEBHOOK EVENTS LOG */}
       {activeTab === 'webhooks' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
             <span className="text-slate-400">
-              Live log of all incoming HTTP callbacks from Telnyx Voice, Telnyx SMS, and n8n stored in Google Cloud SQL.
+              Live log of incoming HTTP callbacks from Telnyx Voice, Telnyx SMS/MMS, and n8n ({webhookEvents.length} shown).
             </span>
-            <button
-              onClick={async () => {
-                const w = await fetchWebhookEvents();
-                setWebhookEvents(w);
-              }}
-              className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1"
-            >
-              <RefreshCw className="w-3 h-3" /> Refresh Logs
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
+                <input
+                  type="text"
+                  value={webhookSearch}
+                  onChange={(e) => setWebhookSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void reloadWebhooks({ search: webhookSearch });
+                    }
+                  }}
+                  placeholder="Search phone, event ID, lead..."
+                  className="bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-56"
+                />
+              </div>
+
+              <select
+                value={webhookStatusFilter}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setWebhookStatusFilter(next);
+                  void reloadWebhooks({ status: next });
+                }}
+                className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="PROCESSED">PROCESSED</option>
+                <option value="UNMATCHED_LEAD">UNMATCHED_LEAD</option>
+                <option value="FAILED">FAILED</option>
+                <option value="IGNORED">IGNORED</option>
+              </select>
+
+              <select
+                value={webhookLimit}
+                onChange={(e) => {
+                  const next = Number(e.target.value) || 250;
+                  setWebhookLimit(next);
+                  void reloadWebhooks({ limit: next });
+                }}
+                className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value={100}>Last 100</option>
+                <option value={250}>Last 250</option>
+                <option value={500}>Last 500</option>
+                <option value={1000}>Last 1,000</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => void reloadWebhooks()}
+                disabled={loadingWebhooks}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingWebhooks ? 'animate-spin' : ''}`} /> Refresh Logs
+              </button>
+            </div>
           </div>
 
           {webhookEvents.length === 0 ? (
             <div className="p-8 rounded-2xl bg-[#0d121f] border border-slate-800 text-center space-y-2">
               <Terminal className="w-8 h-8 text-slate-500 mx-auto" />
-              <div className="text-sm font-bold text-slate-300">No Webhook Events Recorded Yet</div>
+              <div className="text-sm font-bold text-slate-300">No Matching Webhook Events Found</div>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Incoming webhook events from Telnyx Voice, SMS, and n8n will be logged here in real-time. Use the Simulation Studio to test!
+                Incoming webhook events from Telnyx Voice, SMS/MMS, and n8n will be logged here in real-time. Try clearing filters or refreshing.
               </p>
             </div>
           ) : (
-            <div className="rounded-2xl bg-[#0d121f] border border-slate-800 overflow-hidden">
+            <div className="rounded-2xl bg-[#0d121f] border border-slate-800 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-900/80 border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
                   <tr>
@@ -673,28 +752,93 @@ export const IntegrationsView: React.FC = () => {
                     <th className="p-3">Event Type</th>
                     <th className="p-3">Status</th>
                     <th className="p-3">Received At</th>
+                    <th className="p-3">Payload Summary</th>
                     <th className="p-3 text-right">Details</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
-                  {webhookEvents.map((evt) => (
-                    <tr key={evt.id} className="hover:bg-slate-900/40 transition-colors font-mono">
-                      <td className="p-3 text-slate-500">#{evt.id}</td>
-                      <td className="p-3 font-sans font-semibold text-white">{evt.provider}</td>
-                      <td className="p-3 text-indigo-300">{evt.eventType}</td>
-                      <td className="p-3">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">
-                          {evt.processingStatus}
-                        </span>
-                      </td>
-                      <td className="p-3 text-slate-400 text-[11px]">
-                        {new Date(evt.createdAt).toLocaleTimeString()}
-                      </td>
-                      <td className="p-3 text-right">
-                        <span className="text-[10px] text-slate-500 font-sans">Stored in Cloud SQL</span>
-                      </td>
-                    </tr>
-                  ))}
+                  {webhookEvents.map((evt) => {
+                    const p = (evt.payloadReference && typeof evt.payloadReference === 'object'
+                      ? evt.payloadReference
+                      : {}) as Record<string, any>;
+                    const statusUpper = String(evt.processingStatus || 'PROCESSED').toUpperCase();
+                    const statusBadgeClass =
+                      statusUpper === 'FAILED'
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                        : statusUpper === 'UNMATCHED_LEAD'
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                        : statusUpper === 'IGNORED'
+                        ? 'bg-slate-700/60 text-slate-300 border border-slate-600'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+                    const isExpanded = expandedWebhookIds.has(evt.id);
+
+                    return (
+                      <React.Fragment key={evt.id}>
+                        <tr className="hover:bg-slate-900/40 transition-colors font-mono">
+                          <td className="p-3 text-slate-500">#{evt.id}</td>
+                          <td className="p-3 font-sans font-semibold text-white">{evt.provider}</td>
+                          <td className="p-3 text-indigo-300">{evt.eventType}</td>
+                          <td className="p-3">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${statusBadgeClass}`}>
+                              {evt.processingStatus}
+                            </span>
+                          </td>
+                          <td className="p-3 text-slate-300 text-[11px] whitespace-nowrap">
+                            {new Date(evt.createdAt).toLocaleString()}
+                          </td>
+                          <td className="p-3 text-[11px] text-slate-300 font-mono">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                              {p.from && <span>from: <strong className="text-white">{String(p.from)}</strong></span>}
+                              {p.to && <span>to: <strong className="text-slate-200">{String(p.to)}</strong></span>}
+                              {typeof p.mediaCount === 'number' && p.mediaCount > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 text-[10px]">
+                                  MMS ({p.mediaCount})
+                                </span>
+                              )}
+                              {p.matchedLeadId !== undefined && p.matchedLeadId !== null && (
+                                <span className="text-emerald-300">lead #{String(p.matchedLeadId)}</span>
+                              )}
+                              {p.smsId !== undefined && p.smsId !== null && (
+                                <span className="text-sky-300">sms #{String(p.smsId)}</span>
+                              )}
+                              {!p.from && !p.to && evt.externalEventId && (
+                                <span className="text-slate-400 truncate max-w-[200px]">{evt.externalEventId}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExpandedWebhookIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(evt.id)) next.delete(evt.id);
+                                  else next.add(evt.id);
+                                  return next;
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[10px] text-slate-300 font-sans font-semibold"
+                            >
+                              {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                              <span>Payload</span>
+                            </button>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="bg-slate-950/80">
+                            <td colSpan={7} className="p-3">
+                              <div className="text-[10px] text-slate-400 font-mono mb-1">
+                                External ID: {evt.externalEventId || 'N/A'}
+                              </div>
+                              <pre className="text-[11px] text-slate-300 font-mono bg-slate-900 border border-slate-800 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap">
+                                {JSON.stringify(evt.payloadReference ?? {}, null, 2)}
+                              </pre>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

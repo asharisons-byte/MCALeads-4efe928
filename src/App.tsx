@@ -227,16 +227,30 @@ export function App() {
           : undefined) ||
         leads.find((l) => messageMatchesLead(msg, l));
 
+      const isUnlinked = Boolean(
+        msg.is_unlinked ||
+          !msg.lead_id ||
+          String(msg.lead_id).startsWith('unlinked:')
+      );
+      const fallbackPhone = msg.phone_e164 || msg.phone_number || msg.raw_phone || '';
+      const last10 = fallbackPhone.replace(/\D/g, '').slice(-10);
+
       const targetLead: Lead =
         matchedLead ||
         ({
           id: typeof msg.metadata?.leadDbId === 'number' ? msg.metadata.leadDbId : undefined,
           lead_id:
             msg.lead_id ||
-            (msg.metadata?.leadDbId !== undefined ? String(msg.metadata.leadDbId) : msg.sms_id),
-          business_name: msg.business_name || msg.phone_number || msg.phone_e164 || 'Contractor',
+            (msg.metadata?.leadDbId !== undefined
+              ? String(msg.metadata.leadDbId)
+              : last10.length >= 10
+              ? `unlinked:${last10}`
+              : msg.sms_id),
+          business_name:
+            msg.business_name ||
+            (isUnlinked ? msg.phone_number || msg.phone_e164 || 'Unknown Number' : msg.phone_number || msg.phone_e164 || 'Contractor'),
           contact_name: msg.contact_name,
-          phone: msg.phone_e164 || msg.phone_number || msg.raw_phone || '',
+          phone: fallbackPhone,
           phone_e164: msg.phone_e164 || undefined,
           city: '',
           niche: 'Contractor',

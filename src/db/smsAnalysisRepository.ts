@@ -17,6 +17,7 @@ import {
   SophiaSmsProcessingStatus,
   SophiaSmsScoreTier,
 } from '../types.js';
+import { formatMmsPreviewText, normalizeSmsMediaList } from '../utils/smsMedia.js';
 
 export interface CollectedSmsConversation {
   conversationKey: string;
@@ -443,7 +444,9 @@ function buildDeduplicatedMessageList(rawMessages: any[]): SophiaSmsConversation
   const out: SophiaSmsConversationMessage[] = [];
 
   for (const m of sortedRaw) {
-    const text = String(m.message ?? m.content ?? '').trim();
+    const rawText = String(m.message ?? m.content ?? '').trim();
+    const media = normalizeSmsMediaList(m.mediaUrls ?? m.media_urls);
+    const text = rawText || (media.length > 0 ? formatMmsPreviewText('', media) : '');
     const dirUpper: 'INBOUND' | 'OUTBOUND' =
       String(m.direction || '').toLowerCase() === 'inbound' ? 'INBOUND' : 'OUTBOUND';
     const tsMs = parseTsMs(m.sentAt || m.createdAt || m.timestamp);

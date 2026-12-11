@@ -177,9 +177,24 @@ export async function testIntegrationConnection(service: string): Promise<Integr
 /**
  * Fetch historical incoming webhook events from Cloud SQL database
  */
-export async function fetchWebhookEvents(): Promise<WebhookEventRecord[]> {
+export interface FetchWebhookEventsOptions {
+  limit?: number;
+  status?: string;
+  provider?: string;
+  search?: string;
+}
+
+export async function fetchWebhookEvents(
+  options: FetchWebhookEventsOptions = {}
+): Promise<WebhookEventRecord[]> {
   try {
-    const res = await fetch('/api/integrations/webhooks/history');
+    const params = new URLSearchParams();
+    params.set('limit', String(options.limit ?? 250));
+    if (options.status && options.status !== 'ALL') params.set('status', options.status);
+    if (options.provider && options.provider !== 'ALL') params.set('provider', options.provider);
+    if (options.search && options.search.trim()) params.set('search', options.search.trim());
+
+    const res = await fetch(`/api/integrations/webhooks/history?${params.toString()}`);
     if (!res.ok) return [];
     const data = await res.json();
     return data.events || [];

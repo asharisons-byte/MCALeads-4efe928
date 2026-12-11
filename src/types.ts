@@ -306,6 +306,7 @@ export interface SMSMessage {
   db_id?: number;
   is_read?: boolean;
   read_at?: string | null;
+  is_unlinked?: boolean;
   media_urls?: Array<{
     url: string;
     content_type?: string;
@@ -318,12 +319,13 @@ export interface SMSMessage {
 }
 
 export interface LeadSMSUnreadInfo {
-  leadDbId: number;
+  leadDbId: number | null;
   leadId: string;
   unreadCount: number;
   latestMessage: string;
   latestMessageId: number;
   latestAt: string;
+  isUnlinked?: boolean;
 }
 
 export type SophiaSmsCategory =
@@ -341,6 +343,8 @@ export type SophiaSmsProcessingStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' |
 export type SophiaSmsScoreTier = 'Very High' | 'High' | 'Medium' | 'Low' | 'Not Qualified';
 
 export type SophiaSmsAnalyzerFilter =
+  | 'ALL'
+  | 'UNLINKED'
   | 'ALL_ANALYZED'
   | 'POTENTIAL_LEADS'
   | 'VERY_HIGH_POTENTIAL'

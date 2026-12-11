@@ -583,11 +583,25 @@ function mapServerSmsRecord(r: any): SMSMessage {
   const pid = r.externalMessageId || `srv_${dirUpper === 'INBOUND' ? 'in' : 'out'}_${r.id}`;
   const status = normalizeServerSmsStatus(r.status, dirUpper, text);
   const { characterCount, segmentsCount } = calculateSmsSegments(text);
+  const last10 = normalizePhoneLast10(norm.valid ? norm.e164 : rawPhone);
+  const rawLeadId =
+    r.leadId !== undefined && r.leadId !== null && String(r.leadId).trim() !== ''
+      ? String(r.leadId)
+      : r.leadDbId !== undefined && r.leadDbId !== null
+      ? String(r.leadDbId)
+      : last10.length >= 10
+      ? `unlinked:${last10}`
+      : '';
+  const isUnlinked = Boolean(
+    r.isUnlinked ??
+      ((r.leadDbId === null || r.leadDbId === undefined) &&
+        (!rawLeadId || rawLeadId.startsWith('unlinked:')))
+  );
 
   return {
     sms_id: `sms-${dirUpper === 'INBOUND' ? 'in' : 'out'}-${r.id ?? pid}`,
     db_id: typeof r.id === 'number' ? r.id : undefined,
-    lead_id: String(r.leadId || r.leadDbId || ''),
+    lead_id: rawLeadId,
     business_name: r.businessName || undefined,
     contact_name: r.contactName || undefined,
     phone_number: norm.valid ? norm.display : rawPhone,
@@ -608,6 +622,7 @@ function mapServerSmsRecord(r: any): SMSMessage {
     opt_out_status: status === 'OPTED_OUT',
     is_read: typeof r.isRead === 'boolean' ? r.isRead : dirUpper === 'OUTBOUND',
     read_at: r.readAt ?? null,
+    is_unlinked: isUnlinked,
     metadata: {
       provider: r.provider || (dirUpper === 'INBOUND' ? 'Telnyx Inbound Webhook' : 'Telnyx Messaging v2'),
       leadDbId: r.leadDbId,
@@ -2015,11 +2030,16 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   activity: ActivityEvent;
 }> {
   const { lead, content, smsType = 'Initial Outreach', personalizationLevel = 'High', recipientPhone } = options;
+  const isUnlinked = Boolean(
+    (lead as any).is_unlinked ||
+      String(lead.lead_id || '').startsWith('unlinked:') ||
+      (!lead.id && !lead.lead_id)
+  );
   const phoneVal = validateAndNormalizePhone(recipientPhone || lead.phone);
 
   const eligibility = checkSMSEligibility(lead, phoneVal);
   if (!eligibility.canSend) {
-    if (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED') {
+    if (!isUnlinked && (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED')) {
       await markLeadFailSmsAfterAttempt(
         lead,
         eligibility.reason || 'Invalid or blocked phone number for SMS',
@@ -2041,6 +2061,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     firstConnectionLabel?: string;
   } | null = null;
   let serverMarkedFailSms = false;
+  let resolvedServerLeadId = lead.lead_id;
 
   try {
     const token = await getAuthToken();
@@ -2074,9 +2095,12 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       }
       providerMessageId = data.provider_message_id || providerMessageId;
       serverContacted = data.contacted || null;
+      if (data.lead_id) {
+        resolvedServerLeadId = String(data.lead_id);
+      }
       status = 'SENT'; // accepted by Telnyx; final delivery is only known from the carrier report
 
-      if (data.dbSynced === false) {
+      if (!isUnlinked && data.dbSynced === false) {
         await fetch(`/api/leads/${encodeURIComponent(lead.lead_id)}/sms`, {
           method: 'POST',
           headers: {
@@ -2111,7 +2135,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     const errReason = e?.message || 'SMS send failed';
     await saveSMSMessage({
       sms_id: `sms-fail-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      lead_id: lead.lead_id,
+      lead_id: resolvedServerLeadId,
       contact_id: lead.contact_name,
       business_name: lead.business_name,
       contact_name: lead.contact_name,
@@ -2131,19 +2155,22 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       updated_at: failTs,
       consent_status: 'IMPLIED',
       opt_out_status: false,
+      is_unlinked: isUnlinked,
       metadata: {
         provider: 'Telnyx Messaging Network',
         error: errReason,
       },
     }).catch(() => {});
 
-    await markLeadFailSmsAfterAttempt(
-      lead,
-      errReason,
-      phoneVal.display || lead.phone,
-      providerMessageId,
-      { serverAlreadyUpdated: serverMarkedFailSms }
-    ).catch(() => {});
+    if (!isUnlinked) {
+      await markLeadFailSmsAfterAttempt(
+        lead,
+        errReason,
+        phoneVal.display || lead.phone,
+        providerMessageId,
+        { serverAlreadyUpdated: serverMarkedFailSms }
+      ).catch(() => {});
+    }
 
     throw e instanceof Error ? e : new Error('Failed to send SMS');
   }
@@ -2153,7 +2180,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
 
   const message: SMSMessage = {
     sms_id: smsId,
-    lead_id: lead.lead_id,
+    lead_id: resolvedServerLeadId,
     contact_id: lead.contact_name,
     business_name: lead.business_name,
     contact_name: lead.contact_name,
@@ -2174,6 +2201,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     updated_at: timestamp,
     consent_status: 'IMPLIED',
     opt_out_status: false,
+    is_unlinked: isUnlinked,
     metadata: {
       provider: 'Telnyx Messaging Network',
       sender_name: 'Sophia (AI Sales Rep)',
@@ -2183,14 +2211,14 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
 
   await saveSMSMessage(message);
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { leadId: lead.lead_id } }));
+    window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { leadId: resolvedServerLeadId } }));
   }
 
   // 1. Record Lead Activity Timeline before refreshing UI listeners
   const activity: ActivityEvent = {
     id: `act-sms-${Date.now()}`,
     activity_id: `act-sms-${Date.now()}`,
-    lead_id: lead.lead_id,
+    lead_id: resolvedServerLeadId,
     lead_name: lead.business_name,
     timestamp,
     type: 'sms_sent',
@@ -2208,6 +2236,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       segments_count: segmentsCount,
       sms_type: smsType,
       provider_message_id: providerMessageId,
+      unlinked: isUnlinked,
     },
   };
 
@@ -2216,7 +2245,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   // 2. Log in Communication Service
   try {
     saveCommunication({
-      lead_id: lead.lead_id,
+      lead_id: resolvedServerLeadId,
       channel: 'SMS',
       direction: 'OUTBOUND',
       status: 'DELIVERED',
@@ -2234,34 +2263,36 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   }
 
   // 3. New Lead -> Contacted and 1st connection -> SMS-1 in the main DB as soon as SMS goes out
-  const contactedOk = await markLeadContacted(lead.lead_id, 'SMS', lead.pipeline_stage);
-  const normalizedStage = String(lead.pipeline_stage || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[-_\s]+/g, ' ');
-  const wasNewLead = !normalizedStage || normalizedStage === 'new lead' || normalizedStage === 'new';
+  if (!isUnlinked) {
+    const contactedOk = await markLeadContacted(lead.lead_id, 'SMS', lead.pipeline_stage);
+    const normalizedStage = String(lead.pipeline_stage || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[-_\s]+/g, ' ');
+    const wasNewLead = !normalizedStage || normalizedStage === 'new lead' || normalizedStage === 'new';
 
-  if (!contactedOk && typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('lead-stage-changed', {
-        detail: {
-          leadId: lead.lead_id,
-          changed: Boolean(serverContacted?.changed) || wasNewLead,
-          status: serverContacted?.status || (wasNewLead ? 'Contacted' : lead.pipeline_stage),
-          channel: 'SMS',
-          firstConnectionAttempt:
-            serverContacted?.firstConnectionAttempt || lead.first_connection_attempt || timestamp,
-          firstConnectionLabel:
-            serverContacted?.firstConnectionLabel ||
-            lead.first_connection_label ||
-            (!lead.first_connection_attempt ? 'SMS-1' : undefined),
-        },
-      })
-    );
+    if (!contactedOk && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('lead-stage-changed', {
+          detail: {
+            leadId: lead.lead_id,
+            changed: Boolean(serverContacted?.changed) || wasNewLead,
+            status: serverContacted?.status || (wasNewLead ? 'Contacted' : lead.pipeline_stage),
+            channel: 'SMS',
+            firstConnectionAttempt:
+              serverContacted?.firstConnectionAttempt || lead.first_connection_attempt || timestamp,
+            firstConnectionLabel:
+              serverContacted?.firstConnectionLabel ||
+              lead.first_connection_label ||
+              (!lead.first_connection_attempt ? 'SMS-1' : undefined),
+          },
+        })
+      );
+    }
   }
 
-  // Replying to a lead clears its unread SMS indicator for the active user (including phone-matched leads)
-  await markLeadSMSAsRead(lead.lead_id, undefined, phoneVal.e164 || lead.phone_e164 || lead.phone);
+  // Replying to a lead clears its unread SMS indicator for the active user (including phone-matched & unlinked threads)
+  await markLeadSMSAsRead(resolvedServerLeadId, undefined, phoneVal.e164 || lead.phone_e164 || lead.phone);
 
   return { success: true, message, activity };
 }

@@ -47,6 +47,8 @@ interface SophiaSmsAnalyzerPanelProps {
 }
 
 const FILTER_OPTIONS: { id: SophiaSmsAnalyzerFilter; label: string }[] = [
+  { id: 'ALL', label: 'All Conversations' },
+  { id: 'UNLINKED', label: 'Unknown Numbers' },
   { id: 'POTENTIAL_LEADS', label: 'Potential Leads' },
   { id: 'VERY_HIGH_POTENTIAL', label: 'Very High Potential' },
   { id: 'READY_TO_BUY', label: 'Ready to Buy' },
@@ -234,6 +236,8 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
 
   const filterCounts = useMemo(() => {
     const counts: Record<SophiaSmsAnalyzerFilter, number> = {
+      ALL: conversations.length,
+      UNLINKED: 0,
       ALL_ANALYZED: 0,
       POTENTIAL_LEADS: 0,
       VERY_HIGH_POTENTIAL: 0,
@@ -247,6 +251,9 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
     };
 
     for (const c of conversations) {
+      if (!c.isLinkedToLead) {
+        counts.UNLINKED += 1;
+      }
       if (c.analysisVersion > 0 || c.processingStatus === 'COMPLETED') {
         counts.ALL_ANALYZED += 1;
       }
@@ -275,8 +282,35 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
 
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const digitsQuery = searchQuery.replace(/\D/g, '');
     return conversations.filter((c) => {
-      if (activeFilter === 'ALL_ANALYZED') {
+      if (q) {
+        const phoneDigits = `${c.phone || ''}${c.phoneLast10 || ''}`.replace(/\D/g, '');
+        const matchBiz = c.businessName.toLowerCase().includes(q);
+        const matchPhone =
+          c.phone.toLowerCase().includes(q) ||
+          (digitsQuery.length >= 3 && phoneDigits.includes(digitsQuery));
+        const matchService = c.identifiedServiceOpportunity.toLowerCase().includes(q);
+        const matchLatest = (c.latestIncomingMessage || '').toLowerCase().includes(q);
+        const matchReason = c.reasonSummary.toLowerCase().includes(q);
+        const matchCategory = c.category.toLowerCase().includes(q);
+        const matchKey = c.conversationKey.toLowerCase().includes(q);
+        return (
+          matchBiz ||
+          matchPhone ||
+          matchService ||
+          matchLatest ||
+          matchReason ||
+          matchCategory ||
+          matchKey
+        );
+      }
+
+      if (activeFilter === 'ALL') {
+        return true;
+      } else if (activeFilter === 'UNLINKED') {
+        return !c.isLinkedToLead;
+      } else if (activeFilter === 'ALL_ANALYZED') {
         if (c.analysisVersion === 0 && c.processingStatus !== 'COMPLETED') return false;
       } else if (activeFilter === 'POTENTIAL_LEADS') {
         if (
@@ -306,15 +340,6 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
         if (c.category !== 'Opted Out') return false;
       } else if (activeFilter === 'UNCLASSIFIED') {
         if (c.category !== 'Uncertain' && c.category !== 'Unclassified') return false;
-      }
-
-      if (q) {
-        const matchBiz = c.businessName.toLowerCase().includes(q);
-        const matchPhone = c.phone.toLowerCase().includes(q);
-        const matchService = c.identifiedServiceOpportunity.toLowerCase().includes(q);
-        const matchLatest = (c.latestIncomingMessage || '').toLowerCase().includes(q);
-        const matchReason = c.reasonSummary.toLowerCase().includes(q);
-        return matchBiz || matchPhone || matchService || matchLatest || matchReason;
       }
 
       return true;
@@ -355,7 +380,9 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
     tone: string;
     filter?: SophiaSmsAnalyzerFilter;
   }[] = [
-    { label: 'Analyzed', value: metrics.totalAnalyzed, tone: 'text-white', filter: 'ALL_ANALYZED' },
+    { label: 'All Threads', value: conversations.length, tone: 'text-white', filter: 'ALL' },
+    { label: 'Unknown Numbers', value: filterCounts.UNLINKED, tone: 'text-amber-300', filter: 'UNLINKED' },
+    { label: 'Analyzed', value: metrics.totalAnalyzed, tone: 'text-slate-100', filter: 'ALL_ANALYZED' },
     { label: 'Potential Leads', value: metrics.potentialLeadsCount, tone: 'text-sky-400', filter: 'POTENTIAL_LEADS' },
     { label: 'High-Potential (75+)', value: metrics.highPotentialCount, tone: 'text-emerald-400', filter: 'VERY_HIGH_POTENTIAL' },
     { label: 'Interested', value: metrics.interestedCount, tone: 'text-sky-300', filter: 'INTERESTED' },
@@ -585,13 +612,32 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search lead, phone, opportunity..."
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setShowLimit(8);
+                  }}
+                  placeholder="Search all SMS, phone, text..."
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
                 />
               </div>
             </div>
           </div>
+
+          {searchQuery.trim() && (
+            <div className="px-3 py-1.5 rounded-lg bg-sky-950/40 border border-sky-500/30 text-[11px] text-sky-200 flex items-center justify-between gap-2">
+              <span>
+                Searching across all <strong className="text-white">{conversations.length}</strong> conversations —{' '}
+                <strong className="text-sky-300">{filteredConversations.length}</strong> match{filteredConversations.length === 1 ? '' : 'es'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-sky-300 hover:text-white font-semibold"
+              >
+                Clear search
+              </button>
+            </div>
+          )}
 
           {/* Sophia's Potential Leads & Analyzed Conversations */}
           {loading && !overview ? (
@@ -661,7 +707,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
                             ) : (
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-950/40 text-amber-300 border border-amber-500/30">
                                 <UserX className="w-3 h-3" />
-                                Unlinked Prospect
+                                Unknown Number
                               </span>
                             )}
                             {item.needsReanalysis && (

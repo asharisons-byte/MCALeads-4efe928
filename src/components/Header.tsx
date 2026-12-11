@@ -363,6 +363,11 @@ export const Header: React.FC<HeaderProps> = ({
                     {unreadSms.slice(0, 10).map((msg) => {
                       const businessLabel = resolveBusinessLabel(msg);
                       const timeLabel = formatRelativeSmsTime(msg);
+                      const isUnlinked = Boolean(
+                        msg.is_unlinked ||
+                          !msg.lead_id ||
+                          String(msg.lead_id).startsWith('unlinked:')
+                      );
                       return (
                         <button
                           key={typeof msg.db_id === 'number' ? `db-${msg.db_id}` : msg.sms_id}
@@ -373,8 +378,15 @@ export const Header: React.FC<HeaderProps> = ({
                           <span className="mt-1.5 w-2 h-2 rounded-full bg-blue-400 shrink-0" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-white truncate">
-                                {businessLabel}
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-semibold text-white truncate">
+                                  {businessLabel}
+                                </span>
+                                {isUnlinked && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
+                                    Unknown
+                                  </span>
+                                )}
                               </span>
                               <span className="text-[10px] font-mono text-slate-400 shrink-0">
                                 {timeLabel}

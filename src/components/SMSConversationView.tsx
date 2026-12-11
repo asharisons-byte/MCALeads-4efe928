@@ -173,6 +173,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
 
   const phoneVal = validateAndNormalizePhone(lead.phone);
   const eligibility = checkSMSEligibility(lead, phoneVal);
+  const isUnlinked = Boolean(!lead.id && String(lead.lead_id || '').startsWith('unlinked:'));
 
   async function generateAIReply(inboundMsg: SMSMessage) {
     const requestId = ++aiReplyRequestIdRef.current;
@@ -328,10 +329,15 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
             <MessageSquare className="w-4 h-4 text-sky-400" />
           </div>
           <div className="truncate">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="font-bold text-xs text-white truncate">
                 {lead.business_name}
               </span>
+              {isUnlinked && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  Unknown Number
+                </span>
+              )}
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
                   eligibility.canSend
@@ -588,7 +594,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                   </div>
                 )}
 
-                {msg.direction === 'INBOUND' && isConfirmationReply(msg.content) && (
+                {!isUnlinked && msg.direction === 'INBOUND' && isConfirmationReply(msg.content) && (
                   <div className="mt-1.5 flex justify-start">
                     <button
                       onClick={() => onOpenComposer(undefined, 'Website Hook')}

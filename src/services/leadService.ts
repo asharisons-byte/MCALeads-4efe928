@@ -53,7 +53,7 @@ export async function markLeadContacted(
   channel: string = 'Outreach',
   previousStage?: string
 ): Promise<boolean> {
-  if (!leadId) return false;
+  if (!leadId || String(leadId).startsWith('unlinked:')) return false;
 
   const isSms = String(channel).toUpperCase().includes('SMS');
 

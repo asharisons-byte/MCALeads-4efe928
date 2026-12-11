@@ -162,7 +162,7 @@ test('SMS Unread / Read Notification System', async (t) => {
       });
       assert.equal(wh2.status, 200);
 
-      // Unmatched sender phone webhook succeeds gracefully without creating unread on any lead
+      // Unmatched sender phone webhook succeeds and records as an unlinked thread (visible to Admin only, not SDR)
       const whUnknown = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -185,15 +185,17 @@ test('SMS Unread / Read Notification System', async (t) => {
 
   await t.test('Per-user unread counts, preview, and multi-user isolation work cleanly', async () => {
     const adminSummary = await getDbUnreadSmsSummary(adminUser);
-    assert.equal(adminSummary.totalUnread, 2);
+    assert.equal(adminSummary.totalUnread, 3);
     assert.equal(adminSummary.unreadByLead['LEAD-TEST-001']?.unreadCount, 2);
     assert.equal(adminSummary.unreadByLead['LEAD-TEST-001']?.latestMessage, 'Can you call at 3pm?');
+    assert.equal(adminSummary.unreadByLead['unlinked:8885550000']?.unreadCount, 1);
 
     const sdrSummary = await getDbUnreadSmsSummary(sdrAssigned);
     assert.equal(sdrSummary.totalUnread, 2);
     assert.equal(sdrSummary.unreadByLead['LEAD-TEST-001']?.unreadCount, 2);
+    assert.equal(sdrSummary.unreadByLead['unlinked:8885550000'], undefined);
 
-    // Other SDR cannot see unassigned lead's unread SMS
+    // Other SDR cannot see unassigned lead's or unlinked number's unread SMS
     const otherSummary = await getDbUnreadSmsSummary(otherSdr);
     assert.equal(otherSummary.totalUnread, 0);
     assert.equal(otherSummary.unreadByLead['LEAD-TEST-001'], undefined);
@@ -210,7 +212,7 @@ test('SMS Unread / Read Notification System', async (t) => {
     const otherInbound = await getDbInboundSms(undefined, { user: otherSdr });
     assert.equal(otherInbound.length, 0);
 
-    // Admin opens SMS conversation -> clears ONLY for Admin
+    // Admin opens lead SMS conversation -> clears ONLY LEAD-TEST-001 for Admin (unlinked thread still has 1)
     const adminMark = await markDbSmsMessagesAsRead({
       user: adminUser,
       leadIdentifier: 'LEAD-TEST-001',
@@ -219,7 +221,8 @@ test('SMS Unread / Read Notification System', async (t) => {
     assert.equal(adminMark.unreadCount, 0);
 
     const adminAfterRead = await getDbUnreadSmsSummary(adminUser);
-    assert.equal(adminAfterRead.totalUnread, 0);
+    assert.equal(adminAfterRead.totalUnread, 1);
+    assert.equal(adminAfterRead.unreadByLead['LEAD-TEST-001'], undefined);
 
     // Assigned SDR STILL sees 2 unread messages
     const sdrStillUnread = await getDbUnreadSmsSummary(sdrAssigned);

@@ -376,7 +376,7 @@ export const callSummaries = pgTable('call_summaries', {
 
 export const smsMessages = pgTable('sms_messages', {
   id: serial('id').primaryKey(),
-  leadId: integer('lead_id').references(() => leads.id).notNull(),
+  leadId: integer('lead_id').references(() => leads.id),
   phone: text('phone').notNull(),
   message: text('message').notNull(),
   mediaUrls: jsonb('media_urls').$type<
@@ -405,8 +405,7 @@ export const smsReadStates = pgTable(
       .references(() => smsMessages.id, { onDelete: 'cascade' })
       .notNull(),
     leadId: integer('lead_id')
-      .references(() => leads.id, { onDelete: 'cascade' })
-      .notNull(),
+      .references(() => leads.id, { onDelete: 'cascade' }),
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),

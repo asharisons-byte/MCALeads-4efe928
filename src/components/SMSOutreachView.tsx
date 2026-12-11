@@ -58,15 +58,32 @@ interface SMSOutreachViewProps {
   currentUserRole?: string | null;
 }
 
+function isUnlinkedSmsRecord(msg: SMSMessage, resolvedLead?: Lead): boolean {
+  if (resolvedLead) return false;
+  return Boolean(
+    msg.is_unlinked ||
+      !msg.lead_id ||
+      String(msg.lead_id).startsWith('unlinked:')
+  );
+}
+
 function buildFallbackLeadFromMessage(msg: SMSMessage): Lead {
+  const phone = msg.phone_e164 || msg.phone_number || msg.raw_phone || '';
+  const last10 = phone.replace(/\D/g, '').slice(-10);
+  const isUnlinked = isUnlinkedSmsRecord(msg);
   const leadId =
     msg.lead_id ||
-    (msg.metadata?.leadDbId !== undefined ? String(msg.metadata.leadDbId) : msg.sms_id);
-  const phone = msg.phone_e164 || msg.phone_number || msg.raw_phone || '';
+    (msg.metadata?.leadDbId !== undefined
+      ? String(msg.metadata.leadDbId)
+      : last10.length >= 10
+      ? `unlinked:${last10}`
+      : msg.sms_id);
   return {
     id: typeof msg.metadata?.leadDbId === 'number' ? msg.metadata.leadDbId : undefined,
     lead_id: leadId,
-    business_name: msg.business_name || msg.phone_number || 'Contractor',
+    business_name:
+      msg.business_name ||
+      (isUnlinked ? msg.phone_number || msg.phone_e164 || 'Unknown Number' : msg.phone_number || 'Contractor'),
     contact_name: msg.contact_name,
     phone,
     phone_e164: msg.phone_e164 || undefined,
@@ -182,7 +199,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   }, [loadArchiveSummary]);
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterTab, setFilterTab] = useState<'ALL' | 'OUTBOUND' | 'INBOUND' | 'OPTED_OUT'>('ALL');
+  const [filterTab, setFilterTab] = useState<'ALL' | 'OUTBOUND' | 'INBOUND' | 'UNLINKED' | 'OPTED_OUT'>('ALL');
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [activeThreadLead, setActiveThreadLead] = useState<Lead | null>(null);
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
@@ -397,6 +414,9 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     const total = uniqueMessages.length;
     const outbound = uniqueMessages.filter((m) => m.direction === 'OUTBOUND').length;
     const inbound = uniqueMessages.filter((m) => m.direction === 'INBOUND').length;
+    const unlinked = uniqueMessages.filter((m) =>
+      isUnlinkedSmsRecord(m, resolveLeadForMessage(m))
+    ).length;
     const unreadInbound = uniqueMessages.filter((m) => isMessageUnread(m)).length;
     const uniqueLeads = new Set(uniqueMessages.map((m) => m.lead_id)).size;
     const optOutCount = optOuts.length;
@@ -406,31 +426,43 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       total,
       outbound,
       inbound,
+      unlinked,
       unreadInbound,
       uniqueLeads,
       optOutCount,
       optOutRate,
     };
-  }, [uniqueMessages, optOuts, isMessageUnread]);
+  }, [uniqueMessages, optOuts, isMessageUnread, resolveLeadForMessage]);
 
   // Filtered & WhatsApp-style sorted Messages:
   // 1) All unread received (inbound) SMS pinned at the very top (newest first)
   // 2) All other messages sorted newest first by created_at / sent_at / db_id
   const filteredMessages = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const digitsQuery = searchQuery.replace(/\D/g, '');
     const filtered = uniqueMessages.filter((m) => {
+      const resolvedLead = resolveLeadForMessage(m);
+      const isUnlinked = isUnlinkedSmsRecord(m, resolvedLead);
+
       // Tab filter
       if (filterTab === 'OUTBOUND' && m.direction !== 'OUTBOUND') return false;
       if (filterTab === 'INBOUND' && m.direction !== 'INBOUND') return false;
+      if (filterTab === 'UNLINKED' && !isUnlinked) return false;
       if (filterTab === 'OPTED_OUT' && !m.opt_out_status && m.status !== 'OPTED_OUT') return false;
 
       // Unread filter
       if (unreadOnly && !isMessageUnread(m)) return false;
 
       // Search query
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchBiz = m.business_name?.toLowerCase().includes(q);
-        const matchPhone = m.phone_number?.toLowerCase().includes(q) || m.phone_e164?.includes(q);
+      if (q) {
+        const matchBiz =
+          m.business_name?.toLowerCase().includes(q) ||
+          resolvedLead?.business_name?.toLowerCase().includes(q);
+        const phoneDigits = `${m.phone_e164 || ''}${m.phone_number || ''}${m.raw_phone || ''}`.replace(/\D/g, '');
+        const matchPhone =
+          m.phone_number?.toLowerCase().includes(q) ||
+          m.phone_e164?.toLowerCase().includes(q) ||
+          (digitsQuery.length >= 3 && phoneDigits.includes(digitsQuery));
         const matchText = m.content.toLowerCase().includes(q);
         const matchIntent = m.reply_analysis?.intent.toLowerCase().includes(q);
         const matchMedia =
@@ -442,16 +474,16 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                 att.content_type?.toLowerCase().includes(q)
             )
           );
-        return matchBiz || matchPhone || matchText || matchIntent || matchMedia;
+        return Boolean(matchBiz || matchPhone || matchText || matchIntent || matchMedia);
       }
       return true;
     });
 
     return sortSMSMessages(filtered, {
       unreadSmsByLead,
-      prioritizeUnread: filterTab === 'INBOUND' || filterTab === 'ALL',
+      prioritizeUnread: filterTab === 'INBOUND' || filterTab === 'ALL' || filterTab === 'UNLINKED',
     });
-  }, [uniqueMessages, filterTab, unreadOnly, isMessageUnread, searchQuery, unreadSmsByLead]);
+  }, [uniqueMessages, filterTab, unreadOnly, isMessageUnread, searchQuery, unreadSmsByLead, resolveLeadForMessage]);
 
   function handleOpenComposer(lead: Lead, prefill?: string, stepType?: SMSType) {
     setComposerLead(lead);
@@ -726,7 +758,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           {/* Controls Bar */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row items-center justify-between gap-3">
             <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto">
-              {(['ALL', 'OUTBOUND', 'INBOUND', 'OPTED_OUT'] as const).map((tab) => (
+              {(['ALL', 'OUTBOUND', 'INBOUND', 'UNLINKED', 'OPTED_OUT'] as const).map((tab) => (
                 <button
                   key={tab}
                   onClick={() => setFilterTab(tab)}
@@ -743,6 +775,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                       ? `Outbound (${metrics.outbound})`
                       : tab === 'INBOUND'
                       ? `Inbound Replies (${metrics.inbound})`
+                      : tab === 'UNLINKED'
+                      ? `Unknown Numbers (${metrics.unlinked})`
                       : `Opted Out (${metrics.optOutCount})`}
                   </span>
                   {tab === 'INBOUND' && metrics.unreadInbound > 0 && (
@@ -842,6 +876,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
               <div className="divide-y divide-slate-800/80">
                 {filteredMessages.map((msg) => {
                   const lead = resolveLeadForMessage(msg);
+                  const isUnlinked = isUnlinkedSmsRecord(msg, lead);
                   const isOutbound = msg.direction === 'OUTBOUND';
                   const isFailed = msg.status === 'FAILED';
                   const unread = isMessageUnread(msg);
@@ -859,6 +894,10 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                     activeThreadLead &&
                     ((lead && activeThreadLead.lead_id === lead.lead_id) ||
                       (msg.lead_id && activeThreadLead.lead_id === msg.lead_id));
+                  const rowTitle =
+                    lead?.business_name ||
+                    msg.business_name ||
+                    (isUnlinked ? msg.phone_number || msg.phone_e164 || 'Unknown Number' : 'Contractor');
 
                   return (
                     <div
@@ -873,7 +912,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                       }`}
                     >
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1">
+                        <div className="flex items-center flex-wrap gap-2 mb-1">
                           {unread && (
                             <span
                               className="w-2 h-2 rounded-full bg-sky-400 shrink-0"
@@ -903,8 +942,14 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                           </span>
 
                           <span className="font-bold text-xs text-white truncate">
-                            {msg.business_name || lead?.business_name || 'Contractor'}
+                            {rowTitle}
                           </span>
+
+                          {isUnlinked && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              Unknown Number
+                            </span>
+                          )}
 
                           {unread && (
                             <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-sky-500 text-white">
