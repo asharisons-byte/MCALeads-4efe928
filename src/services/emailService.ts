@@ -10,6 +10,7 @@ import {
 import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, markLeadContacted } from './leadService.js';
 import { saveCommunication } from './communicationService.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 const DRAFTS_KEY = 'mca_email_drafts_v1';
 
@@ -101,7 +102,7 @@ export async function generateSophiaEmail(
   const personalizationLevel = options.personalizationLevel || detectPersonalizationLevel(lead);
 
   try {
-    const response = await fetch('/api/ai/generate-email', {
+    const response = await authFetch('/api/ai/generate-email', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

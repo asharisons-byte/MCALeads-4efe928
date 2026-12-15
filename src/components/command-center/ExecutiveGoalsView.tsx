@@ -67,6 +67,12 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
         <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
           {goals.map((goal) => {
             const isEditing = editingGoalId === goal.goal_id;
+            const timeframe = goal.timeframe || goal.period;
+            const pacingStatus = goal.pacing_status || goal.status;
+            const metricUnit = goal.metric_unit || goal.unit || '';
+            const progressPct =
+              goal.progress_pct ??
+              (goal.target_value > 0 ? Math.round((goal.current_value / goal.target_value) * 100) : 0);
             return (
               <div
                 key={goal.goal_id}
@@ -75,20 +81,20 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-400">
-                      {goal.timeframe} Goal
+                      {timeframe} Goal
                     </span>
                     <h4 className="text-sm font-bold text-white">{goal.title}</h4>
                   </div>
                   <span
                     className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                      goal.pacing_status === 'Ahead'
+                      pacingStatus === 'Ahead' || pacingStatus === 'Achieved'
                         ? 'bg-emerald-950 text-emerald-300'
-                        : goal.pacing_status === 'On Track'
+                        : pacingStatus === 'On Track'
                         ? 'bg-blue-950 text-blue-300'
                         : 'bg-amber-950 text-amber-300'
                     }`}
                   >
-                    {goal.pacing_status}
+                    {pacingStatus}
                   </span>
                 </div>
 
@@ -98,9 +104,9 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
                     <span className="text-slate-400 font-medium">Current:</span>
                     <div className="flex items-center gap-2">
                       <span className="text-base font-black text-white">
-                        {goal.metric_unit === '$'
+                        {metricUnit === '$'
                           ? `$${goal.current_value.toLocaleString()}`
-                          : `${goal.current_value} ${goal.metric_unit}`}
+                          : `${goal.current_value} ${metricUnit}`}
                       </span>
                       <span className="text-slate-500">/</span>
                       {isEditing ? (
@@ -130,9 +136,9 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
                           className="text-slate-400 font-bold hover:text-indigo-400 flex items-center gap-1 group"
                         >
                           <span>
-                            {goal.metric_unit === '$'
+                            {metricUnit === '$'
                               ? `$${goal.target_value.toLocaleString()}`
-                              : `${goal.target_value} ${goal.metric_unit}`}
+                              : `${goal.target_value} ${metricUnit}`}
                           </span>
                           <Edit2 className="w-3 h-3 opacity-0 group-hover:opacity-100 transition-opacity" />
                         </button>
@@ -144,17 +150,17 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
                   <div className="w-full bg-mca-hover rounded-full h-2 overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-500 ${
-                        goal.progress_pct >= 90
+                        progressPct >= 90
                           ? 'bg-emerald-500'
-                          : goal.progress_pct >= 60
+                          : progressPct >= 60
                           ? 'bg-blue-600'
                           : 'bg-amber-500'
                       }`}
-                      style={{ width: `${Math.min(100, goal.progress_pct)}%` }}
+                      style={{ width: `${Math.min(100, progressPct)}%` }}
                     />
                   </div>
                   <div className="text-right text-[10px] text-slate-500 font-semibold">
-                    {goal.progress_pct}% Accomplished
+                    {progressPct}% Accomplished
                   </div>
                 </div>
 

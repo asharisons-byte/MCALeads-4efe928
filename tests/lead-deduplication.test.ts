@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import * as XLSX from 'xlsx';
+import { setupTestAuth } from './helpers/testAuthHelper.js';
 import {
   __resetInMemoryTestState,
   createDbLead,
@@ -418,13 +419,14 @@ test('Scenarios 12 & 13: Cleanup keeps unique leads untouched, preserves SMS/not
 
 test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipDuplicateCheck bypass), /api/leads/bulk, and auth guard on /api/leads/duplicates/*', async () => {
   __resetInMemoryTestState();
+  const auth = setupTestAuth();
   const { server, baseUrl } = await startTestServer();
 
   try {
     // 1. Batch import creates 1 unique lead and blocks repeat even if skipDuplicateCheck=true is sent
     const import1Res = await fetch(`${baseUrl}/api/leads/batch-import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         rows: [
           {
@@ -442,7 +444,7 @@ test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipD
 
     const import2Res = await fetch(`${baseUrl}/api/leads/batch-import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         rows: [
           {
@@ -463,7 +465,7 @@ test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipD
     // 2. /api/leads/check-duplicate detects normalized match and returns serialNo
     const chkRes = await fetch(`${baseUrl}/api/leads/check-duplicate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         businessName: 'Summit Roofers',
         phone: '503.555.4411',
@@ -478,7 +480,7 @@ test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipD
     // 3. /api/leads/bulk cannot insert duplicates
     const bulkRes = await fetch(`${baseUrl}/api/leads/bulk`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         leads: [
           { business_name: 'Summit Roofers', phone: '5035554411' },
@@ -497,6 +499,7 @@ test('HTTP routes: /api/leads/check-duplicate, /api/leads/batch-import (no skipD
     const unauthCleanup = await fetch(`${baseUrl}/api/leads/duplicates/cleanup`, { method: 'POST' });
     assert.equal(unauthCleanup.status, 401);
   } finally {
+    auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
@@ -600,6 +603,7 @@ test('6th Sense historical cleanup (3 records -> 1), missing-state same-city det
 
 test('Simultaneous concurrent requests prevent race-condition duplicates and batchImport reports exact Imported / Skipped / Merged counts', async () => {
   __resetInMemoryTestState();
+  const auth = setupTestAuth();
   const { server, baseUrl } = await startTestServer();
 
   try {
@@ -617,7 +621,7 @@ test('Simultaneous concurrent requests prevent race-condition duplicates and bat
     const parallelImports = Array.from({ length: 3 }, (_, i) =>
       fetch(`${baseUrl}/api/leads/batch-import`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
         body: JSON.stringify({
           rows: [
             {
@@ -649,7 +653,7 @@ test('Simultaneous concurrent requests prevent race-condition duplicates and bat
 
     const mixedRes = await fetch(`${baseUrl}/api/leads/batch-import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         rows: [
           {
@@ -683,6 +687,7 @@ test('Simultaneous concurrent requests prevent race-condition duplicates and bat
     assert.equal(enrichedLead?.email, 'owner@horizonsolar.com');
     assert.equal(enrichedLead?.website, 'https://horizonsolar.com');
   } finally {
+    auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

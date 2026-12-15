@@ -1,10 +1,11 @@
-import { TelnyxRTC } from '@telnyx/webrtc';
+import type { TelnyxRTC } from '@telnyx/webrtc';
 import {
   getAuthoritativeFromNumber,
   getAuthoritativeConnectionId,
   getAuthoritativeSipUsername,
   TELNYX_CONSTANTS,
 } from '../config/telnyxConfig';
+import { getAuthHeaders } from '../lib/authHeaders';
 
 function extractTelnyxError(error: any): { message: string; code: string } {
   if (!error) {
@@ -36,9 +37,8 @@ function extractTelnyxError(error: any): { message: string; code: string } {
   let message = rawMsg || (code !== 'N/A' ? `WebRTC error (code: ${code})` : 'Telnyx WebRTC authentication or signaling error');
   if (code === '46001' || message.toLowerCase().includes('auth')) {
     const connId = getAuthoritativeConnectionId();
-    const username = getAuthoritativeSipUsername();
-    message = `Authentication failed (Code 46001): Telnyx rejected SIP credentials for ${username} on connection ${connId}. SIP password may be from previous connection (3080159476620199847 or 3050571859167806808). The new connection (${connId}) requires the SIP password configured for connection ${connId} in the Telnyx Portal.`;
-    console.warn(`[MCA-WEBRTC-AUTH-WARNING] SIP password may be from previous connection (3080159476620199847 or 3050571859167806808). The new connection (${connId}) requires the SIP password configured for connection ${connId} in the Telnyx Portal.`);
+    message = `WebRTC authentication failed (Code 46001) on connection ${connId}. Refreshing your short-lived WebRTC login token is required.`;
+    console.warn(`[MCA-WEBRTC-AUTH-WARNING] WebRTC JWT authentication rejected for connection ${connId}.`);
   }
 
   return { message, code };
@@ -156,30 +156,34 @@ export const TelnyxWebRTCService = {
       return this.cachedCredentials;
     }
 
-    console.log('[MCA-A] Fetching WebRTC SIP credentials / login token from server...');
+    console.log('[MCA-A] Fetching short-lived WebRTC login token from server...');
     this.diagnosticCallback?.({
       stage: 'token:requested',
       tokenStatus: 'fetching',
     });
 
+    const headers = await getAuthHeaders({
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
+    });
     const response = await fetch(`/api/telephony/webrtc/token?t=${Date.now()}`, {
       method: 'GET',
-      cache:  'no-store',
-      headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+      cache: 'no-store',
+      headers,
     });
 
     console.log('[MCA-B] Token response:', response.status, response.ok);
 
     if (!response.ok) {
       const err = await response.json().catch(() => ({}));
-      const errMsg = err.details || err.error || response.statusText || 'Failed to fetch WebRTC credentials';
+      const errMsg = err.error || response.statusText || 'Failed to fetch WebRTC token';
       this.diagnosticCallback?.({
         stage: 'token:failed',
         tokenStatus: 'failed',
         error: errMsg,
         code: String(response.status),
       });
-      throw new Error(`Credentials fetch failed: ${errMsg}`);
+      throw new Error(`WebRTC token fetch failed: ${errMsg}`);
     }
 
     const data = await response.json();
@@ -196,51 +200,39 @@ export const TelnyxWebRTCService = {
       data.login_token.startsWith('eyJ') &&
       data.login_token.split('.').length === 3
     );
-    const hasSip = Boolean(data.sip_username && data.sip_password);
 
-    if (!isJwtToken && !hasSip) {
-      const errMsg = `Empty or invalid credentials. Need valid WebRTC JWT token or SIP username/password. Keys received: ${Object.keys(data).join(', ')}`;
+    if (!isJwtToken) {
+      const errMsg = `Missing valid short-lived WebRTC login_token. Keys received: ${Object.keys(data || {}).join(', ')}`;
       this.diagnosticCallback?.({
         stage: 'token:failed',
         tokenStatus: 'failed',
         error: errMsg,
-        code: 'EMPTY_CREDS',
+        code: 'INVALID_TOKEN',
       });
       throw new Error(errMsg);
     }
 
     let calculatedExpiry = 0;
-    let tokenFetchedStr = 'N/A (SIP credentials mode)';
-    let tokenExpiresStr = 'N/A (SIP credentials mode)';
-    let tokenStatus = 'none (using SIP credentials)';
-    const authMethod = isJwtToken
-      ? 'WebRTC Login Token (JWT)'
-      : `Direct SIP Credentials (${data.sip_username || 'mcasip'})`;
-
-    if (isJwtToken) {
-      try {
-        const parts = data.login_token.split('.');
-        const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
-        if (payload.exp && typeof payload.exp === 'number') {
-          calculatedExpiry = payload.exp * 1000;
-        } else {
-          calculatedExpiry = Date.now() + 23 * 60 * 60 * 1000;
-        }
-      } catch (_) {
+    try {
+      const parts = data.login_token.split('.');
+      const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+      if (payload.exp && typeof payload.exp === 'number') {
+        calculatedExpiry = payload.exp * 1000;
+      } else {
         calculatedExpiry = Date.now() + 23 * 60 * 60 * 1000;
       }
-      this.tokenExpiry = calculatedExpiry;
-
-      const fetchDate = new Date();
-      const expDate = new Date(this.tokenExpiry);
-      const hoursRemaining = Math.max(0, Math.round((this.tokenExpiry - Date.now()) / (3600 * 1000)));
-      tokenFetchedStr = `${fetchDate.toLocaleTimeString()} (${fetchDate.toUTCString().slice(17, 22)} UTC)`;
-      tokenExpiresStr = `${expDate.toLocaleTimeString()} (${hoursRemaining}h valid until ${expDate.toLocaleDateString()})`;
-      tokenStatus = 'fresh (JWT token)';
-    } else {
-      // In SIP credentials mode, cache credentials for 1 hour
-      this.tokenExpiry = Date.now() + 60 * 60 * 1000;
+    } catch (_) {
+      calculatedExpiry = Date.now() + 23 * 60 * 60 * 1000;
     }
+    this.tokenExpiry = calculatedExpiry;
+
+    const fetchDate = new Date();
+    const expDate = new Date(this.tokenExpiry);
+    const hoursRemaining = Math.max(0, Math.round((this.tokenExpiry - Date.now()) / (3600 * 1000)));
+    const tokenFetchedStr = `${fetchDate.toLocaleTimeString()} (${fetchDate.toUTCString().slice(17, 22)} UTC)`;
+    const tokenExpiresStr = `${expDate.toLocaleTimeString()} (${hoursRemaining}h valid until ${expDate.toLocaleDateString()})`;
+    const tokenStatus = 'fresh (JWT token)';
+    const authMethod = 'WebRTC Login Token (JWT)';
 
     if (data.caller_number) {
       this.cachedCallerNumber = data.caller_number;
@@ -260,17 +252,15 @@ export const TelnyxWebRTCService = {
     });
 
     const creds = {
-      auth_method: isJwtToken ? 'login_token' : 'sip_credentials',
-      login_token: isJwtToken ? data.login_token : undefined,
-      sip_username: data.sip_username,
-      sip_password: data.sip_password,
+      auth_method: 'login_token' as const,
+      login_token: data.login_token as string,
       caller_number: data.caller_number,
       connection_id: data.connection_id,
     };
     this.cachedCredentials = creds;
-    this.cachedLoginToken = isJwtToken ? data.login_token : null;
+    this.cachedLoginToken = data.login_token;
 
-    console.log(`[MCA-E] WebRTC credentials validated: AuthMethod=${authMethod}, Caller=${creds.caller_number}, ConnectionID=${creds.connection_id}`);
+    console.log(`[MCA-E] WebRTC token validated: Caller=${creds.caller_number}, ConnectionID=${creds.connection_id}`);
     return creds;
   },
 
@@ -298,25 +288,16 @@ export const TelnyxWebRTCService = {
         stage: 'webrtc:client-initialized',
       });
 
-      const isJwtToken = Boolean(creds.login_token && creds.login_token.startsWith('eyJ') && creds.login_token.split('.').length === 3);
       const activeConnectionId = creds.connection_id || getAuthoritativeConnectionId();
-      const activeSipUsername = creds.sip_username || getAuthoritativeSipUsername();
-      const hasPassword = Boolean(creds.sip_password);
-      const passwordLength = creds.sip_password ? creds.sip_password.length : 0;
+      console.log(`[MCA-WEBRTC-AUTH] Initiating WebRTC for Connection ID: ${activeConnectionId} via short-lived JWT login_token`);
 
-      console.log(`[MCA-WEBRTC-AUTH] Initiating WebRTC for Connection ID: ${activeConnectionId}`);
-      console.log(`[MCA-WEBRTC-AUTH] SIP Username: ${activeSipUsername}`);
-      console.log(`[MCA-WEBRTC-AUTH] Auth Method: ${isJwtToken ? 'WebRTC Login Token (JWT)' : `Direct SIP Credentials (password set: ${hasPassword}, length: ${passwordLength})`}`);
+      const rtcOptions: any = {
+        logLevel: 'warn',
+        login_token: creds.login_token,
+      };
 
-      const rtcOptions: any = { logLevel: 'warn' };
-      if (isJwtToken) {
-        rtcOptions.login_token = creds.login_token;
-      } else {
-        rtcOptions.login = activeSipUsername;
-        rtcOptions.password = creds.sip_password;
-      }
-
-      this.client = new TelnyxRTC(rtcOptions);
+      const { TelnyxRTC: TelnyxRTCClient } = await import('@telnyx/webrtc');
+      this.client = new TelnyxRTCClient(rtcOptions);
 
       // ── Socket events ──────────────────────────────────────────────────
       this.client.on('telnyx.socket.open', () => {

@@ -75,10 +75,10 @@ export const ExportReportModal: React.FC<ExportReportModalProps> = ({
     },
   ];
 
-  const handleExport = () => {
+  const handleExport = async () => {
     setIsExporting(true);
     try {
-      exportReportData(reportType, format, data);
+      await exportReportData(reportType, format, data);
       setTimeout(() => {
         setIsExporting(false);
         onClose();

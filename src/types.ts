@@ -63,7 +63,8 @@ export interface LeadNote {
     | 'Follow-Up'
     | 'Pricing'
     | 'Proposal'
-    | 'Observation';
+    | 'Observation'
+    | 'Loom Video';
   is_ai_generated?: boolean;
 }
 
@@ -74,6 +75,7 @@ export type ActivityType =
   | 'note_added'
   | 'call_made'
   | 'ai_call_made'
+  | 'call_attempted'
   | 'call_started'
   | 'call_connected'
   | 'call_completed'
@@ -97,6 +99,7 @@ export type ActivityType =
   | 'ai_pitch_generated'
   | 'audit_sent'
   | 'proposal_sent'
+  | 'loom_video_attached'
   // Backward compatibility
   | 'ai_analysis_completed'
   | 'score_updated'
@@ -108,6 +111,7 @@ export type ActivityChannel =
   | 'AI_CALL'
   | 'SMS'
   | 'EMAIL'
+  | 'LOOM'
   | 'SYSTEM'
   | 'NOTE'
   | 'PIPELINE'
@@ -565,7 +569,7 @@ export interface Lead {
   lead_source?: string;
 
   // GMB & Google Maps
-  gmb_status?: 'Established' | 'Thin GMB' | 'Unclaimed' | 'No GMB' | 'Needs Optimization';
+  gmb_status?: 'Established' | 'Thin GMB' | 'Unclaimed' | 'No GMB' | 'Needs Optimization' | 'Missing';
   gmb_rating?: number;
   gmb_review_count?: number;
   gmb_url?: string;
@@ -1674,6 +1678,9 @@ export interface Client {
     email: string;
     role?: string;
   };
+  city?: string;
+  state?: string;
+  niche?: string;
   services: string[];
   actual_mrr: number;
   setup_fee: number;

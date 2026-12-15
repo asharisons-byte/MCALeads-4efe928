@@ -7,7 +7,7 @@ import {
   getInMemorySmsRepositoryRefs,
   getPhoneLast10,
   isRestrictedSalesRole,
-} from './repository.js';
+} from './repositoryShared.js';
 import {
   SophiaSmsAnalyzerMetrics,
   SophiaSmsAnalyzerOverview,

@@ -1,8 +1,8 @@
-import ExcelJS from 'exceljs';
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from './scoringService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { findDuplicateMatches, DuplicateClassification } from '../utils/leadDeduplication.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 export interface ColumnMapping {
   rawColumn: string;
@@ -338,41 +338,38 @@ export function parseFileToRawData(file: File): Promise<{ headers: string[]; row
     reader.onload = async (e) => {
       try {
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        const workbook = new ExcelJS.Workbook();
-        await workbook.xlsx.load(data);
-        const worksheet = workbook.worksheets[0];
-        if (!worksheet) return resolve({ headers: [], rows: [] });
+        const XLSX = await import('xlsx');
+        const workbook = XLSX.read(data, { type: 'array', cellDates: true });
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+        if (!worksheet || !worksheet['!ref']) return resolve({ headers: [], rows: [] });
 
-        // Flatten ExcelJS cell values (rich text, hyperlinks, formulas, dates) into plain values
-        const cellToValue = (v: any): any => {
-          if (v === null || v === undefined) return '';
-          if (v instanceof Date) return v;
-          if (typeof v === 'object') {
-            if (Array.isArray(v.richText)) return v.richText.map((t: any) => t.text).join('');
-            if (typeof v.hyperlink === 'string' && /^https?:\/\//i.test(v.hyperlink)) {
-              const label = v.text !== undefined ? String(cellToValue(v.text)).trim() : '';
-              return /^https?:\/\//i.test(label) ? label : v.hyperlink;
-            }
-            if (v.text !== undefined) return typeof v.text === 'object' ? cellToValue(v.text) : v.text; // hyperlink
-            if (v.result !== undefined) return cellToValue(v.result); // formula
-            if (v.error) return '';
-            return String(v);
+        // Flatten SheetJS cell values (hyperlinks, dates, formatted values) into plain values
+        const cellToValue = (cell: any): any => {
+          if (!cell) return '';
+          if (cell.t === 'e') return '';
+          const hyperlink = cell.l?.Target;
+          if (typeof hyperlink === 'string' && /^https?:\/\//i.test(hyperlink)) {
+            const label = cell.v !== undefined && cell.v !== null ? String(cell.v).trim() : '';
+            return /^https?:\/\//i.test(label) ? label : hyperlink;
           }
-          return v;
+          if (cell.v instanceof Date) return cell.v;
+          if (cell.v !== undefined && cell.v !== null) return cell.v;
+          if (cell.w !== undefined && cell.w !== null) return cell.w;
+          return '';
         };
 
-        // Headers come from the header row itself (not from whichever cells happen to be filled in
-        // the first data row), so columns that are empty in row 1 are still listed for mapping.
-        const headerRow = worksheet.getRow(1);
-        const lastCol = Math.max(worksheet.columnCount, headerRow.cellCount, headerRow.actualCellCount);
+        const range = XLSX.utils.decode_range(worksheet['!ref']);
+        const headerRowIdx = range.s.r;
         const headerCounts: Record<string, number> = {};
         const headerByCol: Record<number, string> = {};
         const headers: string[] = [];
-        for (let c = 1; c <= lastCol; c++) {
-          let h = String(cellToValue(headerRow.getCell(c).value) ?? '').trim();
-          if (h.length === 0) h = `Column ${c} (No Header)`;
 
-          // Handle duplicates
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const cellRef = XLSX.utils.encode_cell({ r: headerRowIdx, c });
+          let h = String(cellToValue(worksheet[cellRef]) ?? '').trim();
+          if (h.length === 0) h = `Column ${c + 1} (No Header)`;
+
           let finalHeader = h;
           if (headerCounts[h]) {
             headerCounts[h]++;
@@ -380,24 +377,23 @@ export function parseFileToRawData(file: File): Promise<{ headers: string[]; row
           } else {
             headerCounts[h] = 1;
           }
-          
+
           headerByCol[c] = finalHeader;
           headers.push(finalHeader);
         }
 
         const json: Record<string, any>[] = [];
-        worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-          if (rowNumber === 1) return; // Skip header row
+        for (let r = headerRowIdx + 1; r <= range.e.r; r++) {
           const rowData: Record<string, any> = {};
           let hasValue = false;
-          Object.keys(headerByCol).forEach((colKey) => {
-            const colNumber = Number(colKey);
-            const val = cellToValue(row.getCell(colNumber).value);
-            rowData[headerByCol[colNumber]] = val === null || val === undefined ? '' : val;
+          for (let c = range.s.c; c <= range.e.c; c++) {
+            const cellRef = XLSX.utils.encode_cell({ r, c });
+            const val = cellToValue(worksheet[cellRef]);
+            rowData[headerByCol[c]] = val === null || val === undefined ? '' : val;
             if (String(val).trim() !== '') hasValue = true;
-          });
+          }
           if (hasValue) json.push(rowData);
-        });
+        }
 
         if (headers.length === 0 || json.length === 0) {
           return resolve({ headers: [], rows: [] });
@@ -419,7 +415,7 @@ export function parseFileToRawData(file: File): Promise<{ headers: string[]; row
 export async function fetchGoogleSheetData(
   urlOrId: string
 ): Promise<{ headers: string[]; rows: Record<string, any>[] }> {
-  const res = await fetch('/api/import/google-sheet', {
+  const res = await authFetch('/api/import/google-sheet', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: urlOrId }),
@@ -726,13 +722,27 @@ export function convertRowsToLeads(
       leadPartial.gmb_status ?? row['gmbStatus'] ?? row['Status'] ?? row['status'] ?? ''
     ).toLowerCase();
     const hasGmbData = Boolean(row['gmbName'] || row['gmbMapsUrl'] || leadPartial.gmb_url);
-    let gmbStatus: string;
+    const rawGmb = String(leadPartial.gmb_status ?? '').trim();
+    const normalizeGmbStatus = (val: string): NonNullable<Lead['gmb_status']> => {
+      switch (val) {
+        case 'Established':
+        case 'Thin GMB':
+        case 'Unclaimed':
+        case 'No GMB':
+        case 'Needs Optimization':
+        case 'Missing':
+          return val;
+        default:
+          return gmbReviews && gmbReviews > 20 ? 'Established' : gmbReviews ? 'Thin GMB' : 'Needs Optimization';
+      }
+    };
+    let gmbStatus: NonNullable<Lead['gmb_status']>;
     if (statusText.includes('no gmb') || statusText.includes('missing')) {
       gmbStatus = 'No GMB';
     } else if (statusText.includes('gmb found') || hasGmbData) {
       gmbStatus = (gmbReviews ?? 0) > 20 ? 'Established' : (gmbReviews ?? 0) > 0 ? 'Thin GMB' : 'Needs Optimization';
-    } else if (leadPartial.gmb_status) {
-      gmbStatus = String(leadPartial.gmb_status);
+    } else if (rawGmb) {
+      gmbStatus = normalizeGmbStatus(rawGmb);
     } else {
       gmbStatus = gmbReviews && gmbReviews > 20 ? 'Established' : gmbReviews ? 'Thin GMB' : 'Needs Optimization';
     }
@@ -820,24 +830,9 @@ export async function downloadDatasetAsXlsx(leads: any[], filename: string = 'ex
     'Pipeline Stage': lead.pipeline_stage || lead.leadStatus || '',
   }));
 
-  const workbook = new ExcelJS.Workbook();
-  const worksheet = workbook.addWorksheet('Leads');
-  
-  // Add headers
-  worksheet.columns = Object.keys(worksheetData[0] || {}).map(key => ({ header: key, key }));
-  
-  // Add rows
-  worksheetData.forEach(row => {
-    worksheet.addRow(row);
-  });
-
-  // Generate and download
-  const buffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+  const XLSX = await import('xlsx');
+  const worksheet = XLSX.utils.json_to_sheet(worksheetData);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Leads');
+  XLSX.writeFile(workbook, filename);
 }

@@ -7,6 +7,7 @@ import {
 } from '../src/services/leadService.js';
 import { __resetInMemoryTestState } from '../src/db/repository.js';
 import { app } from '../server.js';
+import { setupTestAuth } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -127,11 +128,12 @@ test('batchImportLeadsToServer adaptively splits chunks if gateway returns HTML/
 
 test('POST /api/leads/batch-import returns JSON (never HTML) for malformed or empty payloads', async () => {
   __resetInMemoryTestState();
+  const auth = setupTestAuth();
   const { server, baseUrl } = await startTestServer();
   try {
     const emptyBodyRes = await fetch(`${baseUrl}/api/leads/batch-import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({}),
     });
     assert.equal(emptyBodyRes.status, 400);
@@ -140,13 +142,14 @@ test('POST /api/leads/batch-import returns JSON (never HTML) for malformed or em
 
     const textRes = await fetch(`${baseUrl}/api/leads/batch-import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
+      headers: { 'Content-Type': 'text/plain', ...auth.authHeaders },
       body: 'not-json',
     });
     assert.equal(textRes.status, 400);
     const textJson = await textRes.json();
     assert.match(textJson.error, /rows must be an array/i);
   } finally {
+    auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

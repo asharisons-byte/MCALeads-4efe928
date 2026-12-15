@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } from 'react';
 import {
   Lead,
   SMSMessage,
@@ -11,6 +11,7 @@ import {
   getCachedSMSMessages,
   getOptOutRegistry,
   messageMatchesLead,
+  normalizePhoneLast10,
   markLeadSMSAsRead,
   markAllSMSAsRead,
   getLatestSMSMessageTimestampMs,
@@ -21,9 +22,13 @@ import {
   updateNoReplySmsArchiveSettings,
   NoReplySmsArchiveSummary,
 } from '../services/messagingService';
-import { SMSComposerModal } from './SMSComposerModal';
+const SMSComposerModal = React.lazy(() =>
+  import('./SMSComposerModal').then((m) => ({ default: m.SMSComposerModal }))
+);
 import { SMSConversationView } from './SMSConversationView';
-import { SophiaSmsAnalyzerPanel } from './SophiaSmsAnalyzerPanel';
+const SophiaSmsAnalyzerPanel = React.lazy(() =>
+  import('./SophiaSmsAnalyzerPanel').then((m) => ({ default: m.SophiaSmsAnalyzerPanel }))
+);
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import { formatMmsPreviewText } from '../utils/smsMedia';
 import {
@@ -153,25 +158,45 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    async function fetchMessages(force = true) {
-      const msgs = await getSMSMessages(undefined, force);
-      if (!cancelled) {
-        setMessages(msgs);
-      }
+    let inFlight: Promise<void> | null = null;
+    let lastFetchAt = 0;
+
+    function fetchMessages(force = true) {
+      if (inFlight) return inFlight;
+      lastFetchAt = Date.now();
+      inFlight = getSMSMessages(undefined, force)
+        .then((msgs) => {
+          if (!cancelled) {
+            setMessages(msgs);
+          }
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+      return inFlight;
     }
-    fetchMessages(true);
+
+    const fetchWithCooldown = () => {
+      if (Date.now() - lastFetchAt < 2500) return;
+      void fetchMessages(true);
+    };
+
+    void fetchMessages(true);
     const timer = setInterval(() => {
       if (document.visibilityState !== 'hidden') {
-        fetchMessages(true);
+        void fetchMessages(true);
       }
-    }, 10000); // pick up inbound replies from the webhook
+    }, 20000); // fallback poll alongside SSE push
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        fetchMessages(true);
+        fetchWithCooldown();
       }
     };
     const onFocus = () => {
-      fetchMessages(true);
+      fetchWithCooldown();
+    };
+    const onSseNewSms = () => {
+      void fetchMessages(true);
     };
     const onCacheUpdated = () => {
       if (!cancelled) {
@@ -185,6 +210,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
+    window.addEventListener('mca-new-sms', onSseNewSms);
     window.addEventListener('sms-messages-updated', onCacheUpdated);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
     loadArchiveSummary();
@@ -193,6 +219,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('mca-new-sms', onSseNewSms);
       window.removeEventListener('sms-messages-updated', onCacheUpdated);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);
     };
@@ -304,21 +331,43 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     }
   }
 
+  const leadIndex = useMemo(() => {
+    const byLeadId = new Map<string, Lead>();
+    const byDbId = new Map<string, Lead>();
+    const byPhoneLast10 = new Map<string, Lead>();
+    for (const l of leads) {
+      if (l.lead_id && !byLeadId.has(String(l.lead_id))) {
+        byLeadId.set(String(l.lead_id), l);
+      }
+      if (l.id !== undefined && !byDbId.has(String(l.id))) {
+        byDbId.set(String(l.id), l);
+      }
+      const p10 = normalizePhoneLast10(l.phone_e164 || l.phone);
+      if (p10 && p10.length >= 10 && !byPhoneLast10.has(p10)) {
+        byPhoneLast10.set(p10, l);
+      }
+    }
+    return { byLeadId, byDbId, byPhoneLast10 };
+  }, [leads]);
+
   const resolveLeadForMessage = useCallback(
     (msg: SMSMessage): Lead | undefined => {
       if (msg.lead_id) {
-        const exact = leads.find((l) => String(l.lead_id) === String(msg.lead_id));
+        const key = String(msg.lead_id);
+        const exact = leadIndex.byLeadId.get(key) || leadIndex.byDbId.get(key);
         if (exact) return exact;
       }
       if (msg.metadata?.leadDbId !== undefined) {
-        const byDbId = leads.find(
-          (l) => l.id !== undefined && String(l.id) === String(msg.metadata?.leadDbId)
-        );
+        const byDbId = leadIndex.byDbId.get(String(msg.metadata.leadDbId));
         if (byDbId) return byDbId;
       }
-      return leads.find((l) => messageMatchesLead(msg, l));
+      const msgLast10 = normalizePhoneLast10(msg.phone_e164 || msg.phone_number || msg.raw_phone);
+      if (msgLast10 && msgLast10.length >= 10) {
+        return leadIndex.byPhoneLast10.get(msgLast10);
+      }
+      return undefined;
     },
-    [leads]
+    [leadIndex]
   );
 
   const isMessageUnread = useCallback(
@@ -409,16 +458,23 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     return out;
   }, [messages]);
 
-  // Summary Metrics
+  // Summary Metrics (single pass)
   const metrics = useMemo(() => {
     const total = uniqueMessages.length;
-    const outbound = uniqueMessages.filter((m) => m.direction === 'OUTBOUND').length;
-    const inbound = uniqueMessages.filter((m) => m.direction === 'INBOUND').length;
-    const unlinked = uniqueMessages.filter((m) =>
-      isUnlinkedSmsRecord(m, resolveLeadForMessage(m))
-    ).length;
-    const unreadInbound = uniqueMessages.filter((m) => isMessageUnread(m)).length;
-    const uniqueLeads = new Set(uniqueMessages.map((m) => m.lead_id)).size;
+    let outbound = 0;
+    let inbound = 0;
+    let unlinked = 0;
+    let unreadInbound = 0;
+    const uniqueLeadIds = new Set<string>();
+
+    for (const m of uniqueMessages) {
+      if (m.direction === 'OUTBOUND') outbound++;
+      else if (m.direction === 'INBOUND') inbound++;
+      if (isUnlinkedSmsRecord(m, resolveLeadForMessage(m))) unlinked++;
+      if (isMessageUnread(m)) unreadInbound++;
+      if (m.lead_id) uniqueLeadIds.add(m.lead_id);
+    }
+
     const optOutCount = optOuts.length;
     const optOutRate = outbound > 0 ? ((optOutCount / outbound) * 100).toFixed(1) : '0.0';
 
@@ -428,7 +484,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       inbound,
       unlinked,
       unreadInbound,
-      uniqueLeads,
+      uniqueLeads: uniqueLeadIds.size,
       optOutCount,
       optOutRate,
     };
@@ -665,26 +721,34 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       </div>
 
       {/* Sophia AI Analyzer – SMS Swarm Inbox Intelligence */}
-      <SophiaSmsAnalyzerPanel
-        leads={leads}
-        onOpenConversation={(analysis, matchedLead) => {
-          const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
-          setActiveThreadLead(targetLead);
-          if (analysis.leadId !== null || analysis.phone) {
-            void markLeadSMSAsRead(
-              analysis.publicLeadId || (analysis.leadId !== null ? String(analysis.leadId) : undefined),
-              undefined,
-              analysis.phone
-            );
-          }
-        }}
-        onSelectLead={onSelectLead}
-        onUseSuggestedReply={(analysis, matchedLead) => {
-          if (analysis.category === 'Opted Out' || analysis.doNotContact) return;
-          const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
-          handleOpenComposer(targetLead, analysis.suggestedFollowUpMessage || undefined, 'Follow-Up');
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 text-xs text-slate-400">
+            Loading Sophia SMS Analyzer…
+          </div>
+        }
+      >
+        <SophiaSmsAnalyzerPanel
+          leads={leads}
+          onOpenConversation={(analysis, matchedLead) => {
+            const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
+            setActiveThreadLead(targetLead);
+            if (analysis.leadId !== null || analysis.phone) {
+              void markLeadSMSAsRead(
+                analysis.publicLeadId || (analysis.leadId !== null ? String(analysis.leadId) : undefined),
+                undefined,
+                analysis.phone
+              );
+            }
+          }}
+          onSelectLead={onSelectLead}
+          onUseSuggestedReply={(analysis, matchedLead) => {
+            if (analysis.category === 'Opted Out' || analysis.doNotContact) return;
+            const targetLead = matchedLead || buildFallbackLeadFromAnalysis(analysis);
+            handleOpenComposer(targetLead, analysis.suggestedFollowUpMessage || undefined, 'Follow-Up');
+          }}
+        />
+      </Suspense>
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
@@ -1103,20 +1167,22 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
       {/* SMS Composer Modal */}
       {composerLead && (
-        <SMSComposerModal
-          lead={composerLead}
-          isOpen={Boolean(composerLead)}
-          initialType={composerStepType}
-          prefillContent={composerPrefill}
-          onClose={() => {
-            setComposerLead(null);
-            setComposerPrefill(undefined);
-            setComposerStepType(undefined);
-          }}
-          onSMSSent={() => {
-            refreshData();
-          }}
-        />
+        <Suspense fallback={null}>
+          <SMSComposerModal
+            lead={composerLead}
+            isOpen={Boolean(composerLead)}
+            initialType={composerStepType}
+            prefillContent={composerPrefill}
+            onClose={() => {
+              setComposerLead(null);
+              setComposerPrefill(undefined);
+              setComposerStepType(undefined);
+            }}
+            onSMSSent={() => {
+              refreshData();
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

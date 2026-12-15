@@ -12,7 +12,7 @@ import {
   Compass,
   Calendar,
 } from 'lucide-react';
-import { Lead, Client, Proposal, FollowUpTask } from '../../types';
+import { Lead, Client, Proposal, FollowUpTask, ActivityEvent } from '../../types';
 import { askSophiaExecutiveQuestion } from '../../services/executiveIntelligenceService';
 
 interface AskSophiaModalProps {
@@ -22,6 +22,7 @@ interface AskSophiaModalProps {
   clients: Client[];
   proposals: Proposal[];
   followUps: FollowUpTask[];
+  activities?: ActivityEvent[];
   onOpenLead?: (leadId: string) => void;
   onStartCall?: (leadId: string) => void;
 }

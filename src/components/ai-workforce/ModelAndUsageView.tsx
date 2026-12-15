@@ -6,6 +6,7 @@ import {
   getWorkforceSettings,
   saveWorkforceSettings,
 } from '../../services/aiWorkforceService';
+import { authFetch } from '../../lib/authHeaders';
 import {
   Cpu,
   Layers,
@@ -32,7 +33,7 @@ export const ModelAndUsageView: React.FC = () => {
 
   const fetchStats = async () => {
     try {
-      const res = await fetch('/api/ai-workforce/stats');
+      const res = await authFetch('/api/ai-workforce/stats');
       if (res.ok) {
         const data = await res.json();
         setServerStats(data.stats);

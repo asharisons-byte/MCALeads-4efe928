@@ -34,6 +34,22 @@ import {
   normalizeSmsMediaList,
   formatMmsPreviewText,
 } from '../utils/smsMedia.js';
+import {
+  registerInMemorySmsRepositoryRefsProvider,
+  getInMemorySmsRepositoryRefs,
+  normalizePhoneDigits,
+  getPhoneLast10,
+  isRestrictedSalesRole,
+  canUserAccessLead,
+} from './repositoryShared.js';
+
+export {
+  getInMemorySmsRepositoryRefs,
+  normalizePhoneDigits,
+  getPhoneLast10,
+  isRestrictedSalesRole,
+  canUserAccessLead,
+};
 
 export class LeadDuplicateConflictError extends Error {
   statusCode = 409;
@@ -141,8 +157,10 @@ let inMemoryIntegrations: any[] = [
   { id: 4, provider: 'Gmail Workspace', integrationType: 'Email Outreach', status: 'Active', configurationReference: { oauth2: true }, lastSyncAt: new Date() },
   { id: 5, provider: 'n8n Automation', integrationType: 'Workflows', status: 'Connected', configurationReference: { webhookBus: 'active' }, lastSyncAt: new Date() },
 ];
-let inMemoryUsers: Array<{ id: number; uid: string; email: string; displayName: string; role: string; status: string }> = [];
+let inMemoryUsers: Array<{ id: number; uid: string; email: string; displayName: string; role: string; status: string; organizationId?: number }> = [];
 let inMemorySmsReadStates: Array<{ id: number; smsMessageId: number; leadId: number; userId: number; isRead: boolean; readAt: Date | null; createdAt: Date }> = [];
+const inFlightSmsByExternalId = new Map<string, Promise<any>>();
+const inFlightWebhookEventsByExternalId = new Map<string, Promise<any>>();
 let nextInMemorySmsId = 100001;
 let nextInMemorySmsReadStateId = 1;
 let smsReadInitPromise: Promise<void> | null = null;
@@ -372,12 +390,10 @@ let inMemoryOrphanSms: any[] = [];
 let smsContactedReconcilePromise: Promise<SmsReconciliationResult> | null = null;
 let lastSmsContactedReconcileAt = 0;
 
-export function getInMemorySmsRepositoryRefs() {
-  return {
-    leads: inMemoryLeads,
-    orphanSms: inMemoryOrphanSms,
-  };
-}
+registerInMemorySmsRepositoryRefsProvider(() => ({
+  leads: inMemoryLeads,
+  orphanSms: inMemoryOrphanSms,
+}));
 
 export interface SmsReconciliationResult {
   ran: boolean;
@@ -386,15 +402,6 @@ export interface SmsReconciliationResult {
   unmatchedSmsRecords: number;
   linkedOrphanSms: number;
   activitiesCreated: number;
-}
-
-export function normalizePhoneDigits(phone?: string | null): string {
-  return String(phone || '').replace(/\D/g, '');
-}
-
-export function getPhoneLast10(phone?: string | null): string | null {
-  const digits = normalizePhoneDigits(phone);
-  return digits.length >= 10 ? digits.slice(-10) : null;
 }
 
 export function isFailedSmsStatus(status?: string | null): boolean {
@@ -1017,25 +1024,6 @@ export async function getDbSmsDiagnostics() {
   };
 }
 
-const RESTRICTED_SALES_ROLES = new Set(['SDR', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST']);
-
-export function isRestrictedSalesRole(role?: string | null): boolean {
-  if (!role) return false;
-  const normalized = normalizeAppRole(role) || role;
-  return RESTRICTED_SALES_ROLES.has(normalized);
-}
-
-export function canUserAccessLead(
-  dbUser: { id: number; role: string },
-  lead: { assignedUserId?: number | null; deletedAt?: any }
-): boolean {
-  if (!lead || lead.deletedAt) return false;
-  if (isRestrictedSalesRole(dbUser.role)) {
-    return Number(lead.assignedUserId) === Number(dbUser.id);
-  }
-  return true;
-}
-
 export function isUnlinkedLeadRef(ref: unknown): boolean {
   const s = String(ref || '').trim().toLowerCase();
   return s === 'unlinked' || s.startsWith('unlinked:');
@@ -1151,7 +1139,16 @@ export async function resolveDbUserByAuth(authUser: {
   uid: string;
   email?: string;
   name?: string;
-}): Promise<{ id: number; uid: string; email: string; displayName: string; role: string; status: string } | null> {
+  email_verified?: boolean;
+}): Promise<{
+  id: number;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  organizationId: number;
+} | null> {
   if (!authUser?.uid) return null;
 
   if (isDbConfigured && db) {
@@ -1163,12 +1160,13 @@ export async function resolveDbUserByAuth(authUser: {
         displayName: schema.users.displayName,
         role: schema.users.role,
         status: schema.users.status,
+        organizationId: schema.users.organizationId,
       })
       .from(schema.users)
       .where(eq(schema.users.uid, authUser.uid))
       .limit(1);
 
-    if (result.length === 0 && authUser.email) {
+    if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
       const emailLower = authUser.email.toLowerCase();
       const byEmail = await db
         .select({
@@ -1178,39 +1176,50 @@ export async function resolveDbUserByAuth(authUser: {
           displayName: schema.users.displayName,
           role: schema.users.role,
           status: schema.users.status,
+          organizationId: schema.users.organizationId,
         })
         .from(schema.users)
         .where(eq(schema.users.email, emailLower))
         .limit(1);
 
       if (byEmail.length > 0) {
-        await db
-          .update(schema.users)
-          .set({ uid: authUser.uid, updatedAt: new Date() })
-          .where(eq(schema.users.id, byEmail[0].id));
-        result = [{ ...byEmail[0], uid: authUser.uid }];
+        const existingUid = String(byEmail[0].uid || '');
+        const isUnclaimedInvite =
+          !existingUid ||
+          existingUid.startsWith('invite_') ||
+          existingUid.startsWith('invited_') ||
+          existingUid.startsWith('pending_');
+        if (isUnclaimedInvite) {
+          await db
+            .update(schema.users)
+            .set({ uid: authUser.uid, updatedAt: new Date() })
+            .where(eq(schema.users.id, byEmail[0].id));
+          result = [{ ...byEmail[0], uid: authUser.uid }];
+        }
       }
     }
 
-    return result[0] || null;
+    if (!result[0]) return null;
+    return {
+      ...result[0],
+      organizationId: result[0].organizationId != null ? Number(result[0].organizationId) : 1,
+    };
   }
 
-  // In-memory fallback (for non-DB local dev / tests)
-  let memUser = inMemoryUsers.find(
-    (u) => u.uid === authUser.uid || (authUser.email && u.email.toLowerCase() === authUser.email.toLowerCase())
+  // In-memory fallback (fail closed: never auto-provision unknown users as privileged roles)
+  const memUser = inMemoryUsers.find(
+    (u) =>
+      u.uid === authUser.uid ||
+      (authUser.email &&
+        authUser.email_verified !== false &&
+        u.email.toLowerCase() === authUser.email.toLowerCase() &&
+        (!u.uid || u.uid.startsWith('invite_') || u.uid.startsWith('pending_')))
   );
-  if (!memUser) {
-    memUser = {
-      id: inMemoryUsers.length + 1,
-      uid: authUser.uid,
-      email: (authUser.email || `${authUser.uid}@local.invalid`).toLowerCase(),
-      displayName: authUser.name || authUser.email || 'Agency User',
-      role: 'AGENCY_DIRECTOR',
-      status: 'active',
-    };
-    inMemoryUsers.push(memUser);
-  }
-  return memUser;
+  if (!memUser) return null;
+  return {
+    ...memUser,
+    organizationId: memUser.organizationId != null ? Number(memUser.organizationId) : 1,
+  };
 }
 
 export function __upsertInMemoryUserForTest(user: {
@@ -1220,6 +1229,7 @@ export function __upsertInMemoryUserForTest(user: {
   displayName?: string;
   role: string;
   status?: string;
+  organizationId?: number;
 }) {
   const existing = inMemoryUsers.find(
     (u) => (Boolean(u.uid && user.uid) && u.uid === user.uid) || u.email.toLowerCase() === user.email.toLowerCase()
@@ -1228,6 +1238,7 @@ export function __upsertInMemoryUserForTest(user: {
     existing.role = user.role;
     if (user.displayName) existing.displayName = user.displayName;
     if (user.status) existing.status = user.status;
+    if (user.organizationId !== undefined) existing.organizationId = user.organizationId;
     return existing;
   }
   const created = {
@@ -1237,6 +1248,7 @@ export function __upsertInMemoryUserForTest(user: {
     displayName: user.displayName || user.email,
     role: user.role,
     status: user.status || 'active',
+    organizationId: user.organizationId ?? 1,
   };
   inMemoryUsers.push(created);
   return created;
@@ -1254,6 +1266,8 @@ export function __resetInMemorySmsTestState() {
   inMemoryWebhookEvents = [];
   inMemoryDedupBackups = [];
   inMemoryDedupDismissals = new Set<string>();
+  inFlightSmsByExternalId.clear();
+  inFlightWebhookEventsByExternalId.clear();
   leadDedupProtectionInitPromise = null;
   leadsYelpColumnInitPromise = null;
   leadDedupBackupsInitPromise = null;
@@ -1412,6 +1426,7 @@ export async function getDbLeads(params: {
   isHotTarget?: boolean;
   assignedTo?: string;
   assignedUserId?: number;
+  organizationId?: number;
   limit?: number;
   offset?: number;
 }) {
@@ -1424,6 +1439,11 @@ export async function getDbLeads(params: {
 
       const conditions = [];
       conditions.push(sql`${schema.leads.deletedAt} IS NULL`);
+
+      if (params.organizationId !== undefined && params.organizationId !== null) {
+        const orgId = Number(params.organizationId);
+        conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgId}`);
+      }
 
       if (params.search && params.search.trim()) {
         const q = `%${params.search.trim()}%`;
@@ -1467,7 +1487,7 @@ export async function getDbLeads(params: {
 
       const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-      let query = db.select().from(schema.leads);
+      let query = db.select().from(schema.leads).$dynamic();
       if (whereClause) {
         query = query.where(whereClause);
       }
@@ -1487,6 +1507,11 @@ export async function getDbLeads(params: {
 
   // Resilient In-Memory Fallback
   let filtered = inMemoryLeads.filter((l) => !l.deletedAt);
+
+  if (params.organizationId !== undefined && params.organizationId !== null) {
+    const orgId = Number(params.organizationId);
+    filtered = filtered.filter((l) => Number(l.organizationId ?? 1) === orgId);
+  }
 
   if (params.search && params.search.trim()) {
     const q = params.search.trim().toLowerCase();
@@ -1614,15 +1639,21 @@ export async function checkLeadDuplicate(params: {
   postalCode?: string;
   postal_code?: string;
   excludeId?: number | string;
+  organizationId?: number;
 }) {
+  const orgFilter = params.organizationId != null ? Number(params.organizationId) : null;
   let activeLeads: any[] = [];
   if (isDbConfigured && db) {
     try {
       await ensureLeadsYelpUrlColumn();
-      activeLeads = await db
-        .select()
-        .from(schema.leads)
-        .where(sql`${schema.leads.deletedAt} IS NULL`);
+      const whereCond =
+        orgFilter !== null
+          ? and(
+              sql`${schema.leads.deletedAt} IS NULL`,
+              sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgFilter}`
+            )
+          : sql`${schema.leads.deletedAt} IS NULL`;
+      activeLeads = await db.select().from(schema.leads).where(whereCond);
     } catch (error: any) {
       console.error('checkLeadDuplicate DB query failed:', error?.message);
       return {
@@ -1640,7 +1671,9 @@ export async function checkLeadDuplicate(params: {
       };
     }
   } else {
-    activeLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+    activeLeads = inMemoryLeads.filter(
+      (l) => l && !l.deletedAt && (orgFilter === null || Number(l.organizationId ?? 1) === orgFilter)
+    );
   }
 
   if (params.excludeId !== undefined && params.excludeId !== null && params.excludeId !== '') {
@@ -1854,16 +1887,20 @@ function buildLeadPersistencePayload(
 export async function createDbLead(
   leadData: any,
   assignment?: { userId: number; displayName: string; role: string },
-  options?: { allowPossibleDuplicate?: boolean }
+  options?: { allowPossibleDuplicate?: boolean; organizationId?: number }
 ) {
   const prepared = buildLeadPersistencePayload(leadData, assignment);
+  const targetOrgId =
+    options?.organizationId != null
+      ? Number(options.organizationId)
+      : 1;
   const nextMemId =
     inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
 
   const inMemoryRecord = {
     id: nextMemId,
     leadId: prepared.uniqueLeadId,
-    organizationId: 1,
+    organizationId: targetOrgId,
     businessName: prepared.businessName,
     contactName: prepared.contactName,
     phone: prepared.phone,
@@ -1959,7 +1996,10 @@ export async function createDbLead(
           .from(schema.leads)
           .where(sql`${schema.leads.deletedAt} IS NULL`);
 
-        const dupSummary = findDuplicateMatches(prepared, activeDbLeads);
+        const sameOrgLeads = activeDbLeads.filter(
+          (l: any) => Number(l.organizationId ?? 1) === targetOrgId
+        );
+        const dupSummary = findDuplicateMatches(prepared, sameOrgLeads);
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
           return {
             _dbSource: 'duplicate' as const,
@@ -2003,6 +2043,7 @@ export async function createDbLead(
           const [newLead] = await tx
             .insert(schema.leads)
             .values({
+              organizationId: targetOrgId,
               leadId: prepared.uniqueLeadId,
               businessName: prepared.businessName,
               contactName: prepared.contactName,
@@ -2051,11 +2092,11 @@ export async function createDbLead(
             insertErr?.message?.includes('duplicate key')
           ) {
             const matchedFallback =
-              activeDbLeads.find(
+              sameOrgLeads.find(
                 (l: any) =>
                   (safeKeys.normalizedPhone && l.normalizedPhone === safeKeys.normalizedPhone) ||
                   (safeKeys.normalizedDomain && l.normalizedDomain === safeKeys.normalizedDomain)
-              ) || activeDbLeads[0];
+              ) || sameOrgLeads[0];
             const snap = matchedFallback ? extractLeadDedupSnapshot(matchedFallback) : null;
             return {
               _dbSource: 'duplicate' as const,
@@ -2081,6 +2122,7 @@ export async function createDbLead(
       inMemoryLeads.unshift(mergedPersistedRecord);
       inMemoryActivities.unshift({
         id: inMemoryActivities.length + 1,
+        organizationId: targetOrgId,
         leadId: newLead.id,
         activityType: 'lead_created',
         title: 'Lead Created',
@@ -2096,9 +2138,11 @@ export async function createDbLead(
     }
   }
 
-  // In-memory mode duplicate check against entire active dataset (concurrency-safe)
+  // In-memory mode duplicate check against active dataset within same organization (concurrency-safe)
   return await withInMemoryLeadWriteLock(async () => {
-    const activeMemoryLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+    const activeMemoryLeads = inMemoryLeads.filter(
+      (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
+    );
     const dupSummary = findDuplicateMatches(prepared, activeMemoryLeads);
     if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
       return {
@@ -2135,13 +2179,14 @@ export async function createDbLead(
         normalizedDomain: prepared.normalizedDomain,
         normalizedNameCity: prepared.normalizedNameCity,
       },
-      activeMemoryLeads
+      inMemoryLeads.filter((l) => l && !l.deletedAt)
     );
     const freshMemId =
       inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
     const lockedRecord = {
       ...inMemoryRecord,
       id: freshMemId,
+      organizationId: targetOrgId,
       normalizedPhone: safeMemKeys.normalizedPhone,
       normalizedDomain: safeMemKeys.normalizedDomain,
       normalizedNameCity: safeMemKeys.normalizedNameCity,
@@ -2563,7 +2608,7 @@ export async function archiveOrDeleteDbLead(leadId: string | number, softDelete 
 
 export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
   leadIds: (string | number)[];
-  dbUser: { id: number; role: string; status?: string } | null;
+  dbUser: { id: number; role: string; status?: string; organizationId?: number | null } | null;
   pageContext?: Partial<LeadPageQueryContext> | null;
   softDelete?: boolean;
 }): Promise<{
@@ -2643,6 +2688,7 @@ export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
       .select({
         id: schema.leads.id,
         leadId: schema.leads.leadId,
+        organizationId: schema.leads.organizationId,
         assignedUserId: schema.leads.assignedUserId,
         deletedAt: schema.leads.deletedAt,
       })
@@ -2866,7 +2912,7 @@ export function normalizePipelineStageInput(rawStage: unknown): string | null {
 export async function bulkUpdateDbLeadStage(params: {
   leadIds: (string | number)[];
   stage: string;
-  dbUser: { id: number; role: string; status?: string; displayName?: string } | null;
+  dbUser: { id: number; role: string; status?: string; displayName?: string; organizationId?: number | null } | null;
   changedBy?: string;
   changeSource?: string;
   reason?: string;
@@ -2963,6 +3009,7 @@ export async function bulkUpdateDbLeadStage(params: {
       .select({
         id: schema.leads.id,
         leadId: schema.leads.leadId,
+        organizationId: schema.leads.organizationId,
         assignedUserId: schema.leads.assignedUserId,
         deletedAt: schema.leads.deletedAt,
         leadStatus: schema.leads.leadStatus,
@@ -3248,13 +3295,13 @@ export async function bulkUpdateDbLeadStage(params: {
 }
 
 export async function addDbLeadNote(leadId: string | number, noteData: any) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
   const lead = await getDbLeadById(leadId);
+  const orgId = Number(noteData.organizationId ?? lead?.organizationId ?? 1);
   const note = {
     id: Math.floor(Math.random() * 900000) + 100000,
-    organizationId: 1,
+    organizationId: orgId,
     leadId: lead ? lead.id : Number(leadId),
+    authorUserId: noteData.authorUserId ? Number(noteData.authorUserId) : null,
     authorName: noteData.author || noteData.authorName || 'Sophia',
     content: noteData.content,
     noteType: noteData.note_type || noteData.noteType || 'General',
@@ -3268,6 +3315,7 @@ export async function addDbLeadNote(leadId: string | number, noteData: any) {
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
+    organizationId: orgId,
     leadId: lead ? lead.id : Number(leadId),
     activityType: 'note_added',
     title: `Note Added for ${lead ? lead.businessName : 'Prospect'}`,
@@ -3281,8 +3329,9 @@ export async function addDbLeadNote(leadId: string | number, noteData: any) {
       const [dbNote] = await db
         .insert(schema.crmNotes)
         .values({
-          organizationId: 1,
+          organizationId: orgId,
           leadId: lead ? lead.id : Number(leadId),
+          authorUserId: note.authorUserId,
           authorName: note.authorName,
           content: note.content,
           noteType: note.noteType,
@@ -3298,24 +3347,59 @@ export async function addDbLeadNote(leadId: string | number, noteData: any) {
   return note;
 }
 
-export async function deleteDbLeadNote(noteId: number) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function deleteDbLeadNote(
+  noteId: number,
+  dbUser?: { id: number; role: string; organizationId?: number | null } | null
+): Promise<{ success: boolean; status?: number; error?: string }> {
+  if (isDbConfigured && db) {
+    const existingRows = await db
+      .select({
+        id: schema.crmNotes.id,
+        organizationId: schema.crmNotes.organizationId,
+        leadId: schema.crmNotes.leadId,
+      })
+      .from(schema.crmNotes)
+      .where(eq(schema.crmNotes.id, noteId))
+      .limit(1);
+
+    const existingNote = existingRows[0];
+    if (!existingNote) {
+      return { success: false, status: 404, error: 'Note not found' };
+    }
+
+    if (dbUser) {
+      const lead = await getDbLeadById(existingNote.leadId);
+      if (lead && !canUserAccessLead(dbUser, lead)) {
+        return { success: false, status: 403, error: 'Forbidden: Cannot delete note for inaccessible lead' };
+      }
+      if (
+        !lead &&
+        Number(existingNote.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)
+      ) {
+        return { success: false, status: 403, error: 'Forbidden: Cross-organization note delete denied' };
+      }
+    }
+
+    await db.delete(schema.crmNotes).where(eq(schema.crmNotes.id, noteId));
+    for (const l of inMemoryLeads) {
+      if (l.notes) {
+        l.notes = l.notes.filter((n: any) => n.id !== noteId);
+      }
+    }
+    return { success: true };
+  }
 
   for (const l of inMemoryLeads) {
-    if (l.notes) {
+    if (l.notes && l.notes.some((n: any) => n.id === noteId)) {
+      if (dbUser && !canUserAccessLead(dbUser, l)) {
+        return { success: false, status: 403, error: 'Forbidden: Cannot delete note for inaccessible lead' };
+      }
       l.notes = l.notes.filter((n: any) => n.id !== noteId);
+      return { success: true };
     }
   }
 
-  if (isDbConfigured) {
-    try {
-      await db.delete(schema.crmNotes).where(eq(schema.crmNotes.id, noteId));
-    } catch (error: any) {
-      console.warn('deleteDbLeadNote DB skipped:', error?.message);
-    }
-  }
-
-  return { success: true };
+  return { success: false, status: 404, error: 'Note not found' };
 }
 
 /**
@@ -3778,6 +3862,7 @@ export async function addDbLeadCall(leadId: string | number, callData: any) {
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
+    organizationId: Number(callData.organizationId ?? lead?.organizationId ?? 1),
     leadId: lead ? lead.id : Number(leadId),
     activityType: 'call_logged',
     title: `Call Logged: ${call.direction} to ${call.phone}`,
@@ -3829,6 +3914,7 @@ export async function addDbLeadEmail(leadId: string | number, emailData: any) {
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
+    organizationId: Number(emailData.organizationId ?? lead?.organizationId ?? 1),
     leadId: lead ? lead.id : Number(leadId),
     activityType: 'email_sent',
     title: `Email Sent: "${emailMsg.subject}"`,
@@ -3857,307 +3943,354 @@ export async function addDbLeadEmail(leadId: string | number, emailData: any) {
 }
 
 export async function addDbLeadSms(leadId: string | number | null | undefined, smsData: any) {
-  await ensureSmsReadStatesInitialized();
-
-  let lead = leadId !== undefined && leadId !== null && String(leadId).trim() !== ''
-    ? await getDbLeadById(leadId)
-    : null;
-  if (lead && lead.deletedAt) lead = null;
-  if (!lead && smsData?.phone) {
-    lead = await findLeadByPhone(String(smsData.phone));
-  }
-
-  const externalMsgId =
-    smsData.external_message_id ||
-    smsData.externalMessageId ||
-    `sms-${Date.now()}-${nextInMemorySmsId}`;
-
-  const resolvedLeadDbId = lead ? lead.id : (isSafePgInt(leadId) ? Number(leadId) : null);
-  const now = parseDateSafe(smsData?.sentAt || smsData?.sent_at || smsData?.createdAt) || new Date();
-  const normalizedStatus = String(smsData.status || 'Sent').trim();
-  const isFailed = isFailedSmsStatus(normalizedStatus);
-  const direction = smsData.direction || 'Outbound';
-  const normalizedDirection = String(direction).toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
-  const trimmedMessage = String(smsData.message || '').trim();
-  const normalizedMedia = normalizeSmsMediaList(
-    smsData.mediaUrls ?? smsData.media_urls ?? smsData.media
-  );
-  const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
-
-  // Idempotency check in DB: externalMessageId OR (leadId, normalized direction, identical trimmed text within ±2 minutes)
-  if (isDbConfigured && db) {
-    try {
-      if (externalMsgId) {
-        const existing = await db
-          .select()
-          .from(schema.smsMessages)
-          .where(eq(schema.smsMessages.externalMessageId, externalMsgId))
-          .limit(1);
-        if (existing[0]) {
-          if (
-            resolvedLeadDbId !== null &&
-            existing[0].direction?.toLowerCase() !== 'inbound'
-          ) {
-            if (isFailedSmsStatus(existing[0].status)) {
-              await markDbLeadFailSms(resolvedLeadDbId, {
-                reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
-                externalMessageId: existing[0].externalMessageId || externalMsgId,
-                timestamp: existing[0].sentAt || existing[0].createdAt || now,
-              }).catch(() => {});
-            } else {
-              await markDbLeadContacted(resolvedLeadDbId, {
-                channel: 'SMS',
-                timestamp: existing[0].sentAt || existing[0].createdAt || now,
-              }).catch(() => {});
-            }
-          }
-          return existing[0];
-        }
-      }
-
-      const dedupLast10 = getPhoneLast10(smsData?.phone || (lead ? lead.phone : ''));
-      if (trimmedMessage && (resolvedLeadDbId !== null || dedupLast10)) {
-        const windowStart = new Date(now.getTime() - 120_000);
-        const windowEnd = new Date(now.getTime() + 120_000);
-        const scopeCond =
-          resolvedLeadDbId !== null
-            ? eq(schema.smsMessages.leadId, resolvedLeadDbId)
-            : and(
-                sql`${schema.smsMessages.leadId} IS NULL`,
-                sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${dedupLast10})`
-              );
-        const dupCandidates = await db
-          .select()
-          .from(schema.smsMessages)
-          .where(
-            and(
-              scopeCond,
-              sql`LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) = ${normalizedDirection}`,
-              sql`TRIM(COALESCE(${schema.smsMessages.message}, '')) = ${trimmedMessage}`,
-              sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt}) BETWEEN ${windowStart} AND ${windowEnd}`
-            )
-          )
-          .limit(1);
-        if (dupCandidates[0]) {
-          if (normalizedDirection === 'outbound' && resolvedLeadDbId !== null) {
-            if (isFailedSmsStatus(dupCandidates[0].status)) {
-              await markDbLeadFailSms(resolvedLeadDbId, {
-                reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
-                externalMessageId: dupCandidates[0].externalMessageId || externalMsgId,
-                timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
-              }).catch(() => {});
-            } else {
-              await markDbLeadContacted(resolvedLeadDbId, {
-                channel: 'SMS',
-                timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
-              }).catch(() => {});
-            }
-          }
-          return dupCandidates[0];
-        }
-      }
-    } catch (err: any) {
-      console.warn('addDbLeadSms idempotency check warning:', err?.message);
+  const explicitExternalMsgId = String(
+    smsData?.external_message_id || smsData?.externalMessageId || ''
+  ).trim();
+  if (explicitExternalMsgId) {
+    const existingPromise = inFlightSmsByExternalId.get(explicitExternalMsgId);
+    if (existingPromise) {
+      return await existingPromise;
     }
   }
 
-  // In-memory idempotency check as well (externalMessageId or same lead + direction + non-empty message within ±2 min)
-  const memPool = lead?.sms || inMemoryOrphanSms;
-  const memDup = memPool.find((m: any) => {
-    if (externalMsgId && m.externalMessageId === externalMsgId) return true;
-    const mDir = String(m.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
-    const mTs = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
-    if (mDir !== normalizedDirection || Math.abs(mTs - now.getTime()) > 120_000) return false;
-    if (trimmedMessage !== '') {
-      return String(m.message || '').trim() === trimmedMessage;
+  const run = async () => {
+    await ensureSmsReadStatesInitialized();
+
+    let lead = leadId !== undefined && leadId !== null && String(leadId).trim() !== ''
+      ? await getDbLeadById(leadId)
+      : null;
+    if (lead && lead.deletedAt) lead = null;
+    if (!lead && smsData?.phone) {
+      lead = await findLeadByPhone(String(smsData.phone), smsData?.organizationId);
     }
-    return (
-      normalizedMedia.length > 0 &&
-      JSON.stringify(normalizeSmsMediaList(m.mediaUrls)) === JSON.stringify(normalizedMedia)
+
+    const externalMsgId =
+      explicitExternalMsgId ||
+      `sms-${Date.now()}-${nextInMemorySmsId}`;
+
+    const resolvedLeadDbId = lead ? lead.id : (isSafePgInt(leadId) ? Number(leadId) : null);
+    const now = parseDateSafe(smsData?.sentAt || smsData?.sent_at || smsData?.createdAt) || new Date();
+    const normalizedStatus = String(smsData.status || 'Sent').trim();
+    const isFailed = isFailedSmsStatus(normalizedStatus);
+    const direction = smsData.direction || 'Outbound';
+    const normalizedDirection = String(direction).toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+    const trimmedMessage = String(smsData.message || '').trim();
+    const normalizedMedia = normalizeSmsMediaList(
+      smsData.mediaUrls ?? smsData.media_urls ?? smsData.media
     );
-  });
-  if (memDup) {
-    return memDup;
-  }
+    const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
 
-  const memId = nextInMemorySmsId++;
-  const smsMsg = {
-    id: memId,
-    leadId: resolvedLeadDbId,
-    phone: smsData.phone || (lead ? lead.phone : ''),
-    message: smsData.message || '',
-    mediaUrls: mediaUrlsValue,
-    direction,
-    status: normalizedStatus,
-    provider: smsData.provider || 'Telnyx',
-    externalMessageId: externalMsgId,
-    sentAt: now,
-    deliveredAt: normalizedStatus.toUpperCase() === 'DELIVERED' ? now : null,
-    createdAt: now,
-  };
-
-  if (lead) {
-    if (!lead.sms) lead.sms = [];
-    lead.sms.unshift(smsMsg);
-  } else {
-    inMemoryOrphanSms.unshift(smsMsg);
-  }
-
-  let persistedSms: any = smsMsg;
-  if (isDbConfigured && db) {
-    const dbLeadId =
-      resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId) ? resolvedLeadDbId : null;
-    const insertValues = {
-      leadId: dbLeadId,
-      phone: smsMsg.phone,
-      message: smsMsg.message,
-      mediaUrls: mediaUrlsValue,
-      direction: smsMsg.direction,
-      status: smsMsg.status,
-      provider: smsMsg.provider,
-      externalMessageId: smsMsg.externalMessageId,
-      sentAt: smsMsg.sentAt,
-      deliveredAt: smsMsg.deliveredAt,
-      createdAt: smsMsg.createdAt,
-    };
-    let lastDbErr: any = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    if (isDbConfigured && db) {
       try {
-        const [dbSms] = await db
-          .insert(schema.smsMessages)
-          .values(insertValues)
-          .returning();
-        if (dbSms) {
-          persistedSms = dbSms;
-          lastDbErr = null;
-          break;
+        if (explicitExternalMsgId) {
+          const existing = await db
+            .select()
+            .from(schema.smsMessages)
+            .where(eq(schema.smsMessages.externalMessageId, explicitExternalMsgId))
+            .limit(1);
+          if (existing[0]) {
+            if (
+              resolvedLeadDbId !== null &&
+              existing[0].direction?.toLowerCase() !== 'inbound'
+            ) {
+              if (isFailedSmsStatus(existing[0].status)) {
+                await markDbLeadFailSms(resolvedLeadDbId, {
+                  reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+                  externalMessageId: existing[0].externalMessageId || externalMsgId,
+                  timestamp: existing[0].sentAt || existing[0].createdAt || now,
+                }).catch(() => {});
+              } else {
+                await markDbLeadContacted(resolvedLeadDbId, {
+                  channel: 'SMS',
+                  timestamp: existing[0].sentAt || existing[0].createdAt || now,
+                }).catch(() => {});
+              }
+            }
+            return existing[0];
+          }
         }
-      } catch (error: any) {
-        lastDbErr = error;
-        console.warn(`addDbLeadSms DB insert attempt ${attempt + 1} failed:`, error?.message);
+
+        const dedupLast10 = getPhoneLast10(smsData?.phone || (lead ? lead.phone : ''));
+        if (trimmedMessage && (resolvedLeadDbId !== null || dedupLast10)) {
+          const windowStart = new Date(now.getTime() - 120_000);
+          const windowEnd = new Date(now.getTime() + 120_000);
+          const scopeCond =
+            resolvedLeadDbId !== null
+              ? eq(schema.smsMessages.leadId, resolvedLeadDbId)
+              : and(
+                  sql`${schema.smsMessages.leadId} IS NULL`,
+                  sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${dedupLast10})`
+                );
+          const dupCandidates = await db
+            .select()
+            .from(schema.smsMessages)
+            .where(
+              and(
+                scopeCond,
+                sql`LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) = ${normalizedDirection}`,
+                sql`TRIM(COALESCE(${schema.smsMessages.message}, '')) = ${trimmedMessage}`,
+                sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt}) BETWEEN ${windowStart} AND ${windowEnd}`
+              )
+            )
+            .limit(1);
+          if (dupCandidates[0]) {
+            if (normalizedDirection === 'outbound' && resolvedLeadDbId !== null) {
+              if (isFailedSmsStatus(dupCandidates[0].status)) {
+                await markDbLeadFailSms(resolvedLeadDbId, {
+                  reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+                  externalMessageId: dupCandidates[0].externalMessageId || externalMsgId,
+                  timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
+                }).catch(() => {});
+              } else {
+                await markDbLeadContacted(resolvedLeadDbId, {
+                  channel: 'SMS',
+                  timestamp: dupCandidates[0].sentAt || dupCandidates[0].createdAt || now,
+                }).catch(() => {});
+              }
+            }
+            return dupCandidates[0];
+          }
+        }
+      } catch (err: any) {
+        console.warn('addDbLeadSms idempotency check warning:', err?.message);
       }
     }
-    if (lastDbErr) {
-      throw new Error(`Failed to persist SMS to database: ${lastDbErr?.message || 'Unknown error'}`);
-    }
-  }
 
-  const hasMedia = normalizedMedia.length > 0;
-  const activityType = isFailed
-    ? 'sms_failed'
-    : normalizedDirection === 'inbound'
-    ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
-      ? 'contact_opted_out'
-      : 'sms_received'
-    : 'sms_sent';
-  const activityTitle = isFailed
-    ? `${hasMedia ? 'MMS' : 'SMS'} Failed to ${smsMsg.phone}`
-    : normalizedDirection === 'inbound'
-    ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
-      ? `Contact Opted Out via SMS (${smsMsg.phone})`
-      : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received from ${smsMsg.phone}`
-    : `${hasMedia ? 'MMS' : 'SMS'} Sent to ${smsMsg.phone}`;
-  const activityDescription = formatMmsPreviewText(smsMsg.message, normalizedMedia).slice(0, 120);
-  const activityMeta = {
-    smsId: persistedSms.id,
-    externalMessageId: persistedSms.externalMessageId,
-    publicLeadId: lead?.leadId,
-    phone: smsMsg.phone,
-    status: smsMsg.status,
-    direction: String(smsMsg.direction).toUpperCase(),
-    method: hasMedia ? 'MMS' : 'SMS',
-    ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
+    // In-memory idempotency check as well
+    const memPool = lead?.sms || inMemoryOrphanSms;
+    const memDup = memPool.find((m: any) => {
+      if (externalMsgId && m.externalMessageId === externalMsgId) return true;
+      const mDir = String(m.direction || 'outbound').toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
+      const mTs = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
+      if (mDir !== normalizedDirection || Math.abs(mTs - now.getTime()) > 120_000) return false;
+      if (trimmedMessage !== '') {
+        return String(m.message || '').trim() === trimmedMessage;
+      }
+      return (
+        normalizedMedia.length > 0 &&
+        JSON.stringify(normalizeSmsMediaList(m.mediaUrls)) === JSON.stringify(normalizedMedia)
+      );
+    });
+    if (memDup) {
+      return memDup;
+    }
+
+    const memId = nextInMemorySmsId++;
+    const smsMsg = {
+      id: memId,
+      leadId: resolvedLeadDbId,
+      phone: smsData.phone || (lead ? lead.phone : ''),
+      message: smsData.message || '',
+      mediaUrls: mediaUrlsValue,
+      direction,
+      status: normalizedStatus,
+      provider: smsData.provider || 'Telnyx',
+      externalMessageId: externalMsgId,
+      sentAt: now,
+      deliveredAt: normalizedStatus.toUpperCase() === 'DELIVERED' ? now : null,
+      createdAt: now,
+    };
+
+    let persistedSms: any = smsMsg;
+    let wasConflictExisting = false;
+
+    if (isDbConfigured && db) {
+      const dbLeadId =
+        resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId) ? resolvedLeadDbId : null;
+      const txResult = await db.transaction(async (tx: any) => {
+        const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
+        const insertRes: any = await tx.execute(sql`
+          INSERT INTO sms_messages (
+            lead_id, phone, message, media_urls, direction, status, provider, external_message_id, sent_at, delivered_at, created_at
+          )
+          VALUES (
+            ${dbLeadId},
+            ${smsMsg.phone},
+            ${smsMsg.message},
+            ${mediaJson}::jsonb,
+            ${smsMsg.direction},
+            ${smsMsg.status},
+            ${smsMsg.provider},
+            ${smsMsg.externalMessageId},
+            ${smsMsg.sentAt},
+            ${smsMsg.deliveredAt},
+            ${smsMsg.createdAt}
+          )
+          ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
+          RETURNING *
+        `);
+        const insertedRow = insertRes?.rows?.[0];
+        if (insertedRow) {
+          return { inserted: true, row: insertedRow };
+        }
+        if (smsMsg.externalMessageId) {
+          const existingRows = await tx
+            .select()
+            .from(schema.smsMessages)
+            .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
+            .limit(1);
+          if (existingRows[0]) {
+            return { inserted: false, row: existingRows[0] };
+          }
+        }
+        throw new Error('Failed to persist SMS to database');
+      });
+
+      if (!txResult.inserted) {
+        wasConflictExisting = true;
+      }
+      persistedSms = {
+        ...txResult.row,
+        leadId: txResult.row.leadId ?? txResult.row.lead_id ?? dbLeadId,
+        externalMessageId:
+          txResult.row.externalMessageId ?? txResult.row.external_message_id ?? smsMsg.externalMessageId,
+        sentAt: txResult.row.sentAt ?? txResult.row.sent_at ?? now,
+        deliveredAt: txResult.row.deliveredAt ?? txResult.row.delivered_at ?? smsMsg.deliveredAt,
+        createdAt: txResult.row.createdAt ?? txResult.row.created_at ?? now,
+        mediaUrls: txResult.row.mediaUrls ?? txResult.row.media_urls ?? mediaUrlsValue,
+      };
+    }
+
+    if (wasConflictExisting) {
+      return persistedSms;
+    }
+
+    if (lead) {
+      if (!lead.sms) lead.sms = [];
+      lead.sms.unshift(persistedSms);
+    } else {
+      inMemoryOrphanSms.unshift(persistedSms);
+    }
+
+    const hasMedia = normalizedMedia.length > 0;
+    const activityType = isFailed
+      ? 'sms_failed'
+      : normalizedDirection === 'inbound'
+      ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
+        ? 'contact_opted_out'
+        : 'sms_received'
+      : 'sms_sent';
+    const activityTitle = isFailed
+      ? `${hasMedia ? 'MMS' : 'SMS'} Failed to ${smsMsg.phone}`
+      : normalizedDirection === 'inbound'
+      ? normalizedStatus.toUpperCase() === 'OPTED_OUT'
+        ? `Contact Opted Out via SMS (${smsMsg.phone})`
+        : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received from ${smsMsg.phone}`
+      : `${hasMedia ? 'MMS' : 'SMS'} Sent to ${smsMsg.phone}`;
+    const activityDescription = formatMmsPreviewText(smsMsg.message, normalizedMedia).slice(0, 120);
+    const activityMeta = {
+      smsId: persistedSms.id,
+      externalMessageId: persistedSms.externalMessageId,
+      publicLeadId: lead?.leadId,
+      phone: smsMsg.phone,
+      status: smsMsg.status,
+      direction: String(smsMsg.direction).toUpperCase(),
+      method: hasMedia ? 'MMS' : 'SMS',
+      ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
+    };
+
+    inMemoryActivities.unshift({
+      id: inMemoryActivities.length + 1,
+      organizationId: Number(lead?.organizationId ?? 1),
+      leadId: resolvedLeadDbId,
+      activityType,
+      title: activityTitle,
+      description: activityDescription,
+      metadata: activityMeta,
+      createdAt: now,
+    });
+
+    if (isDbConfigured && db) {
+      try {
+        const dbActivityLeadId =
+          resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId) ? resolvedLeadDbId : null;
+        await db.execute(sql`
+          INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+          SELECT
+            ${lead?.organizationId || null},
+            ${dbActivityLeadId},
+            ${activityType},
+            ${activityTitle},
+            ${activityDescription},
+            ${JSON.stringify(activityMeta)}::jsonb,
+            ${now}
+          WHERE NOT EXISTS (
+            SELECT 1 FROM activities a
+            WHERE a.lead_id IS NOT DISTINCT FROM ${dbActivityLeadId}
+              AND a.activity_type = ${activityType}
+              AND (
+                (a.metadata->>'smsId') = ${String(persistedSms.id)}
+                OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
+              )
+          )
+        `);
+      } catch (actErr: any) {
+        console.warn('addDbLeadSms activity DB insert warning:', actErr?.message);
+      }
+    }
+
+    const isOutboundNonFailed =
+      String(smsMsg.direction).toLowerCase() === 'outbound' && !isFailed;
+    const isOutboundFailed =
+      String(smsMsg.direction).toLowerCase() === 'outbound' && isFailed;
+    const targetLeadRef = lead ? lead.id : (!isUnlinkedLeadRef(leadId) ? leadId : null);
+
+    if (isOutboundNonFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
+      await markDbLeadContacted(targetLeadRef, {
+        channel: 'SMS',
+        timestamp: now,
+      }).catch((err: any) => {
+        console.warn('addDbLeadSms markDbLeadContacted warning:', err?.message);
+      });
+    } else if (isOutboundFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
+      await markDbLeadFailSms(targetLeadRef, {
+        reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
+        externalMessageId: externalMsgId,
+        timestamp: now,
+      }).catch((err: any) => {
+        console.warn('addDbLeadSms markDbLeadFailSms warning:', err?.message);
+      });
+    }
+
+    if (smsData?.user && isOutboundNonFailed && (lead || smsMsg.phone)) {
+      await markDbSmsMessagesAsRead({
+        user: smsData.user,
+        leadIdentifier: lead ? lead.id : resolveSmsSyntheticLeadId(null, smsMsg.phone),
+        phone: smsMsg.phone,
+      }).catch((err: any) => {
+        console.warn('Failed to auto-clear unread SMS on outbound reply:', err?.message);
+      });
+    }
+
+    await markSmsConversationNeedsAnalysis({
+      leadId: resolvedLeadDbId,
+      publicLeadId: lead?.leadId || null,
+      phone: smsMsg.phone,
+      businessName: lead?.businessName || null,
+      contactName: lead?.contactName || null,
+      messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
+      direction: normalizedDirection === 'inbound' ? 'INBOUND' : 'OUTBOUND',
+      content: smsMsg.message || formatMmsPreviewText('', normalizedMedia),
+      status: smsMsg.status,
+      messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
+      isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
+    }).catch((err: any) => {
+      console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', err?.message);
+    });
+
+    return persistedSms;
   };
 
-  inMemoryActivities.unshift({
-    id: inMemoryActivities.length + 1,
-    leadId: resolvedLeadDbId,
-    activityType,
-    title: activityTitle,
-    description: activityDescription,
-    metadata: activityMeta,
-    createdAt: now,
-  });
-
-  if (isDbConfigured && db) {
-    try {
-      const dbActivityLeadId =
-        resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId) ? resolvedLeadDbId : null;
-      await db.execute(sql`
-        INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
-        SELECT
-          ${lead?.organizationId || null},
-          ${dbActivityLeadId},
-          ${activityType},
-          ${activityTitle},
-          ${activityDescription},
-          ${JSON.stringify(activityMeta)}::jsonb,
-          ${now}
-        WHERE NOT EXISTS (
-          SELECT 1 FROM activities a
-          WHERE a.lead_id IS NOT DISTINCT FROM ${dbActivityLeadId}
-            AND a.activity_type = ${activityType}
-            AND (
-              (a.metadata->>'smsId') = ${String(persistedSms.id)}
-              OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
-            )
-        )
-      `);
-    } catch (actErr: any) {
-      console.warn('addDbLeadSms activity DB insert warning:', actErr?.message);
-    }
+  if (!explicitExternalMsgId) {
+    return await run();
   }
-
-  const isOutboundNonFailed =
-    String(smsMsg.direction).toLowerCase() === 'outbound' && !isFailed;
-  const isOutboundFailed =
-    String(smsMsg.direction).toLowerCase() === 'outbound' && isFailed;
-  const targetLeadRef = lead ? lead.id : (!isUnlinkedLeadRef(leadId) ? leadId : null);
-
-  if (isOutboundNonFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
-    await markDbLeadContacted(targetLeadRef, {
-      channel: 'SMS',
-      timestamp: now,
-    }).catch((err: any) => {
-      console.warn('addDbLeadSms markDbLeadContacted warning:', err?.message);
-    });
-  } else if (isOutboundFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
-    await markDbLeadFailSms(targetLeadRef, {
-      reason: smsData.failureReason || smsData.error || 'Automatic: outbound SMS failed to send',
-      externalMessageId: externalMsgId,
-      timestamp: now,
-    }).catch((err: any) => {
-      console.warn('addDbLeadSms markDbLeadFailSms warning:', err?.message);
-    });
+  const promise = run();
+  inFlightSmsByExternalId.set(explicitExternalMsgId, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightSmsByExternalId.delete(explicitExternalMsgId);
   }
-
-  if (smsData?.user && isOutboundNonFailed && (lead || smsMsg.phone)) {
-    await markDbSmsMessagesAsRead({
-      user: smsData.user,
-      leadIdentifier: lead ? lead.id : resolveSmsSyntheticLeadId(null, smsMsg.phone),
-      phone: smsMsg.phone,
-    }).catch((err: any) => {
-      console.warn('Failed to auto-clear unread SMS on outbound reply:', err?.message);
-    });
-  }
-
-  await markSmsConversationNeedsAnalysis({
-    leadId: resolvedLeadDbId,
-    publicLeadId: lead?.leadId || null,
-    phone: smsMsg.phone,
-    businessName: lead?.businessName || null,
-    contactName: lead?.contactName || null,
-    messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
-    direction: normalizedDirection === 'inbound' ? 'INBOUND' : 'OUTBOUND',
-    content: smsMsg.message || formatMmsPreviewText('', normalizedMedia),
-    status: smsMsg.status,
-    messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
-    isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
-  }).catch((err: any) => {
-    console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', err?.message);
-  });
-
-  return persistedSms;
 }
 
 export async function addDbLeadTask(leadId: string | number, taskData: any) {
@@ -4186,7 +4319,7 @@ export async function addDbLeadTask(leadId: string | number, taskData: any) {
       const [dbTask] = await db
         .insert(schema.tasks)
         .values({
-          organizationId: 1,
+          organizationId: Number(taskData.organizationId ?? lead?.organizationId ?? 1),
           leadId: task.leadId,
           title: task.title,
           taskType: task.taskType,
@@ -4218,15 +4351,15 @@ export async function convertDbLeadToClient(leadId: string | number, clientData:
   accountManager?: string;
   services?: Array<{ serviceName: string; category?: string; monthlyFee: number }>;
   notes?: string;
+  organizationId?: number;
 }) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
   const lead = await getDbLeadById(leadId);
+  const orgId = Number(clientData.organizationId ?? lead?.organizationId ?? 1);
   const clientId = inMemoryClients.length + 1;
 
   const client = {
     id: clientId,
-    organizationId: 1,
+    organizationId: orgId,
     leadId: lead ? lead.id : Number(leadId),
     clientName: clientData.clientName || (lead ? lead.businessName : 'New Contractor Client'),
     contactPerson: clientData.contactPerson || (lead ? lead.contactName : ''),
@@ -4272,6 +4405,7 @@ export async function convertDbLeadToClient(leadId: string | number, clientData:
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
+    organizationId: orgId,
     leadId: lead ? lead.id : Number(leadId),
     activityType: 'client_converted',
     title: `🎉 Client Won & Retainer Signed: ${client.clientName}`,
@@ -4286,7 +4420,7 @@ export async function convertDbLeadToClient(leadId: string | number, clientData:
         .insert(schema.clients)
         .values({
           clientId: `CLI-${Date.now().toString().slice(-4)}`,
-          organizationId: 1,
+          organizationId: orgId,
           leadId: lead ? lead.id : Number(leadId),
           businessName: client.clientName,
           email: client.email,
@@ -4313,12 +4447,16 @@ export async function convertDbLeadToClient(leadId: string | number, clientData:
 // ==========================================
 // 4. CLIENTS REPOSITORY
 // ==========================================
-export async function getDbClients() {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function getDbClients(organizationId?: number) {
+  const orgFilter = organizationId != null ? Number(organizationId) : null;
 
   if (isDbConfigured) {
     try {
-      const clientsList = await db.select().from(schema.clients).orderBy(desc(schema.clients.createdAt));
+      let query = db.select().from(schema.clients).$dynamic();
+      if (orgFilter !== null) {
+        query = query.where(sql`COALESCE(${schema.clients.organizationId}, 1) = ${orgFilter}`);
+      }
+      const clientsList = await query.orderBy(desc(schema.clients.createdAt));
       if (clientsList && clientsList.length > 0) {
         const results = [];
         for (const c of clientsList) {
@@ -4327,26 +4465,45 @@ export async function getDbClients() {
         }
         return results;
       }
+      if (orgFilter !== null) return [];
     } catch (error: any) {
       console.warn('getDbClients DB query skipped (using memory):', error?.message);
     }
   }
 
-  return inMemoryClients;
+  return orgFilter !== null
+    ? inMemoryClients.filter((c) => Number(c.organizationId ?? 1) === orgFilter)
+    : inMemoryClients;
 }
 
 // ==========================================
 // 5. DASHBOARD METRICS & REVENUE AGGREGATION
 // ==========================================
-export async function getDbDashboardMetrics() {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function getDbDashboardMetrics(options?: {
+  organizationId?: number;
+  restrictedUserId?: number;
+}) {
+  const orgFilter = options?.organizationId != null ? Number(options.organizationId) : null;
+  const restrictedUserId = options?.restrictedUserId != null ? Number(options.restrictedUserId) : null;
 
   if (isDbConfigured) {
     try {
+      const clientWhere = [eq(schema.clients.clientStatus, 'Active')];
+      if (orgFilter !== null) {
+        clientWhere.push(sql`COALESCE(${schema.clients.organizationId}, 1) = ${orgFilter}`);
+      }
+      const leadScope: any[] = [sql`${schema.leads.deletedAt} IS NULL`];
+      if (orgFilter !== null) {
+        leadScope.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgFilter}`);
+      }
+      if (restrictedUserId !== null) {
+        leadScope.push(eq(schema.leads.assignedUserId, restrictedUserId));
+      }
+
       const confirmedMrrResult = await db
         .select({ total: sql<number>`coalesce(sum(${schema.clients.actualMrr}), 0)` })
         .from(schema.clients)
-        .where(eq(schema.clients.clientStatus, 'Active'));
+        .where(and(...clientWhere));
       const confirmedMrr = Number(confirmedMrrResult[0]?.total || 0);
 
       const pipelineMrrResult = await db
@@ -4354,7 +4511,7 @@ export async function getDbDashboardMetrics() {
         .from(schema.leads)
         .where(
           and(
-            sql`${schema.leads.deletedAt} IS NULL`,
+            ...leadScope,
             or(
               eq(schema.leads.leadStatus, 'Negotiation'),
               eq(schema.leads.leadStatus, 'Proposal Sent'),
@@ -4367,13 +4524,13 @@ export async function getDbDashboardMetrics() {
       const totalLeadsResult = await db
         .select({ count: sql<number>`count(*)` })
         .from(schema.leads)
-        .where(sql`${schema.leads.deletedAt} IS NULL`);
+        .where(and(...leadScope));
       const totalLeads = Number(totalLeadsResult[0]?.count || 0);
 
       const hotTargetsResult = await db
         .select({ count: sql<number>`count(*)` })
         .from(schema.leads)
-        .where(and(sql`${schema.leads.deletedAt} IS NULL`, eq(schema.leads.isHotTarget, true)));
+        .where(and(...leadScope, eq(schema.leads.isHotTarget, true)));
       const hotTargetsCount = Number(hotTargetsResult[0]?.count || 0);
 
       const stagesResult = await db
@@ -4383,43 +4540,46 @@ export async function getDbDashboardMetrics() {
           totalValue: sql<number>`coalesce(sum(${schema.leads.estimatedRetainer}), 0)`,
         })
         .from(schema.leads)
-        .where(sql`${schema.leads.deletedAt} IS NULL`)
+        .where(and(...leadScope))
         .groupBy(schema.leads.leadStatus);
 
-      const recentActivities = await db
-        .select()
-        .from(schema.activities)
-        .orderBy(desc(schema.activities.createdAt))
-        .limit(20);
+      const recentActivities = await getDbActivities(20, undefined, {
+        organizationId: orgFilter ?? undefined,
+        restrictedUserId: restrictedUserId ?? undefined,
+      });
 
       const activeClientsResult = await db
         .select({ count: sql<number>`count(*)` })
         .from(schema.clients)
-        .where(eq(schema.clients.clientStatus, 'Active'));
+        .where(and(...clientWhere));
       const activeClientsCount = Number(activeClientsResult[0]?.count || 0);
 
-      if (totalLeads > 0 || confirmedMrr > 0) {
-        return {
-          confirmedMrr,
-          pipelineMrr,
-          totalLeads,
-          hotTargetsCount,
-          activeClientsCount,
-          stages: stagesResult,
-          recentActivities,
-        };
-      }
+      return {
+        confirmedMrr,
+        pipelineMrr,
+        totalLeads,
+        hotTargetsCount,
+        activeClientsCount,
+        stages: stagesResult,
+        recentActivities,
+      };
     } catch (error: any) {
       console.warn('getDbDashboardMetrics DB query skipped (using memory):', error?.message);
     }
   }
 
   // Resilient In-Memory Metrics Calculation
-  const activeLeads = inMemoryLeads.filter((l) => !l.deletedAt);
+  const activeLeads = inMemoryLeads.filter(
+    (l) =>
+      !l.deletedAt &&
+      (orgFilter === null || Number(l.organizationId ?? 1) === orgFilter) &&
+      (restrictedUserId === null || Number(l.assignedUserId) === restrictedUserId)
+  );
+  const scopedClients = inMemoryClients.filter(
+    (c) => c.clientStatus === 'Active' && (orgFilter === null || Number(c.organizationId ?? 1) === orgFilter)
+  );
 
-  const confirmedMrr = inMemoryClients
-    .filter((c) => c.clientStatus === 'Active')
-    .reduce((sum, c) => sum + Number(c.actualMrr || 0), 0);
+  const confirmedMrr = scopedClients.reduce((sum, c) => sum + Number(c.actualMrr || 0), 0);
 
   const pipelineStages = new Set(['Negotiation', 'Proposal Sent', 'Audit Sent']);
   const pipelineMrr = activeLeads
@@ -4428,7 +4588,7 @@ export async function getDbDashboardMetrics() {
 
   const totalLeads = activeLeads.length;
   const hotTargetsCount = activeLeads.filter((l) => l.isHotTarget).length;
-  const activeClientsCount = inMemoryClients.filter((c) => c.clientStatus === 'Active').length;
+  const activeClientsCount = scopedClients.length;
 
   const stageCounts: Record<string, { count: number; totalValue: number }> = {};
   for (const l of activeLeads) {
@@ -4446,6 +4606,11 @@ export async function getDbDashboardMetrics() {
     totalValue: data.totalValue,
   }));
 
+  const recentActivities = await getDbActivities(20, undefined, {
+    organizationId: orgFilter ?? undefined,
+    restrictedUserId: restrictedUserId ?? undefined,
+  });
+
   return {
     confirmedMrr,
     pipelineMrr,
@@ -4453,22 +4618,20 @@ export async function getDbDashboardMetrics() {
     hotTargetsCount,
     activeClientsCount,
     stages,
-    recentActivities: inMemoryActivities.slice(0, 20),
+    recentActivities,
   };
 }
 
 // ==========================================
 // 6. ACTIVITIES & AUDIT LOGS
 // ==========================================
-export async function getDbTeamPerformance(period: string = 'This Month') {
+export async function getDbTeamPerformance(period: string = 'This Month', organizationId?: number) {
   if (!isDbConfigured) {
-    // Return empty array when database is not configured - no mock data
     console.warn('[Team Performance] Database not configured, returning empty result');
     return [];
   }
 
   try {
-    // Calculate date range based on period
     let startDate: Date, endDate: Date;
     const now = new Date();
 
@@ -4505,7 +4668,12 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
         endDate.setHours(23, 59, 59, 999);
     }
 
-    // Get all active users from database
+    const userConditions: any[] = [eq(schema.users.status, 'active')];
+    if (organizationId != null) {
+      userConditions.push(sql`COALESCE(${schema.users.organizationId}, 1) = ${Number(organizationId)}`);
+    }
+
+    // Get active users from database scoped to caller organization
     const teamMembers = await db
       .select({
         user_id: schema.users.id,
@@ -4520,11 +4688,10 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
         createdAt: schema.users.createdAt,
       })
       .from(schema.users)
-      .where(eq(schema.users.status, 'active'));
+      .where(and(...userConditions));
 
     const performanceData = await Promise.all(
       teamMembers.map(async (member) => {
-        // Count assigned leads
         const assignedLeadsResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.leads)
@@ -4536,7 +4703,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count contacted leads (status = 'Contacted')
         const contactedResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.leads)
@@ -4549,7 +4715,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count appointments from activities
         const appointmentsResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.activities)
@@ -4562,7 +4727,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count won deals (leadStatus = 'Won Retainer' or 'Won')
         const wonResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.leads)
@@ -4575,7 +4739,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count calls - join through leads table since calls doesn't have assignedUserId
         const callsResult = await db
           .select({
             count: sql<number>`count(*)`,
@@ -4591,7 +4754,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count emails sent - join through leads table since emailMessages doesn't have assignedUserId
         const emailsResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.emailMessages)
@@ -4605,7 +4767,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Count SMS sent - join through leads table since smsMessages doesn't have assignedUserId
         const smsResult = await db
           .select({ count: sql<number>`count(*)` })
           .from(schema.smsMessages)
@@ -4619,8 +4780,6 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Calculate MRR from won clients (if we have actual deal values)
-        // For now, use estimated_retainer from won leads
         const mrrResult = await db
           .select({
             totalMRR: sql<number>`COALESCE(SUM(${schema.leads.estimatedRetainer}), 0)`,
@@ -4633,15 +4792,11 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
             )
           );
 
-        // Check if this is Sophia (AI Sales Rep)
         const isSophia = member.firstName === 'Sophia' || member.displayName === 'Sophia';
-
-        // Calculate conversion rate
         const assignedLeads = Number(assignedLeadsResult[0]?.count || 0);
         const contacted = Number(contactedResult[0]?.count || 0);
         const conversionRate = assignedLeads > 0 ? (contacted / assignedLeads) * 100 : 0;
 
-        // Format display name with role
         let displayRole = member.role || 'User';
         let displayName = isSophia ? 'Sophia (AI Sales Rep)' : member.displayName;
 
@@ -4661,7 +4816,7 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
           won: Number(wonResult[0]?.count || 0),
           conversion: Number(conversionRate.toFixed(1)),
           calls_made: Number(callsResult[0]?.count || 0),
-          talkTime: Number((callsResult[0]?.totalDuration || 0) / 60), // Convert seconds to minutes
+          talkTime: Number((callsResult[0]?.totalDuration || 0) / 60),
           emails_sent: Number(emailsResult[0]?.count || 0),
           sms_sent: Number(smsResult[0]?.count || 0),
           mrr: Number(mrrResult[0]?.totalMRR || 0),
@@ -4679,14 +4834,24 @@ export async function getDbTeamPerformance(period: string = 'This Month') {
   }
 }
 
-export async function getDbActivities(limit = 50, leadIdentifier?: string | number) {
+export async function getDbActivities(
+  limit = 50,
+  leadIdentifier?: string | number,
+  options?: { organizationId?: number; restrictedUserId?: number }
+) {
   let resolvedLead: any = null;
   if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
     resolvedLead = await getDbLeadById(leadIdentifier).catch(() => null);
   }
+  const orgFilter = options?.organizationId != null ? Number(options.organizationId) : null;
+  const restrictedUserId = options?.restrictedUserId != null ? Number(options.restrictedUserId) : null;
 
   if (isDbConfigured && db) {
     try {
+      const conditions: any[] = [];
+      if (orgFilter !== null) {
+        conditions.push(sql`COALESCE(${schema.activities.organizationId}, 1) = ${orgFilter}`);
+      }
       if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
         const idStr = String(leadIdentifier).trim();
         const cond = resolvedLead?.id
@@ -4698,54 +4863,79 @@ export async function getDbActivities(limit = 50, leadIdentifier?: string | numb
           : isSafePgInt(idStr)
           ? eq(schema.activities.leadId, Number(idStr))
           : sql`(${schema.activities.metadata}->>'publicLeadId') = ${idStr}`;
+        conditions.push(cond);
+      }
 
-        const rows = await db
-          .select()
-          .from(schema.activities)
-          .where(cond)
-          .orderBy(desc(schema.activities.createdAt))
-          .limit(limit);
-        return rows || [];
+      if (restrictedUserId !== null) {
+        conditions.push(
+          or(
+            eq(schema.activities.userId, restrictedUserId),
+            sql`EXISTS (SELECT 1 FROM leads l WHERE l.id = ${schema.activities.leadId} AND l.assigned_user_id = ${restrictedUserId} AND l.deleted_at IS NULL)`
+          )
+        );
       }
 
       const rows = await db
         .select()
         .from(schema.activities)
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
         .orderBy(desc(schema.activities.createdAt))
         .limit(limit);
-      if (rows && rows.length > 0) return rows;
+      return rows || [];
     } catch (error: any) {
       console.warn('getDbActivities DB skipped:', error?.message);
     }
   }
 
+  let filtered = inMemoryActivities;
+  if (orgFilter !== null) {
+    filtered = filtered.filter((a) => Number(a.organizationId ?? 1) === orgFilter);
+  }
+  if (restrictedUserId !== null) {
+    const allowedLeadIds = new Set(
+      inMemoryLeads
+        .filter((l) => !l.deletedAt && Number(l.assignedUserId) === restrictedUserId)
+        .map((l) => Number(l.id))
+    );
+    filtered = filtered.filter(
+      (a) =>
+        Number(a.userId) === restrictedUserId ||
+        (a.leadId != null && allowedLeadIds.has(Number(a.leadId)))
+    );
+  }
   if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
     const idStr = String(leadIdentifier).trim();
-    const filtered = inMemoryActivities.filter((a) => {
+    filtered = filtered.filter((a) => {
       if (resolvedLead?.id && Number(a.leadId) === Number(resolvedLead.id)) return true;
       if (isSafePgInt(idStr) && Number(a.leadId) === Number(idStr)) return true;
       if (a.metadata?.publicLeadId === idStr || a.metadata?.leadId === idStr) return true;
       return false;
     });
-    return filtered.slice(0, limit);
   }
 
-  return inMemoryActivities.slice(0, limit);
+  return filtered.slice(0, limit);
 }
 
-export async function getDbAuditLogs(limit = 100) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+export async function getDbAuditLogs(limit = 100, organizationId?: number) {
+  const orgFilter = organizationId != null ? Number(organizationId) : null;
 
   if (isDbConfigured) {
     try {
-      const rows = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
-      if (rows && rows.length > 0) return rows;
+      let query = db.select().from(schema.auditLogs).$dynamic();
+      if (orgFilter !== null) {
+        query = query.where(sql`COALESCE(${schema.auditLogs.organizationId}, 1) = ${orgFilter}`);
+      }
+      const rows = await query.orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
+      return rows || [];
     } catch (error: any) {
       console.warn('getDbAuditLogs DB skipped:', error?.message);
     }
   }
 
-  return inMemoryAuditLogs.slice(0, limit);
+  const filtered = orgFilter !== null
+    ? inMemoryAuditLogs.filter((a) => Number(a.organizationId ?? 1) === orgFilter)
+    : inMemoryAuditLogs;
+  return filtered.slice(0, limit);
 }
 
 // ==========================================
@@ -4873,8 +5063,10 @@ export async function batchImportDbLeads(
     importedBy?: string;
     allowPossibleRowIndices?: number[];
     allowPossible?: boolean;
+    organizationId?: number;
   }
 ) {
+  const targetOrgId = importMeta?.organizationId != null ? Number(importMeta.organizationId) : 1;
   let validCount = 0;
   let duplicatesCount = 0;
   let skippedCount = 0;
@@ -4976,7 +5168,12 @@ export async function batchImportDbLeads(
       const sessionActiveLeads: any[] = await tx
         .select()
         .from(schema.leads)
-        .where(sql`${schema.leads.deletedAt} IS NULL`);
+        .where(
+          and(
+            sql`${schema.leads.deletedAt} IS NULL`,
+            sql`COALESCE(${schema.leads.organizationId}, 1) = ${targetOrgId}`
+          )
+        );
 
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
@@ -5086,6 +5283,7 @@ export async function batchImportDbLeads(
           const [newLead] = await tx
             .insert(schema.leads)
             .values({
+              organizationId: targetOrgId,
               leadId: prepared.uniqueLeadId,
               businessName: prepared.businessName,
               contactName: prepared.contactName,
@@ -5165,7 +5363,9 @@ export async function batchImportDbLeads(
         if (!bizName) continue;
 
         const payload = buildRowPayload(row, bizName);
-        const activeMemoryLeads = inMemoryLeads.filter((l) => l && !l.deletedAt);
+        const activeMemoryLeads = inMemoryLeads.filter(
+          (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
+        );
         const dupSummary = findDuplicateMatches(payload, activeMemoryLeads);
 
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
@@ -5252,7 +5452,7 @@ export async function batchImportDbLeads(
         const newLeadRecord = {
           id: nextMemId,
           leadId: prepared.uniqueLeadId,
-          organizationId: 1,
+          organizationId: targetOrgId,
           businessName: prepared.businessName,
           contactName: prepared.contactName,
           phone: prepared.phone,
@@ -5312,6 +5512,7 @@ export async function batchImportDbLeads(
 
   inMemoryActivities.unshift({
     id: inMemoryActivities.length + 1,
+    organizationId: targetOrgId,
     activityType: 'lead_imported',
     title: `Batch Import Completed: ${importMeta.fileName}`,
     description: `Imported ${validCount} new contractor leads (${skippedCount} duplicates skipped, ${mergedCount} merged, ${failedInserts.length} failures).`,
@@ -5347,8 +5548,8 @@ export async function batchImportDbLeads(
   };
 }
 
-export async function bulkSaveNewDbLeads(rows: any[]) {
-  return batchImportDbLeads(rows, { fileName: 'bulk-api-sync' });
+export async function bulkSaveNewDbLeads(rows: any[], organizationId?: number) {
+  return batchImportDbLeads(rows, { fileName: 'bulk-api-sync', organizationId });
 }
 
 // ==========================================
@@ -5451,33 +5652,89 @@ export async function recordDbWebhookEvent(params: {
   payloadReference?: any;
   processingStatus?: string;
 }) {
-  const event = {
-    id: Math.floor(Math.random() * 900000) + 100000,
-    provider: params.provider,
-    eventType: params.eventType,
-    externalEventId: params.externalEventId || `wh_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-    payloadReference: params.payloadReference || {},
-    processingStatus: params.processingStatus || 'PROCESSED',
-    processedAt: new Date(),
-    createdAt: new Date(),
-  };
-
-  inMemoryWebhookEvents.unshift(event);
-  if (inMemoryWebhookEvents.length > 1000) inMemoryWebhookEvents.pop();
-
-  if (isDbConfigured) {
-    try {
-      const [dbEvent] = await db
-        .insert(schema.webhookEvents)
-        .values(event)
-        .returning();
-      return dbEvent;
-    } catch (error: any) {
-      // safe fallback
+  const explicitExternalEventId = params.externalEventId ? String(params.externalEventId).trim() : '';
+  if (explicitExternalEventId) {
+    const existingPromise = inFlightWebhookEventsByExternalId.get(explicitExternalEventId);
+    if (existingPromise) {
+      return await existingPromise;
     }
   }
 
-  return event;
+  const run = async () => {
+    if (explicitExternalEventId) {
+      const memExisting = inMemoryWebhookEvents.find(
+        (e) => e.externalEventId && e.externalEventId === explicitExternalEventId
+      );
+      if (memExisting) {
+        return { ...memExisting, duplicate: true };
+      }
+    }
+
+    const event = {
+      id: Math.floor(Math.random() * 900000) + 100000,
+      provider: params.provider,
+      eventType: params.eventType,
+      externalEventId:
+        explicitExternalEventId ||
+        `wh_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      payloadReference: params.payloadReference || {},
+      processingStatus: params.processingStatus || 'PROCESSED',
+      processedAt: new Date(),
+      createdAt: new Date(),
+    };
+
+    if (isDbConfigured && db) {
+      try {
+        const insertedRows = await db
+          .insert(schema.webhookEvents)
+          .values({
+            provider: event.provider,
+            eventType: event.eventType,
+            externalEventId: event.externalEventId,
+            payloadReference: event.payloadReference,
+            processingStatus: event.processingStatus,
+            processedAt: event.processedAt,
+            createdAt: event.createdAt,
+          })
+          .onConflictDoNothing({ target: schema.webhookEvents.externalEventId })
+          .returning();
+
+        if (insertedRows[0]) {
+          inMemoryWebhookEvents.unshift(insertedRows[0]);
+          if (inMemoryWebhookEvents.length > 1000) inMemoryWebhookEvents.pop();
+          return insertedRows[0];
+        }
+
+        if (explicitExternalEventId) {
+          const existingRows = await db
+            .select()
+            .from(schema.webhookEvents)
+            .where(eq(schema.webhookEvents.externalEventId, explicitExternalEventId))
+            .limit(1);
+          if (existingRows[0]) {
+            return { ...existingRows[0], duplicate: true };
+          }
+        }
+      } catch (error: any) {
+        console.warn('[Webhook Event] DB insert warning:', error?.message);
+      }
+    }
+
+    inMemoryWebhookEvents.unshift(event);
+    if (inMemoryWebhookEvents.length > 1000) inMemoryWebhookEvents.pop();
+    return event;
+  };
+
+  if (!explicitExternalEventId) {
+    return await run();
+  }
+  const promise = run();
+  inFlightWebhookEventsByExternalId.set(explicitExternalEventId, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightWebhookEventsByExternalId.delete(explicitExternalEventId);
+  }
 }
 
 export async function getDbWebhookEvents(
@@ -5700,12 +5957,12 @@ function doesPhoneStringMatchLast10(raw: unknown, last10: string): boolean {
   return false;
 }
 
-export async function findLeadByPhone(phone: string) {
+export async function findLeadByPhone(phone: string, organizationId?: number) {
   if (!phone) return null;
   const digitsOnly = String(phone).replace(/\D/g, '');
-  // Prevent malformed/short numbers from matching arbitrary leads via LIKE '%%'
   if (digitsOnly.length < 10) return null;
 
+  const orgFilter = organizationId != null ? Number(organizationId) : null;
   const last10 =
     digitsOnly.length === 11 && digitsOnly.startsWith('1')
       ? digitsOnly.slice(1)
@@ -5718,39 +5975,43 @@ export async function findLeadByPhone(phone: string) {
       ? `+${digitsOnly}`
       : `+${digitsOnly}`;
 
-  // Always query PostgreSQL FIRST when DB is configured so stale in-memory IDs never break FK inserts on live
   if (isDbConfigured && db) {
     try {
       await ensureLeadsYelpUrlColumn();
+      const leadConds: any[] = [
+        sql`${schema.leads.deletedAt} IS NULL`,
+        or(
+          eq(schema.leads.normalizedPhone, last10),
+          eq(schema.leads.phoneE164, e164Candidate),
+          sql`(length(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`,
+          sql`(length(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`
+        ),
+      ];
+      if (orgFilter !== null) {
+        leadConds.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgFilter}`);
+      }
+
       const candidates = await db
         .select()
         .from(schema.leads)
-        .where(
-          and(
-            sql`${schema.leads.deletedAt} IS NULL`,
-            or(
-              eq(schema.leads.normalizedPhone, last10),
-              eq(schema.leads.phoneE164, e164Candidate),
-              sql`(length(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`,
-              sql`(length(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.leads.phoneE164}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`
-            )
-          )
-        )
+        .where(and(...leadConds))
         .orderBy(desc(schema.leads.updatedAt))
         .limit(1);
       if (candidates[0]) return candidates[0];
 
-      // Secondary DB fallback: match via the most recent SMS sent to/from this number linked to an active lead
+      const smsConds: any[] = [
+        sql`${schema.leads.deletedAt} IS NULL`,
+        sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`,
+      ];
+      if (orgFilter !== null) {
+        smsConds.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgFilter}`);
+      }
+
       const smsMatched = await db
         .select({ lead: schema.leads })
         .from(schema.smsMessages)
         .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
-        .where(
-          and(
-            sql`${schema.leads.deletedAt} IS NULL`,
-            sql`(length(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND (right(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 10) = ${last10} OR left(regexp_replace(coalesce(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g'), 11) = ${us11}))`
-          )
-        )
+        .where(and(...smsConds))
         .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
         .limit(1);
       if (smsMatched[0]?.lead) return smsMatched[0].lead;
@@ -5761,9 +6022,9 @@ export async function findLeadByPhone(phone: string) {
     }
   }
 
-  // In-memory lookup (emulator / non-DB mode)
   const foundMem = inMemoryLeads.find((l) => {
     if (!l || l.deletedAt) return false;
+    if (orgFilter !== null && Number(l.organizationId ?? 1) !== orgFilter) return false;
     return (
       doesPhoneStringMatchLast10(l.normalizedPhone, last10) ||
       doesPhoneStringMatchLast10(l.phone, last10) ||
@@ -5774,6 +6035,7 @@ export async function findLeadByPhone(phone: string) {
 
   const foundViaMemSms = inMemoryLeads.find((l) => {
     if (!l || l.deletedAt || !Array.isArray(l.sms)) return false;
+    if (orgFilter !== null && Number(l.organizationId ?? 1) !== orgFilter) return false;
     return l.sms.some((m: any) => doesPhoneStringMatchLast10(m?.phone, last10));
   });
   return foundViaMemSms || null;
@@ -5829,221 +6091,293 @@ export async function recordDbInboundSms(params: {
   leadId?: string | number;
   receivedAt?: string | Date;
 }) {
-  await ensureSmsReadStatesInitialized();
-
-  const normalizedMedia = normalizeSmsMediaList(params.mediaUrls);
-  const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
-
-  // Check DB idempotency first if configured and externalMessageId provided
-  if (isDbConfigured && db && params.externalMessageId) {
-    try {
-      const existing = await db
-        .select()
-        .from(schema.smsMessages)
-        .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
-        .limit(1);
-      if (existing[0]) {
-        return existing[0];
-      }
-    } catch (err: any) {
-      console.warn('[Inbound SMS] Idempotency check warning:', err?.message);
+  const explicitExternalId = params.externalMessageId ? String(params.externalMessageId).trim() : '';
+  if (explicitExternalId) {
+    const inFlight = inFlightSmsByExternalId.get(explicitExternalId);
+    if (inFlight) {
+      return await inFlight;
     }
   }
 
-  // Check in-memory idempotency before mutating
-  if (params.externalMessageId) {
-    for (const memLead of inMemoryLeads) {
-      const dup = (memLead.sms || []).find(
-        (m: any) => m.externalMessageId && m.externalMessageId === params.externalMessageId
-      );
-      if (dup) return dup;
-    }
-    const orphanDup = inMemoryOrphanSms.find(
-      (m: any) => m.externalMessageId && m.externalMessageId === params.externalMessageId
-    );
-    if (orphanDup) return orphanDup;
-  }
+  const run = async () => {
+    await ensureSmsReadStatesInitialized();
 
-  let lead = params.leadId ? await getDbLeadById(params.leadId) : null;
-  if (lead && lead.deletedAt) lead = null;
-  if (!lead) {
-    lead = await findLeadByPhone(params.phone);
-  }
-  const leadId = lead ? lead.id : null;
-  const isOptOut = isInboundOptOutText(params.message);
-  const memId = nextInMemorySmsId++;
-  const parsedReceived = params.receivedAt ? new Date(params.receivedAt) : null;
-  const now = parsedReceived && !isNaN(parsedReceived.getTime()) ? parsedReceived : new Date();
+    const normalizedMedia = normalizeSmsMediaList(params.mediaUrls);
+    const mediaUrlsValue = normalizedMedia.length > 0 ? normalizedMedia : null;
 
-  const smsMsg = {
-    id: memId,
-    leadId,
-    phone: params.phone,
-    message: params.message || '',
-    mediaUrls: mediaUrlsValue,
-    direction: 'Inbound',
-    status: isOptOut ? 'OPTED_OUT' : 'RECEIVED',
-    provider: 'Telnyx Messaging v2',
-    externalMessageId: params.externalMessageId || `sms_in_${Date.now()}_${memId}`,
-    sentAt: now,
-    createdAt: now,
-  };
-
-  if (lead) {
-    if (!lead.sms) lead.sms = [];
-    lead.sms.unshift(smsMsg);
-    lead.rawPayload = {
-      ...(lead.rawPayload || {}),
-      last_activity_at: now.toISOString(),
-    };
-    lead.updatedAt = now;
-    if (isOptOut) {
-      lead.doNotContact = true;
-      lead.rawPayload = {
-        ...lead.rawPayload,
-        sms_opt_out: true,
-        sms_opt_out_timestamp: now.toISOString(),
-        sms_opt_out_reason: 'Contact opted out via inbound SMS',
-      };
-    }
-  } else {
-    inMemoryOrphanSms.unshift(smsMsg);
-  }
-
-  let persistedSms: any = smsMsg;
-  if (isDbConfigured && db) {
-    try {
-      const [dbSms] = await db
-        .insert(schema.smsMessages)
-        .values({
-          leadId: leadId ?? null,
-          phone: params.phone,
-          message: params.message || '',
-          mediaUrls: mediaUrlsValue,
-          direction: 'Inbound',
-          status: smsMsg.status,
-          provider: 'Telnyx Messaging v2',
-          externalMessageId: smsMsg.externalMessageId,
-          sentAt: now,
-          createdAt: now,
-        })
-        .returning();
-      if (dbSms) {
-        persistedSms = dbSms;
-        if (!leadId) {
-          console.log(`[Inbound SMS] Stored unlinked message id=${dbSms.id} from ${params.phone}`);
-        }
-        // Explicitly seed unread read-state rows for active users so unread badges are immune to DB/Node timezone skew
-        try {
-          await db.execute(sql`
-            INSERT INTO sms_read_states (sms_message_id, lead_id, user_id, is_read, read_at, created_at)
-            SELECT ${dbSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
-            FROM users u
-            WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
-            ON CONFLICT (sms_message_id, user_id) DO NOTHING
-          `);
-        } catch (readStateErr: any) {
-          console.warn('[Inbound SMS] Explicit unread row seed warning:', readStateErr?.message);
-        }
-      }
-    } catch (error: any) {
-      console.error('[Inbound SMS] DB insert failed:', error?.message);
-    }
-  }
-
-  const hasMedia = normalizedMedia.length > 0;
-  const previewText = formatMmsPreviewText(params.message, normalizedMedia);
-  const activityType = isOptOut ? 'contact_opted_out' : 'sms_received';
-  const activityTitle = isOptOut
-    ? `Contact Opted Out via SMS: ${lead ? lead.businessName : params.phone}`
-    : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received: ${lead ? lead.businessName : params.phone}`;
-  const activityDesc = `"${previewText.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`;
-  const activityMeta = {
-    smsId: persistedSms.id,
-    externalMessageId: persistedSms.externalMessageId,
-    intent: params.aiClassification?.intent,
-    phone: params.phone,
-    optOut: isOptOut,
-    direction: 'INBOUND',
-    method: hasMedia ? 'MMS' : 'SMS',
-    unlinked: !leadId,
-    ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
-  };
-
-  inMemoryActivities.unshift({
-    id: inMemoryActivities.length + 1,
-    leadId,
-    activityType,
-    title: activityTitle,
-    description: activityDesc,
-    metadata: activityMeta,
-    createdAt: now,
-  });
-
-  if (isDbConfigured && db) {
-    try {
-      await db.insert(schema.activities).values({
-        organizationId: lead?.organizationId || null,
-        leadId: leadId ?? null,
-        activityType,
-        title: activityTitle,
-        description: activityDesc,
-        metadata: activityMeta,
-        createdAt: now,
-      });
-    } catch (actErr: any) {
-      console.warn('[Inbound SMS] Activity DB insert warning:', actErr?.message);
-    }
-  }
-
-  if (leadId) {
-    if (isOptOut && isDbConfigured && db) {
+    if (isDbConfigured && db && explicitExternalId) {
       try {
-        const existingPayload = (lead?.rawPayload as Record<string, any>) || {};
-        await db
-          .update(schema.leads)
-          .set({
-            doNotContact: true,
-            rawPayload: {
-              ...existingPayload,
-              sms_opt_out: true,
-              sms_opt_out_timestamp: now.toISOString(),
-              sms_opt_out_reason: 'Contact opted out via inbound SMS',
-              last_activity_at: now.toISOString(),
-            },
-            updatedAt: now,
-          })
-          .where(eq(schema.leads.id, leadId));
-      } catch (optErr: any) {
-        console.warn('[Inbound SMS] Opt-out persistence warning:', optErr?.message);
+        const existing = await db
+          .select()
+          .from(schema.smsMessages)
+          .where(eq(schema.smsMessages.externalMessageId, explicitExternalId))
+          .limit(1);
+        if (existing[0]) {
+          return existing[0];
+        }
+      } catch (err: any) {
+        console.warn('[Inbound SMS] Idempotency check warning:', err?.message);
       }
-    } else if (!isOptOut) {
-      // Preserve existing pipeline stage beyond New Lead; only advance New Lead -> Contacted if needed & update last_activity_at
-      await markDbLeadContacted(leadId, {
-        channel: hasMedia ? 'MMS reply' : 'SMS reply',
-        reason: `Automatic: lead replied by ${hasMedia ? 'MMS' : 'SMS'}`,
-        timestamp: now,
-      }).catch(() => {});
     }
+
+    if (explicitExternalId) {
+      for (const memLead of inMemoryLeads) {
+        const dup = (memLead.sms || []).find(
+          (m: any) => m.externalMessageId && m.externalMessageId === explicitExternalId
+        );
+        if (dup) return dup;
+      }
+      const orphanDup = inMemoryOrphanSms.find(
+        (m: any) => m.externalMessageId && m.externalMessageId === explicitExternalId
+      );
+      if (orphanDup) return orphanDup;
+    }
+
+    let lead = params.leadId ? await getDbLeadById(params.leadId) : null;
+    if (lead && lead.deletedAt) lead = null;
+    if (!lead) {
+      lead = await findLeadByPhone(params.phone);
+    }
+    const leadId = lead ? lead.id : null;
+    const isOptOut = isInboundOptOutText(params.message);
+    const memId = nextInMemorySmsId++;
+    const parsedReceived = params.receivedAt ? new Date(params.receivedAt) : null;
+    const now = parsedReceived && !isNaN(parsedReceived.getTime()) ? parsedReceived : new Date();
+
+    const smsMsg = {
+      id: memId,
+      leadId,
+      phone: params.phone,
+      message: params.message || '',
+      mediaUrls: mediaUrlsValue,
+      direction: 'Inbound',
+      status: isOptOut ? 'OPTED_OUT' : 'RECEIVED',
+      provider: 'Telnyx Messaging v2',
+      externalMessageId: explicitExternalId || `sms_in_${Date.now()}_${memId}`,
+      sentAt: now,
+      createdAt: now,
+    };
+
+    let persistedSms: any = smsMsg;
+    let wasConflictExisting = false;
+
+    if (isDbConfigured && db) {
+      try {
+        const txResult = await db.transaction(async (tx: any) => {
+          const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
+          const insertRes: any = await tx.execute(sql`
+            INSERT INTO sms_messages (
+              lead_id, phone, message, media_urls, direction, status, provider, external_message_id, sent_at, created_at
+            )
+            VALUES (
+              ${leadId ?? null},
+              ${params.phone},
+              ${params.message || ''},
+              ${mediaJson}::jsonb,
+              'Inbound',
+              ${smsMsg.status},
+              'Telnyx Messaging v2',
+              ${smsMsg.externalMessageId},
+              ${now},
+              ${now}
+            )
+            ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
+            RETURNING *
+          `);
+          const insertedRow = insertRes?.rows?.[0];
+          if (insertedRow) {
+            return { inserted: true, row: insertedRow };
+          }
+          if (smsMsg.externalMessageId) {
+            const existingRows = await tx
+              .select()
+              .from(schema.smsMessages)
+              .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
+              .limit(1);
+            if (existingRows[0]) {
+              return { inserted: false, row: existingRows[0] };
+            }
+          }
+          return { inserted: false, row: null };
+        });
+
+        if (!txResult.inserted && txResult.row) {
+          wasConflictExisting = true;
+        }
+        if (txResult.row) {
+          persistedSms = {
+            ...txResult.row,
+            leadId: txResult.row.leadId ?? txResult.row.lead_id ?? leadId,
+            externalMessageId:
+              txResult.row.externalMessageId ?? txResult.row.external_message_id ?? smsMsg.externalMessageId,
+            sentAt: txResult.row.sentAt ?? txResult.row.sent_at ?? now,
+            createdAt: txResult.row.createdAt ?? txResult.row.created_at ?? now,
+            mediaUrls: txResult.row.mediaUrls ?? txResult.row.media_urls ?? mediaUrlsValue,
+          };
+        }
+      } catch (error: any) {
+        console.error('[Inbound SMS] DB insert failed:', error?.message);
+      }
+    }
+
+    if (wasConflictExisting) {
+      return persistedSms;
+    }
+
+    if (lead) {
+      if (!lead.sms) lead.sms = [];
+      lead.sms.unshift(persistedSms);
+      lead.rawPayload = {
+        ...(lead.rawPayload || {}),
+        last_activity_at: now.toISOString(),
+      };
+      lead.updatedAt = now;
+      if (isOptOut) {
+        lead.doNotContact = true;
+        lead.rawPayload = {
+          ...lead.rawPayload,
+          sms_opt_out: true,
+          sms_opt_out_timestamp: now.toISOString(),
+          sms_opt_out_reason: 'Contact opted out via inbound SMS',
+        };
+      }
+    } else {
+      inMemoryOrphanSms.unshift(persistedSms);
+    }
+
+    if (isDbConfigured && db && persistedSms?.id && typeof persistedSms.id === 'number') {
+      if (!leadId) {
+        console.log(`[Inbound SMS] Stored unlinked message id=${persistedSms.id} from ${params.phone}`);
+      }
+      try {
+        await db.execute(sql`
+          INSERT INTO sms_read_states (sms_message_id, lead_id, user_id, is_read, read_at, created_at)
+          SELECT ${persistedSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
+          FROM users u
+          WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
+          ON CONFLICT (sms_message_id, user_id) DO NOTHING
+        `);
+      } catch (readStateErr: any) {
+        console.warn('[Inbound SMS] Explicit unread row seed warning:', readStateErr?.message);
+      }
+    }
+
+    const hasMedia = normalizedMedia.length > 0;
+    const previewText = formatMmsPreviewText(params.message, normalizedMedia);
+    const activityType = isOptOut ? 'contact_opted_out' : 'sms_received';
+    const activityTitle = isOptOut
+      ? `Contact Opted Out via SMS: ${lead ? lead.businessName : params.phone}`
+      : `Inbound ${hasMedia ? 'MMS' : 'SMS'} Received: ${lead ? lead.businessName : params.phone}`;
+    const activityDesc = `"${previewText.slice(0, 100)}"${params.aiClassification?.intent ? ` - Intent: ${params.aiClassification.intent}` : ''}`;
+    const activityMeta = {
+      smsId: persistedSms.id,
+      externalMessageId: persistedSms.externalMessageId,
+      intent: params.aiClassification?.intent,
+      phone: params.phone,
+      optOut: isOptOut,
+      direction: 'INBOUND',
+      method: hasMedia ? 'MMS' : 'SMS',
+      unlinked: !leadId,
+      ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
+    };
+
+    inMemoryActivities.unshift({
+      id: inMemoryActivities.length + 1,
+      organizationId: Number(lead?.organizationId ?? 1),
+      leadId,
+      activityType,
+      title: activityTitle,
+      description: activityDesc,
+      metadata: activityMeta,
+      createdAt: now,
+    });
+
+    if (isDbConfigured && db) {
+      try {
+        await db.execute(sql`
+          INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+          SELECT
+            ${lead?.organizationId || null},
+            ${leadId ?? null},
+            ${activityType},
+            ${activityTitle},
+            ${activityDesc},
+            ${JSON.stringify(activityMeta)}::jsonb,
+            ${now}
+          WHERE NOT EXISTS (
+            SELECT 1 FROM activities a
+            WHERE a.lead_id IS NOT DISTINCT FROM ${leadId ?? null}
+              AND a.activity_type = ${activityType}
+              AND (
+                (a.metadata->>'smsId') = ${String(persistedSms.id)}
+                OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
+              )
+          )
+        `);
+      } catch (actErr: any) {
+        console.warn('[Inbound SMS] Activity DB insert warning:', actErr?.message);
+      }
+    }
+
+    if (leadId) {
+      if (isOptOut && isDbConfigured && db) {
+        try {
+          const existingPayload = (lead?.rawPayload as Record<string, any>) || {};
+          await db
+            .update(schema.leads)
+            .set({
+              doNotContact: true,
+              rawPayload: {
+                ...existingPayload,
+                sms_opt_out: true,
+                sms_opt_out_timestamp: now.toISOString(),
+                sms_opt_out_reason: 'Contact opted out via inbound SMS',
+                last_activity_at: now.toISOString(),
+              },
+              updatedAt: now,
+            })
+            .where(eq(schema.leads.id, leadId));
+        } catch (optErr: any) {
+          console.warn('[Inbound SMS] Opt-out persistence warning:', optErr?.message);
+        }
+      } else if (!isOptOut) {
+        await markDbLeadContacted(leadId, {
+          channel: hasMedia ? 'MMS reply' : 'SMS reply',
+          reason: `Automatic: lead replied by ${hasMedia ? 'MMS' : 'SMS'}`,
+          timestamp: now,
+        }).catch(() => {});
+      }
+    }
+
+    await markSmsConversationNeedsAnalysis({
+      leadId,
+      publicLeadId: lead?.leadId || null,
+      phone: params.phone,
+      businessName: lead?.businessName || null,
+      contactName: lead?.contactName || null,
+      messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
+      direction: 'INBOUND',
+      content: params.message || previewText,
+      status: smsMsg.status,
+      messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
+      isOptOut,
+    }).catch((err: any) => {
+      console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
+    });
+
+    return persistedSms;
+  };
+
+  if (!explicitExternalId) {
+    return await run();
   }
-
-  await markSmsConversationNeedsAnalysis({
-    leadId,
-    publicLeadId: lead?.leadId || null,
-    phone: params.phone,
-    businessName: lead?.businessName || null,
-    contactName: lead?.contactName || null,
-    messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
-    direction: 'INBOUND',
-    content: params.message || previewText,
-    status: smsMsg.status,
-    messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
-    isOptOut,
-  }).catch((err: any) => {
-    console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
-  });
-
-  return persistedSms;
+  const promise = run();
+  inFlightSmsByExternalId.set(explicitExternalId, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightSmsByExternalId.delete(explicitExternalId);
+  }
 }
 
 export async function updateDbSmsDeliveryStatus(params: {
@@ -6131,7 +6465,7 @@ export interface LeadUnreadSmsSummary {
 }
 
 export async function getDbUnreadSmsSummary(
-  user: { id: number; role: string },
+  user: { id: number; role: string; organizationId?: number | null },
   options?: { includeMessages?: boolean; maxMessages?: number }
 ): Promise<{
   unreadByLead: Record<string, LeadUnreadSmsSummary>;
@@ -6140,6 +6474,7 @@ export async function getDbUnreadSmsSummary(
 }> {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);
+  const userOrgId = user.organizationId != null ? Number(user.organizationId) : 1;
   const includeMessages = Boolean(options?.includeMessages);
   const maxMessages = Math.min(Math.max(Number(options?.maxMessages || 100), 1), 500);
 
@@ -6151,10 +6486,11 @@ export async function getDbUnreadSmsSummary(
 
       if (restricted) {
         conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
+        conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}`);
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
+          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       }
 
@@ -6374,14 +6710,14 @@ export async function getDbUnreadSmsSummary(
 }
 
 export async function getDbLeadUnreadSms(
-  user: { id: number; role: string },
+  user: { id: number; role: string; organizationId?: number | null },
   leadIdentifier: string | number
 ) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   let lead = !isUnlinkedLeadRef(leadIdentifier) ? await getDbLeadById(leadIdentifier) : null;
   const unlinkedLast10 = extractPhoneLast10FromUnlinkedRef(leadIdentifier);
   if ((!lead || lead.deletedAt) && unlinkedLast10) {
-    lead = await findLeadByPhone(unlinkedLast10);
+    lead = await findLeadByPhone(unlinkedLast10, user.organizationId);
   }
 
   if (!lead || lead.deletedAt) {
@@ -6568,7 +6904,7 @@ export async function getDbLeadUnreadSms(
 }
 
 export async function getDbSmsMessageForUser(
-  user: { id: number; role: string },
+  user: { id: number; role: string; organizationId?: number | null },
   smsMessageId: number
 ) {
   await ensureSmsReadStatesInitialized();
@@ -6583,6 +6919,7 @@ export async function getDbSmsMessageForUser(
         leadId: schema.smsMessages.leadId,
         mediaUrls: schema.smsMessages.mediaUrls,
         leadDbId: schema.leads.id,
+        leadOrganizationId: schema.leads.organizationId,
         assignedUserId: schema.leads.assignedUserId,
         deletedAt: schema.leads.deletedAt,
       })
@@ -6599,7 +6936,12 @@ export async function getDbSmsMessageForUser(
       if (!row.leadDbId || row.deletedAt) {
         return { status: 'not_found' as const };
       }
-      if (!canUserAccessLead(user, { assignedUserId: row.assignedUserId })) {
+      if (
+        !canUserAccessLead(user, {
+          assignedUserId: row.assignedUserId,
+          organizationId: row.leadOrganizationId,
+        })
+      ) {
         return { status: 'forbidden' as const };
       }
     } else if (isRestrictedSalesRole(user.role)) {
@@ -6646,7 +6988,7 @@ export async function getDbSmsMessageForUser(
 }
 
 export async function markDbSmsMessagesAsRead(params: {
-  user: { id: number; role: string };
+  user: { id: number; role: string; organizationId?: number | null };
   leadIdentifier?: string | number;
   phone?: string;
   messageIds?: number[];
@@ -6663,7 +7005,10 @@ export async function markDbSmsMessagesAsRead(params: {
       ? await getDbLeadById(params.leadIdentifier!)
       : null;
   if ((!lead || lead.deletedAt) && (params.phone || unlinkedRefLast10)) {
-    lead = await findLeadByPhone(params.phone || unlinkedRefLast10 || '');
+    lead = await findLeadByPhone(
+      params.phone || unlinkedRefLast10 || '',
+      params.user.organizationId
+    );
   }
 
   const targetIsRead = params.isRead !== undefined ? Boolean(params.isRead) : true;
@@ -6675,6 +7020,7 @@ export async function markDbSmsMessagesAsRead(params: {
   const last10 =
     getPhoneLast10(lead?.phoneE164 || lead?.phone || params.phone) || unlinkedRefLast10;
   const restricted = isRestrictedSalesRole(params.user.role);
+  const userOrgId = params.user.organizationId != null ? Number(params.user.organizationId) : 1;
 
   if ((!lead || lead.deletedAt) && !last10 && (!messageIdFilter || messageIdFilter.length === 0)) {
     return { status: 'not_found' as const };
@@ -6718,10 +7064,11 @@ export async function markDbSmsMessagesAsRead(params: {
       }
       if (restricted) {
         targetConditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
+        targetConditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}`);
         targetConditions.push(eq(schema.leads.assignedUserId, params.user.id));
       } else {
         targetConditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
+          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       }
 
@@ -6900,7 +7247,7 @@ export async function markDbSmsMessagesAsRead(params: {
 }
 
 export async function markDbSingleSmsMessageAsRead(
-  user: { id: number; role: string },
+  user: { id: number; role: string; organizationId?: number | null },
   smsMessageId: number
 ) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
@@ -6920,6 +7267,7 @@ export async function markDbSingleSmsMessageAsRead(
         direction: schema.smsMessages.direction,
         leadDbId: schema.leads.id,
         publicLeadId: schema.leads.leadId,
+        leadOrganizationId: schema.leads.organizationId,
         assignedUserId: schema.leads.assignedUserId,
         deletedAt: schema.leads.deletedAt,
       })
@@ -6936,7 +7284,12 @@ export async function markDbSingleSmsMessageAsRead(
       if (!target.leadDbId || target.deletedAt) {
         return { status: 'not_found' as const };
       }
-      if (!canUserAccessLead(user, { assignedUserId: target.assignedUserId })) {
+      if (
+        !canUserAccessLead(user, {
+          assignedUserId: target.assignedUserId,
+          organizationId: target.leadOrganizationId,
+        })
+      ) {
         return { status: 'forbidden' as const };
       }
     } else if (restricted) {
@@ -7098,9 +7451,14 @@ export async function markDbSingleSmsMessageAsRead(
   };
 }
 
-export async function markDbAllSmsMessagesAsRead(user: { id: number; role: string }) {
+export async function markDbAllSmsMessagesAsRead(user: {
+  id: number;
+  role: string;
+  organizationId?: number | null;
+}) {
   await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);
+  const userOrgId = user.organizationId != null ? Number(user.organizationId) : 1;
   const now = new Date();
 
   if (isDbConfigured && db) {
@@ -7110,10 +7468,11 @@ export async function markDbAllSmsMessagesAsRead(user: { id: number; role: strin
     ];
     if (restricted) {
       conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
+      conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}`);
       conditions.push(eq(schema.leads.assignedUserId, user.id));
     } else {
       conditions.push(
-        sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
+        sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
       );
     }
 
@@ -7227,13 +7586,14 @@ export async function markDbAllSmsMessagesAsRead(user: { id: number; role: strin
 
 export async function getDbInboundSms(
   since?: string,
-  options?: { user?: { id: number; role: string }; leadIdentifier?: string | number }
+  options?: { user?: { id: number; role: string; organizationId?: number | null }; leadIdentifier?: string | number }
 ) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const sinceDate = since ? new Date(since) : null;
   const validSince = sinceDate && !isNaN(sinceDate.getTime()) ? sinceDate : null;
   const user = options?.user;
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
+  const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
 
   let targetLeadDbId: number | null = null;
   let targetUnlinkedLast10: string | null = null;
@@ -7260,7 +7620,14 @@ export async function getDbInboundSms(
       }
       if (restricted && user) {
         conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
+        if (userOrgId !== undefined) {
+          conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}`);
+        }
         conditions.push(eq(schema.leads.assignedUserId, user.id));
+      } else if (userOrgId !== undefined) {
+        conditions.push(
+          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+        );
       } else {
         conditions.push(
           sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
@@ -7449,7 +7816,7 @@ export async function getDbInboundSms(
 }
 
 export async function getDbAllSmsMessages(options?: {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
   leadIdentifier?: string | number;
   since?: string;
   limit?: number;
@@ -7459,6 +7826,7 @@ export async function getDbAllSmsMessages(options?: {
   const validSince = sinceDate && !isNaN(sinceDate.getTime()) ? sinceDate : null;
   const user = options?.user;
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
+  const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
   const limit = Math.min(Math.max(Number(options?.limit || 1000), 1), 5000);
 
   let targetLead: any = null;
@@ -7468,7 +7836,7 @@ export async function getDbAllSmsMessages(options?: {
       if (restricted) return [];
       targetUnlinkedLast10 = extractPhoneLast10FromUnlinkedRef(options.leadIdentifier);
       if (!targetUnlinkedLast10) return [];
-      targetLead = await findLeadByPhone(targetUnlinkedLast10);
+      targetLead = await findLeadByPhone(targetUnlinkedLast10, user?.organizationId);
       if (targetLead && user && !canUserAccessLead(user, targetLead)) return [];
     } else {
       targetLead = await getDbLeadById(options.leadIdentifier);
@@ -7485,7 +7853,14 @@ export async function getDbAllSmsMessages(options?: {
       }
       if (restricted && user) {
         conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
+        if (userOrgId !== undefined) {
+          conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}`);
+        }
         conditions.push(eq(schema.leads.assignedUserId, user.id));
+      } else if (userOrgId !== undefined) {
+        conditions.push(
+          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+        );
       } else {
         conditions.push(
           sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
@@ -7705,7 +8080,7 @@ export async function getDbAllSmsMessages(options?: {
 }
 
 export async function getDbLeadSmsHistory(options: {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
   leadIdentifier: string | number;
   phone?: string;
 }) {
@@ -7715,7 +8090,7 @@ export async function getDbLeadSmsHistory(options: {
     ? await getDbLeadById(options.leadIdentifier)
     : null;
   if ((!lead || lead.deletedAt) && (options.phone || unlinkedRefLast10)) {
-    lead = await findLeadByPhone(options.phone || unlinkedRefLast10 || '');
+    lead = await findLeadByPhone(options.phone || unlinkedRefLast10 || '', options.user?.organizationId);
   }
 
   if (!lead || lead.deletedAt) {
@@ -8272,14 +8647,26 @@ const STANDARD_LEAD_CHILD_TABLES = [
   { key: 'documents', table: schema.documents },
 ] as const;
 
-async function fetchActiveLeadsWithEngagementCounts(txOrDb?: any): Promise<any[]> {
+async function fetchActiveLeadsWithEngagementCounts(
+  txOrDb?: any,
+  organizationId?: number | null
+): Promise<any[]> {
+  const scopedOrgId =
+    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
   if (isDbConfigured && (txOrDb || db)) {
     const runner = txOrDb || db;
     await ensureLeadsYelpUrlColumn();
     const activeRows: any[] = await runner
       .select()
       .from(schema.leads)
-      .where(sql`${schema.leads.deletedAt} IS NULL`)
+      .where(
+        scopedOrgId !== undefined
+          ? and(
+              sql`${schema.leads.deletedAt} IS NULL`,
+              sql`COALESCE(${schema.leads.organizationId}, 1) = ${scopedOrgId}`
+            )
+          : sql`${schema.leads.deletedAt} IS NULL`
+      )
       .orderBy(asc(schema.leads.id));
 
     const [smsCounts, callCounts, noteCounts, emailCounts] = await Promise.all([
@@ -8315,7 +8702,9 @@ async function fetchActiveLeadsWithEngagementCounts(txOrDb?: any): Promise<any[]
     }));
   }
 
-  return inMemoryLeads.filter((l) => l && !l.deletedAt);
+  return inMemoryLeads.filter(
+    (l) => l && !l.deletedAt && (scopedOrgId === undefined || Number(l.organizationId ?? 1) === scopedOrgId)
+  );
 }
 
 async function loadDismissedPossiblePairKeys(txOrDb?: any): Promise<Set<string>> {
@@ -8329,9 +8718,9 @@ async function loadDismissedPossiblePairKeys(txOrDb?: any): Promise<Set<string>>
   return new Set<string>(inMemoryDedupDismissals);
 }
 
-export async function generateDbDuplicateReport() {
+export async function generateDbDuplicateReport(organizationId?: number | null) {
   const [activeLeads, dismissedPairKeys] = await Promise.all([
-    fetchActiveLeadsWithEngagementCounts(),
+    fetchActiveLeadsWithEngagementCounts(undefined, organizationId),
     loadDismissedPossiblePairKeys(),
   ]);
   return buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
@@ -8356,8 +8745,10 @@ export async function listDbDuplicateBackups() {
 export async function executeDbDuplicateCleanup(params?: {
   executedBy?: string;
   groupKeys?: string[];
+  organizationId?: number | null;
 }) {
   const executedBy = params?.executedBy || 'Agency Administrator';
+  const organizationId = params?.organizationId;
   const filterKeys =
     Array.isArray(params?.groupKeys) && params!.groupKeys!.length > 0
       ? new Set(params!.groupKeys!)
@@ -8374,7 +8765,7 @@ export async function executeDbDuplicateCleanup(params?: {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
 
       const [activeLeads, dismissedPairKeys] = await Promise.all([
-        fetchActiveLeadsWithEngagementCounts(tx),
+        fetchActiveLeadsWithEngagementCounts(tx, organizationId),
         loadDismissedPossiblePairKeys(tx),
       ]);
       const report = buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
@@ -8581,7 +8972,7 @@ export async function executeDbDuplicateCleanup(params?: {
   }
 
   // In-memory transactional consolidation & backup
-  const report = await generateDbDuplicateReport();
+  const report = await generateDbDuplicateReport(organizationId);
   const targetGroups = filterKeys
     ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
     : report.confirmedDuplicateGroups;
@@ -8924,10 +9315,15 @@ export async function mergeDbDuplicatePair(params: {
   primaryId: number;
   duplicateId: number;
   executedBy?: string;
+  organizationId?: number | null;
 }) {
   const primaryId = Number(params.primaryId);
   const duplicateId = Number(params.duplicateId);
   const executedBy = params.executedBy || 'Agency Administrator';
+  const scopedOrgId =
+    params.organizationId !== undefined && params.organizationId !== null
+      ? Number(params.organizationId)
+      : undefined;
 
   if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
     return { success: false, status: 400, error: 'Valid distinct primaryId and duplicateId are required' };
@@ -8956,6 +9352,13 @@ export async function mergeDbDuplicatePair(params: {
 
       if (!primaryRow || primaryRow.deletedAt || !dupRow || dupRow.deletedAt) {
         return { success: false, status: 404, error: 'One or both leads not found or already archived' };
+      }
+      if (
+        scopedOrgId !== undefined &&
+        (Number(primaryRow.organizationId ?? 1) !== scopedOrgId ||
+          Number(dupRow.organizationId ?? 1) !== scopedOrgId)
+      ) {
+        return { success: false, status: 403, error: 'Forbidden: cross-organization lead merge denied' };
       }
 
       const mergeUpdates = buildStrictPrimaryMergeUpdates(primaryRow, dupRow);
@@ -9109,6 +9512,13 @@ export async function mergeDbDuplicatePair(params: {
   if (!primaryMem || !dupMem) {
     return { success: false, status: 404, error: 'One or both leads not found or already archived' };
   }
+  if (
+    scopedOrgId !== undefined &&
+    (Number(primaryMem.organizationId ?? 1) !== scopedOrgId ||
+      Number(dupMem.organizationId ?? 1) !== scopedOrgId)
+  ) {
+    return { success: false, status: 403, error: 'Forbidden: cross-organization lead merge denied' };
+  }
 
   const primaryBefore = structuredCloneSafe(primaryMem);
   const duplicatesBefore = [structuredCloneSafe(dupMem)];
@@ -9258,9 +9668,14 @@ function stripMapsKeysFromRawPayload(rawPayload: any) {
 export async function unlinkDbMismatchedMapsUrl(params: {
   leadId: number;
   executedBy?: string;
+  organizationId?: number | null;
 }) {
   const leadId = Number(params.leadId);
   const executedBy = params.executedBy || 'Agency Administrator';
+  const scopedOrgId =
+    params.organizationId !== undefined && params.organizationId !== null
+      ? Number(params.organizationId)
+      : undefined;
   if (!Number.isFinite(leadId)) {
     return { success: false, status: 400, error: 'Valid numeric leadId is required' };
   }
@@ -9275,6 +9690,9 @@ export async function unlinkDbMismatchedMapsUrl(params: {
 
     if (!row || row.deletedAt) {
       return { success: false, status: 404, error: 'Lead not found or archived' };
+    }
+    if (scopedOrgId !== undefined && Number(row.organizationId ?? 1) !== scopedOrgId) {
+      return { success: false, status: 403, error: 'Forbidden: cross-organization access denied' };
     }
 
     const previousGoogleMapsUrl = row.googleMapsUrl || '';
@@ -9304,6 +9722,9 @@ export async function unlinkDbMismatchedMapsUrl(params: {
   const lead = inMemoryLeads.find((l) => Number(l.id) === leadId && !l.deletedAt);
   if (!lead) {
     return { success: false, status: 404, error: 'Lead not found or archived' };
+  }
+  if (scopedOrgId !== undefined && Number(lead.organizationId ?? 1) !== scopedOrgId) {
+    return { success: false, status: 403, error: 'Forbidden: cross-organization access denied' };
   }
 
   const previousGoogleMapsUrl = lead.googleMapsUrl || '';
@@ -9470,12 +9891,16 @@ function collectInMemoryNoReplyCandidates(params: {
   cutoffMs: number;
   nowMs: number;
   restrictedUserId?: number;
+  organizationId?: number;
 }): NoReplySmsArchiveCandidate[] {
-  const { cutoffMs, nowMs, restrictedUserId } = params;
+  const { cutoffMs, nowMs, restrictedUserId, organizationId } = params;
   const candidates: NoReplySmsArchiveCandidate[] = [];
 
   for (const mem of inMemoryLeads) {
     if (!mem || mem.deletedAt) continue;
+    if (organizationId !== undefined && Number(mem.organizationId ?? 1) !== organizationId) {
+      continue;
+    }
     if (restrictedUserId !== undefined && Number(mem.assignedUserId) !== restrictedUserId) {
       continue;
     }
@@ -9559,7 +9984,7 @@ function collectInMemoryNoReplyCandidates(params: {
 
 export async function archiveNoReplySmsLeads(params: {
   minAgeDays?: number;
-  dbUser?: { id: number; role: string; status?: string; displayName?: string } | null;
+  dbUser?: { id: number; role: string; status?: string; displayName?: string; organizationId?: number | null } | null;
   dryRun?: boolean;
   changedBy?: string;
   changeSource?: 'Automation' | 'User';
@@ -9571,6 +9996,10 @@ export async function archiveNoReplySmsLeads(params: {
   const now = new Date();
   const nowMs = now.getTime();
   const cutoffDate = minAgeDays > 0 ? new Date(nowMs - minAgeDays * 86400000) : now;
+  const scopedOrgId =
+    params.dbUser?.organizationId !== undefined && params.dbUser?.organizationId !== null
+      ? Number(params.dbUser.organizationId)
+      : undefined;
   const restrictedUserId =
     params.dbUser && isRestrictedSalesRole(params.dbUser.role)
       ? Number(params.dbUser.id)
@@ -9588,6 +10017,10 @@ export async function archiveNoReplySmsLeads(params: {
   const previewLimit = Math.min(Math.max(Number(params.limit || 200), 1), 1000);
 
   if (isDbConfigured && db) {
+    const orgPredicate =
+      scopedOrgId !== undefined
+        ? sql`AND COALESCE(l.organization_id, 1) = ${scopedOrgId}`
+        : sql``;
     const scopePredicate =
       restrictedUserId !== undefined
         ? sql`AND l.assigned_user_id = ${restrictedUserId}`
@@ -9611,6 +10044,7 @@ export async function archiveNoReplySmsLeads(params: {
               l.lead_status IS NULL
               OR LOWER(REGEXP_REPLACE(TRIM(l.lead_status), '[-_\\s]+', ' ', 'g')) IN ('', 'new', 'new lead', 'new leads', 'contacted')
             )
+            ${orgPredicate}
             ${scopePredicate}
         ),
         lead_sms_matches AS (
@@ -9857,6 +10291,7 @@ export async function archiveNoReplySmsLeads(params: {
       cutoffMs: cutoffDate.getTime(),
       nowMs,
       restrictedUserId,
+      organizationId: scopedOrgId,
     });
 
     if (dryRun || candidates.length === 0) {
@@ -9934,7 +10369,7 @@ export async function archiveNoReplySmsLeads(params: {
 }
 
 export async function getNoReplySmsArchiveSummary(
-  dbUser?: { id: number; role: string; status?: string; displayName?: string } | null
+  dbUser?: { id: number; role: string; status?: string; displayName?: string; organizationId?: number | null } | null
 ): Promise<NoReplySmsArchiveSummary> {
   const settings = await getDbNoReplySmsArchiveSettings();
   const [allPreview, autoPreview] = await Promise.all([

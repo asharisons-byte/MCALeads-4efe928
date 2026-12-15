@@ -8,6 +8,34 @@
       "when": 1789182284510,
       "tag": "0000_shallow_maestro",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1789268684510,
+      "tag": "0001_add_invite_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1789355084510,
+      "tag": "0002_add_sms_read_states",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1789441484510,
+      "tag": "0003_add_yelp_url",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1789527884510,
+      "tag": "0004_reconcile_schema_and_indexes",
+      "breakpoints": true
     }
   ]
 }

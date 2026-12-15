@@ -151,20 +151,37 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
     };
   }, [loadSummary]);
 
+  const leadMaps = useMemo(() => {
+    const byPublicId = new Map<string, Lead>();
+    const byDbId = new Map<number, Lead>();
+    for (const l of leads) {
+      if (l.lead_id && !byPublicId.has(String(l.lead_id))) {
+        byPublicId.set(String(l.lead_id), l);
+      }
+      if (l.id !== undefined) {
+        const numId = Number(l.id);
+        if (Number.isFinite(numId) && !byDbId.has(numId)) {
+          byDbId.set(numId, l);
+        }
+      }
+    }
+    return { byPublicId, byDbId };
+  }, [leads]);
+
   const resolveMatchedLead = useCallback(
     (item: SophiaSmsConversationAnalysis): Lead | undefined => {
       if (!item.isLinkedToLead) return undefined;
       if (item.publicLeadId) {
-        const byPublic = leads.find((l) => String(l.lead_id) === String(item.publicLeadId));
+        const byPublic = leadMaps.byPublicId.get(String(item.publicLeadId));
         if (byPublic) return byPublic;
       }
       if (item.leadId !== null) {
-        const byDbId = leads.find((l) => l.id !== undefined && Number(l.id) === Number(item.leadId));
+        const byDbId = leadMaps.byDbId.get(Number(item.leadId));
         if (byDbId) return byDbId;
       }
       return undefined;
     },
-    [leads]
+    [leadMaps]
   );
 
   async function handleRunAnalysis(

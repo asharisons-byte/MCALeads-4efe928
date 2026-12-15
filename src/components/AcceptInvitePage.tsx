@@ -16,6 +16,7 @@ const AcceptInvitePage: React.FC = () => {
   });
 
   useEffect(() => {
+    const controller = new AbortController();
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
     if (!token) {
@@ -24,15 +25,36 @@ const AcceptInvitePage: React.FC = () => {
       return;
     }
 
-    fetch(`/api/users/invite/accept?token=${token}`)
-      .then(res => res.json())
-      .then(data => {
-        if (data.error) throw new Error(data.error);
-        setInviteData(data);
-        setFormData(prev => ({ ...prev, firstName: data.firstName, lastName: data.lastName }));
+    fetch(`/api/users/invite/accept?token=${encodeURIComponent(token)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `Invite lookup failed (${res.status})`);
+        }
+        return data;
       })
-      .catch(err => setError(err.message))
-      .finally(() => setLoading(false));
+      .then((data) => {
+        setInviteData(data);
+        setFormData((prev) => ({
+          ...prev,
+          firstName: data.firstName || '',
+          lastName: data.lastName || '',
+        }));
+      })
+      .catch((err: any) => {
+        if (err?.name !== 'AbortError') {
+          setError(err?.message || 'Failed to load invitation');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -47,11 +69,15 @@ const AcceptInvitePage: React.FC = () => {
     try {
       const userCredential = await createUserWithEmailAndPassword(auth, inviteData.email, formData.password);
       const firebaseUid = userCredential.user.uid;
+      const idToken = await userCredential.user.getIdToken();
       const params = new URLSearchParams(window.location.search);
 
       const res = await fetch('/api/users/invite/complete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({ token: params.get('token'), firebaseUid }),
       });
 
@@ -65,7 +91,7 @@ const AcceptInvitePage: React.FC = () => {
   };
 
   if (loading) return <Box sx={{ display: 'flex', justifyContent: 'center', p: 5 }}><CircularProgress /></Box>;
-  if (error) return <Box sx={{ color: 'error.main', p: 5 }}>{error}</Box>;
+  if (!inviteData) return <Box sx={{ color: 'error.main', p: 5 }}>{error || 'Invite not found'}</Box>;
 
   return (
     <Box sx={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', bgcolor: '#111827' }}>

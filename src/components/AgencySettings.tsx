@@ -142,7 +142,8 @@ export const AgencySettings: React.FC = () => {
                   setConfig({
                     ...config,
                     scoring_weights: {
-                      ...(config.scoring_weights || DEFAULT_AGENCY_CONFIG.scoring_weights || {}),
+                      ...DEFAULT_AGENCY_CONFIG.scoring_weights!,
+                      ...(config.scoring_weights || {}),
                       business_fit: parseInt(e.target.value, 10) || 0,
                     },
                   })
@@ -159,7 +160,8 @@ export const AgencySettings: React.FC = () => {
                   setConfig({
                     ...config,
                     scoring_weights: {
-                      ...(config.scoring_weights || DEFAULT_AGENCY_CONFIG.scoring_weights || {}),
+                      ...DEFAULT_AGENCY_CONFIG.scoring_weights!,
+                      ...(config.scoring_weights || {}),
                       gmb_opportunity: parseInt(e.target.value, 10) || 0,
                     },
                   })
@@ -176,7 +178,8 @@ export const AgencySettings: React.FC = () => {
                   setConfig({
                     ...config,
                     scoring_weights: {
-                      ...(config.scoring_weights || DEFAULT_AGENCY_CONFIG.scoring_weights || {}),
+                      ...DEFAULT_AGENCY_CONFIG.scoring_weights!,
+                      ...(config.scoring_weights || {}),
                       website_opportunity: parseInt(e.target.value, 10) || 0,
                     },
                   })
@@ -193,7 +196,8 @@ export const AgencySettings: React.FC = () => {
                   setConfig({
                     ...config,
                     scoring_weights: {
-                      ...(config.scoring_weights || DEFAULT_AGENCY_CONFIG.scoring_weights || {}),
+                      ...DEFAULT_AGENCY_CONFIG.scoring_weights!,
+                      ...(config.scoring_weights || {}),
                       contactability: parseInt(e.target.value, 10) || 0,
                     },
                   })

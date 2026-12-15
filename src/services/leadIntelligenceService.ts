@@ -14,6 +14,7 @@ import {
   LeadTemperature,
   AgencyServiceName,
 } from '../types';
+import { authFetch } from '../lib/authHeaders.js';
 
 const INTELLIGENCE_STORAGE_PREFIX = 'mca_intelligence_';
 const SCORE_HISTORY_STORAGE_KEY = 'mca_score_history_v1';
@@ -825,7 +826,7 @@ export async function fetchAILeadIntelligence(lead: Lead): Promise<LeadIntellige
   const localIntel = getOrComputeLeadIntelligence(lead);
 
   try {
-    const res = await fetch('/api/ai/lead-intelligence', {
+    const res = await authFetch('/api/ai/lead-intelligence', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lead, currentIntelligence: localIntel }),

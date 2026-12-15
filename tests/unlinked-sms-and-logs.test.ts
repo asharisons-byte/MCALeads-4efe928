@@ -18,6 +18,7 @@ import {
 } from '../src/db/repository.js';
 import { collectSmsConversationsForAnalysis } from '../src/db/smsAnalysisRepository.js';
 import { app } from '../server.js';
+import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -50,27 +51,29 @@ test('Unlinked / Unknown-Number SMS & MMS Persistence, RBAC, Read-State, and Exp
     const gvPhone = '+15035558899';
     const syntheticKey = 'unlinked:5035558899';
 
+    const signer = setupTestTelnyxWebhookKeys();
     const { server, baseUrl } = await startTestServer();
     try {
       // 1. Inbound text SMS from unknown Google Voice number
+      const smsRawBody = JSON.stringify({
+        data: {
+          id: 'evt-gv-sms-1',
+          event_type: 'message.received',
+          occurred_at: new Date().toISOString(),
+          payload: {
+            id: 'telnyx-gv-sms-1',
+            direction: 'inbound',
+            type: 'SMS',
+            from: { phone_number: gvPhone },
+            to: [{ phone_number: '+15035550000' }],
+            text: 'Hey this is my Google Voice number testing inbound SMS!',
+          },
+        },
+      });
       const resSms = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            id: 'evt-gv-sms-1',
-            event_type: 'message.received',
-            occurred_at: new Date().toISOString(),
-            payload: {
-              id: 'telnyx-gv-sms-1',
-              direction: 'inbound',
-              type: 'SMS',
-              from: { phone_number: gvPhone },
-              to: [{ phone_number: '+15035550000' }],
-              text: 'Hey this is my Google Voice number testing inbound SMS!',
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(smsRawBody) },
+        body: smsRawBody,
       });
       assert.equal(resSms.status, 200);
       const bodySms: any = await resSms.json();
@@ -79,31 +82,32 @@ test('Unlinked / Unknown-Number SMS & MMS Persistence, RBAC, Read-State, and Exp
       assert.ok(typeof bodySms.smsId === 'number');
 
       // 2. Inbound captionless MMS from same unknown Google Voice number
+      const mmsRawBody = JSON.stringify({
+        data: {
+          id: 'evt-gv-mms-2',
+          event_type: 'message.received',
+          occurred_at: new Date().toISOString(),
+          payload: {
+            id: 'telnyx-gv-mms-2',
+            direction: 'inbound',
+            type: 'MMS',
+            from: { phone_number: gvPhone },
+            to: [{ phone_number: '+15035550000' }],
+            text: '',
+            media: [
+              {
+                url: 'https://cdn.telnyx.com/media/gv-photo.jpg',
+                content_type: 'image/jpeg',
+                size: 82400,
+              },
+            ],
+          },
+        },
+      });
       const resMms = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            id: 'evt-gv-mms-2',
-            event_type: 'message.received',
-            occurred_at: new Date().toISOString(),
-            payload: {
-              id: 'telnyx-gv-mms-2',
-              direction: 'inbound',
-              type: 'MMS',
-              from: { phone_number: gvPhone },
-              to: [{ phone_number: '+15035550000' }],
-              text: '',
-              media: [
-                {
-                  url: 'https://cdn.telnyx.com/media/gv-photo.jpg',
-                  content_type: 'image/jpeg',
-                  size: 82400,
-                },
-              ],
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(mmsRawBody) },
+        body: mmsRawBody,
       });
       assert.equal(resMms.status, 200);
       const bodyMms: any = await resMms.json();
@@ -200,6 +204,7 @@ test('Unlinked / Unknown-Number SMS & MMS Persistence, RBAC, Read-State, and Exp
         assert.equal(historyAfterReply.messages.length, 3);
       }
     } finally {
+      signer.cleanup();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -234,10 +239,12 @@ test('Unlinked / Unknown-Number SMS & MMS Persistence, RBAC, Read-State, and Exp
     assert.equal(unmatched.length, 1);
     assert.equal(unmatched[0].externalEventId, 'evt-bulk-110');
 
+    const auth = setupTestAuth();
     const { server, baseUrl } = await startTestServer();
     try {
       const res = await fetch(
-        `${baseUrl}/api/integrations/webhooks/history?limit=150&status=UNMATCHED_LEAD&search=5035558899`
+        `${baseUrl}/api/integrations/webhooks/history?limit=150&status=UNMATCHED_LEAD&search=5035558899`,
+        { headers: auth.authHeaders }
       );
       assert.equal(res.status, 200);
       const data: any = await res.json();
@@ -245,11 +252,14 @@ test('Unlinked / Unknown-Number SMS & MMS Persistence, RBAC, Read-State, and Exp
       assert.equal(data.events[0].externalEventId, 'evt-bulk-110');
       assert.equal(data.limit, 150);
 
-      const resAll = await fetch(`${baseUrl}/api/integrations/webhooks/history`);
+      const resAll = await fetch(`${baseUrl}/api/integrations/webhooks/history`, {
+        headers: auth.authHeaders,
+      });
       assert.equal(resAll.status, 200);
       const allData: any = await resAll.json();
       assert.equal(allData.events.length, 120);
     } finally {
+      auth.cleanup();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

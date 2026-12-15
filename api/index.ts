@@ -15,6 +15,7 @@ async function getHandler() {
 
   if (!handler) {
     try {
+      // @ts-ignore Built during npm run build into dist/server.mjs
       const mod = await import('../dist/server.mjs');
       // server.ts exports `export const app = express()` (named export, no default)
       handler = mod.app;

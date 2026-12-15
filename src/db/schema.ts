@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   pgTable,
   serial,
@@ -374,28 +374,37 @@ export const callSummaries = pgTable('call_summaries', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
-export const smsMessages = pgTable('sms_messages', {
-  id: serial('id').primaryKey(),
-  leadId: integer('lead_id').references(() => leads.id),
-  phone: text('phone').notNull(),
-  message: text('message').notNull(),
-  mediaUrls: jsonb('media_urls').$type<
-    Array<{
-      url: string;
-      content_type?: string;
-      filename?: string;
-      size?: number;
-      sha256?: string;
-    }> | null
-  >(),
-  direction: text('direction').notNull().default('Outbound'), // Outbound, Inbound
-  status: text('status').notNull().default('Sent'), // Draft, Sent, Delivered, Failed, Replied
-  provider: text('provider').default('Telnyx'),
-  externalMessageId: text('external_message_id'),
-  sentAt: timestamp('sent_at').defaultNow(),
-  deliveredAt: timestamp('delivered_at'),
-  createdAt: timestamp('created_at').defaultNow(),
-});
+export const smsMessages = pgTable(
+  'sms_messages',
+  {
+    id: serial('id').primaryKey(),
+    leadId: integer('lead_id').references(() => leads.id),
+    phone: text('phone').notNull(),
+    message: text('message').notNull(),
+    mediaUrls: jsonb('media_urls').$type<
+      Array<{
+        url: string;
+        content_type?: string;
+        filename?: string;
+        size?: number;
+        sha256?: string;
+      }> | null
+    >(),
+    direction: text('direction').notNull().default('Outbound'), // Outbound, Inbound
+    status: text('status').notNull().default('Sent'), // Draft, Sent, Delivered, Failed, Replied
+    provider: text('provider').default('Telnyx'),
+    externalMessageId: text('external_message_id'),
+    sentAt: timestamp('sent_at').defaultNow(),
+    deliveredAt: timestamp('delivered_at'),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  (table) => ({
+    externalMsgIdUniqueIdx: uniqueIndex('sms_messages_external_msg_id_uniq')
+      .on(table.externalMessageId)
+      .where(sql`${table.externalMessageId} IS NOT NULL`),
+    leadIdIdx: index('sms_messages_lead_id_idx').on(table.leadId),
+  })
+);
 
 export const smsReadStates = pgTable(
   'sms_read_states',
@@ -896,6 +905,28 @@ export const backgroundJobs = pgTable('background_jobs', {
   startedAt: timestamp('started_at'),
   completedAt: timestamp('completed_at'),
   failedAt: timestamp('failed_at'),
+});
+
+export const leadDedupBackups = pgTable('lead_dedup_backups', {
+  id: serial('id').primaryKey(),
+  batchId: text('batch_id').notNull().unique(),
+  executedBy: text('executed_by'),
+  totalScanned: integer('total_scanned').default(0),
+  groupsCount: integer('groups_count').default(0),
+  removedCount: integer('removed_count').default(0),
+  snapshot: jsonb('snapshot').notNull(),
+  restoredAt: timestamp('restored_at'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const leadDedupDismissals = pgTable('lead_dedup_dismissals', {
+  id: serial('id').primaryKey(),
+  pairKey: text('pair_key').notNull().unique(),
+  leadAId: integer('lead_a_id').notNull(),
+  leadBId: integer('lead_b_id').notNull(),
+  reason: text('reason'),
+  dismissedBy: text('dismissed_by'),
+  createdAt: timestamp('created_at').defaultNow(),
 });
 
 // ==========================================

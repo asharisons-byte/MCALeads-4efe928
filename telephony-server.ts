@@ -59,10 +59,11 @@ export class TelnyxVoiceProvider implements VoiceProvider {
     //   1. Sophia owns the Telnyx dial (correct webhook URL, AMD, recording)
     //   2. serialNo is stored in client_state and Redis → CRM lookup works
     //   3. Greeting TTS is pre-rendered before the phone is picked up
-    const sophiaUrl = (process.env.AI_BACKEND_URL || '').replace(/\/$/, '');
-    if (!sophiaUrl) {
-      throw new Error('AI_BACKEND_URL is not configured. Set it to http://mca-agent:8000 (or the public URL).');
-    }
+    const sophiaUrl = (
+      process.env.AI_BACKEND_URL ||
+      process.env.VITE_AI_BACKEND_URL ||
+      'https://dial.marketingcharmagency.com'
+    ).replace(/\/$/, '');
 
     const meta = params.metadata || {};
     const sophiaPayload: Record<string, any> = {
@@ -223,6 +224,8 @@ export class TelnyxVoiceProvider implements VoiceProvider {
 export interface ServerCallSession {
   callId: string;
   providerCallId: string;
+  organizationId?: number;
+  createdByUid?: string;
   leadId?: string;
   businessName?: string;
   contactName?: string;
@@ -267,6 +270,8 @@ class TelephonyServerManager {
     location?: string;
     pipelineStage?: string;
     research?: Record<string, any>;
+    organizationId?: number;
+    createdByUid?: string;
   }): Promise<ServerCallSession> {
     const callId = `call_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     
@@ -293,6 +298,8 @@ class TelephonyServerManager {
     const session: ServerCallSession = {
       callId,
       providerCallId: result.providerCallId,
+      organizationId: params.organizationId ?? 1,
+      createdByUid: params.createdByUid,
       leadId: params.leadId,
       businessName: params.businessName || 'Prospect Contact',
       contactName: params.contactName,
@@ -353,9 +360,10 @@ class TelephonyServerManager {
     this.activeCalls.delete(callId);
     this.callHistory.unshift(session);
 
-    // Synchronize call completion to Core Cloud SQL Database
+    // Synchronize call completion to Core Database
     if (session.leadId) {
       addDbLeadCall(session.leadId, {
+        organizationId: session.organizationId ?? 1,
         phone: session.phoneNumber,
         contact_phone: session.phoneNumber,
         direction: session.direction === 'INBOUND' ? 'Inbound' : 'Outbound',
@@ -411,8 +419,16 @@ class TelephonyServerManager {
     return session;
   }
 
-  public getHistory(): ServerCallSession[] {
-    return [...this.callHistory];
+  public getHistory(organizationId?: number, createdByUid?: string): ServerCallSession[] {
+    return this.callHistory.filter((c) => {
+      if (organizationId != null && Number(c.organizationId ?? 1) !== Number(organizationId)) {
+        return false;
+      }
+      if (createdByUid && c.createdByUid && c.createdByUid !== createdByUid) {
+        return false;
+      }
+      return true;
+    });
   }
 }
 

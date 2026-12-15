@@ -15,6 +15,7 @@ import {
 } from '../types';
 import { getStoredCallRecords, saveCallRecord } from './telephonyService.js';
 import { addActivity } from './leadService.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 const INTELLIGENCE_STORAGE_KEY = 'mca_call_intelligence_v1';
 const FOLLOW_UPS_STORAGE_KEY = 'mca_follow_up_tasks_v1';
@@ -551,7 +552,7 @@ export async function processCallTranscript(params: {
   const { callId, leadId, transcript, transcript_turns, lead, callRecord, duration } = params;
 
   try {
-    const res = await fetch('/api/ai/process-transcript', {
+    const res = await authFetch('/api/ai/process-transcript', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

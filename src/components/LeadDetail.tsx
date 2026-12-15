@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import {
   ArrowLeft,
   Star,
@@ -64,24 +64,46 @@ import {
   getAuditsByLead,
   getProposalsByLead,
 } from '../services/conversionService';
-import { AuditDetailModal } from './AuditDetailModal';
-import { ProposalDetailModal } from './ProposalDetailModal';
-import { AuditGenerationModal } from './AuditGenerationModal';
-import { ProposalCreationModal } from './ProposalCreationModal';
-import { CallDetailModal } from './CallDetailModal';
 import { SophiaRecommendsCard } from './SophiaRecommendsCard';
 import { LeadActionBar } from './LeadActionBar';
 import { ActivityTimeline } from './ActivityTimeline';
-import { FollowUpModal } from './FollowUpModal';
-import { CommunicationModal } from './CommunicationModal';
-import { EmailComposerModal } from './EmailComposerModal';
-import { SMSComposerModal } from './SMSComposerModal';
 import { SMSConversationView } from './SMSConversationView';
-import { SMSHistoryModal } from './SMSHistoryModal';
-import { DialerModal } from './DialerModal';
-import { SophiaAICallModal } from './SophiaAICallModal';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
+
+const AuditDetailModal = React.lazy(() =>
+  import('./AuditDetailModal').then((m) => ({ default: m.AuditDetailModal }))
+);
+const ProposalDetailModal = React.lazy(() =>
+  import('./ProposalDetailModal').then((m) => ({ default: m.ProposalDetailModal }))
+);
+const AuditGenerationModal = React.lazy(() =>
+  import('./AuditGenerationModal').then((m) => ({ default: m.AuditGenerationModal }))
+);
+const ProposalCreationModal = React.lazy(() =>
+  import('./ProposalCreationModal').then((m) => ({ default: m.ProposalCreationModal }))
+);
+const FollowUpModal = React.lazy(() =>
+  import('./FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
+);
+const CommunicationModal = React.lazy(() =>
+  import('./CommunicationModal').then((m) => ({ default: m.CommunicationModal }))
+);
+const EmailComposerModal = React.lazy(() =>
+  import('./EmailComposerModal').then((m) => ({ default: m.EmailComposerModal }))
+);
+const SMSComposerModal = React.lazy(() =>
+  import('./SMSComposerModal').then((m) => ({ default: m.SMSComposerModal }))
+);
+const SMSHistoryModal = React.lazy(() =>
+  import('./SMSHistoryModal').then((m) => ({ default: m.SMSHistoryModal }))
+);
+const DialerModal = React.lazy(() =>
+  import('./DialerModal').then((m) => ({ default: m.DialerModal }))
+);
+const SophiaAICallModal = React.lazy(() =>
+  import('./SophiaAICallModal').then((m) => ({ default: m.SophiaAICallModal }))
+);
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import { validateYelpUrl, YELP_URL_PLACEHOLDER, toAccessibleYelpHref } from '../utils/yelpUrl';
 import {
@@ -163,12 +185,21 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
     getCommunications(lead.lead_id)
   );
 
-  // Phase 2F: Call Intelligence & Records for this Lead
-  const leadCalls = getStoredCallRecords().filter(
-    (c) => c.lead_id === lead.lead_id || (lead.phone && c.phone_number.includes(lead.phone.replace(/\D/g, '').slice(-7)))
+  // Phase 2F: Call Intelligence & Records for this Lead (memoized)
+  const leadCalls = useMemo(() => {
+    const tail = lead.phone ? lead.phone.replace(/\D/g, '').slice(-7) : '';
+    return getStoredCallRecords().filter(
+      (c) => c.lead_id === lead.lead_id || (tail && c.phone_number.includes(tail))
+    );
+  }, [lead.lead_id, lead.phone, activities.length]);
+  const allIntel = useMemo(
+    () => getAllCallIntelligence(),
+    [lead.lead_id, activities.length]
   );
-  const allIntel = getAllCallIntelligence();
-  const latestIntel = allIntel.find((i) => i.lead_id === lead.lead_id);
+  const latestIntel = useMemo(
+    () => allIntel.find((i) => i.lead_id === lead.lead_id),
+    [allIntel, lead.lead_id]
+  );
 
   const syncLeadTimelineFromServer = async (targetLead: Lead = lead) => {
     const [mergedActs, smsHistory] = await Promise.all([
@@ -217,6 +248,10 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
     );
   };
 
+  const notesCount = lead.notes?.length ?? 0;
+  const followUpKey = lead.upcoming_follow_up
+    ? `${lead.upcoming_follow_up.id}|${lead.upcoming_follow_up.date}|${lead.upcoming_follow_up.time || ''}`
+    : '';
   useEffect(() => {
     let active = true;
     setActivities(getLeadActivities(lead.lead_id, lead));
@@ -227,7 +262,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
     return () => {
       active = false;
     };
-  }, [lead.lead_id, lead.notes, lead.pipeline_stage, lead.upcoming_follow_up]);
+  }, [lead.lead_id, lead.pipeline_stage, notesCount, followUpKey]);
 
   // Resolve Next Lead safely against authorized live leads collection
   const resolvedNextLead = useMemo(() => {
@@ -251,7 +286,10 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   );
 
   // Sophia's reasoned next best action
-  const recommendation = getSophiaRecommendedAction(lead, activities, communications);
+  const recommendation = useMemo(
+    () => getSophiaRecommendedAction(lead, activities, communications),
+    [lead, activities, communications]
+  );
 
   const [isUpdating, setIsUpdating] = useState(false);
   const [isEditingYelpUrl, setIsEditingYelpUrl] = useState(false);
@@ -1520,160 +1558,162 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
         </div>
       )}
 
-      {/* Communication Modal (Call, AI Call, SMS, Email) */}
-      {activeCommChannel && (
-        <CommunicationModal
-          lead={lead}
-          channel={activeCommChannel}
-          isOpen={Boolean(activeCommChannel)}
-          onClose={() => setActiveCommChannel(null)}
-          onLogCommunication={handleLogCommunication}
-        />
-      )}
+      <Suspense fallback={null}>
+        {/* Communication Modal (Call, AI Call, SMS, Email) */}
+        {activeCommChannel && (
+          <CommunicationModal
+            lead={lead}
+            channel={activeCommChannel}
+            isOpen={Boolean(activeCommChannel)}
+            onClose={() => setActiveCommChannel(null)}
+            onLogCommunication={handleLogCommunication}
+          />
+        )}
 
-      {/* Follow-Up Scheduling Modal */}
-      {followUpModalOpen && (
-        <FollowUpModal
-          lead={lead}
-          isOpen={followUpModalOpen}
-          onClose={() => setFollowUpModalOpen(false)}
-          onSchedule={handleScheduleFollowUp}
-        />
-      )}
+        {/* Follow-Up Scheduling Modal */}
+        {followUpModalOpen && (
+          <FollowUpModal
+            lead={lead}
+            isOpen={followUpModalOpen}
+            onClose={() => setFollowUpModalOpen(false)}
+            onSchedule={handleScheduleFollowUp}
+          />
+        )}
 
-      {/* PHASE 2B: Sophia AI Email Outreach Composer Modal */}
-      {isEmailComposerOpen && (
-        <EmailComposerModal
-          lead={lead}
-          isOpen={isEmailComposerOpen}
-          activities={activities}
-          onClose={() => setIsEmailComposerOpen(false)}
-          onEmailPrepared={() => {
-            setActivities(getLeadActivities(lead.lead_id, lead));
-            setCommunications(getCommunications(lead.lead_id));
-          }}
-          onDraftSaved={() => {
-            setActivities(getLeadActivities(lead.lead_id, lead));
-          }}
-        />
-      )}
+        {/* PHASE 2B: Sophia AI Email Outreach Composer Modal */}
+        {isEmailComposerOpen && (
+          <EmailComposerModal
+            lead={lead}
+            isOpen={isEmailComposerOpen}
+            activities={activities}
+            onClose={() => setIsEmailComposerOpen(false)}
+            onEmailPrepared={() => {
+              setActivities(getLeadActivities(lead.lead_id, lead));
+              setCommunications(getCommunications(lead.lead_id));
+            }}
+            onDraftSaved={() => {
+              setActivities(getLeadActivities(lead.lead_id, lead));
+            }}
+          />
+        )}
 
-      {/* PHASE 2C: Sophia AI SMS Outreach Composer Modal */}
-      {isSMSComposerOpen && (
-        <SMSComposerModal
-          lead={lead}
-          isOpen={isSMSComposerOpen}
-          prefillContent={smsPrefill}
-          onClose={() => {
-            setIsSMSComposerOpen(false);
-            setSmsPrefill(undefined);
-          }}
-          onSMSSent={() => {
-            syncLeadTimelineFromServer(lead);
-          }}
-        />
-      )}
+        {/* PHASE 2C: Sophia AI SMS Outreach Composer Modal */}
+        {isSMSComposerOpen && (
+          <SMSComposerModal
+            lead={lead}
+            isOpen={isSMSComposerOpen}
+            prefillContent={smsPrefill}
+            onClose={() => {
+              setIsSMSComposerOpen(false);
+              setSmsPrefill(undefined);
+            }}
+            onSMSSent={() => {
+              syncLeadTimelineFromServer(lead);
+            }}
+          />
+        )}
 
-      {/* Full SMS History Modal (from Lead Detail SMS section) */}
-      {isSMSHistoryOpen && (
-        <SMSHistoryModal
-          lead={lead}
-          isOpen={isSMSHistoryOpen}
-          onClose={() => setIsSMSHistoryOpen(false)}
-        />
-      )}
+        {/* Full SMS History Modal (from Lead Detail SMS section) */}
+        {isSMSHistoryOpen && (
+          <SMSHistoryModal
+            lead={lead}
+            isOpen={isSMSHistoryOpen}
+            onClose={() => setIsSMSHistoryOpen(false)}
+          />
+        )}
 
-      {/* PHASE 2D: Professional CRM Dialer Modal */}
-      {isDialerOpen && (
-        <DialerModal
-          isOpen={isDialerOpen}
-          initialLead={lead}
-          initialPhoneNumber={lead.phone}
-          allLeads={leads}
-          onClose={() => {
-            setIsDialerOpen(false);
-            setActivities(getLeadActivities(lead.lead_id, lead));
-            setCommunications(getCommunications(lead.lead_id));
-          }}
-          onLeadUpdated={onUpdateLead}
-        />
-      )}
+        {/* PHASE 2D: Professional CRM Dialer Modal */}
+        {isDialerOpen && (
+          <DialerModal
+            isOpen={isDialerOpen}
+            initialLead={lead}
+            initialPhoneNumber={lead.phone}
+            allLeads={leads}
+            onClose={() => {
+              setIsDialerOpen(false);
+              setActivities(getLeadActivities(lead.lead_id, lead));
+              setCommunications(getCommunications(lead.lead_id));
+            }}
+            onLeadUpdated={onUpdateLead}
+          />
+        )}
 
-      {/* PHASE 2E: Sophia AI Voice Calling Agent Modal */}
-      {isSophiaAICallOpen && (
-        <SophiaAICallModal
-          isOpen={isSophiaAICallOpen}
-          lead={lead}
-          onClose={() => {
-            setIsSophiaAICallOpen(false);
-            setActivities(getLeadActivities(lead.lead_id, lead));
-            setCommunications(getCommunications(lead.lead_id));
-          }}
-          onLeadUpdated={(leadId, updates) => {
-            onUpdateLead(leadId, updates);
-            setActivities(getLeadActivities(leadId, { ...lead, ...updates }));
-          }}
-          onOpenEmailComposer={() => setIsEmailComposerOpen(true)}
-          onOpenSMSComposer={() => setIsSMSComposerOpen(true)}
-        />
-      )}
+        {/* PHASE 2E: Sophia AI Voice Calling Agent Modal */}
+        {isSophiaAICallOpen && (
+          <SophiaAICallModal
+            isOpen={isSophiaAICallOpen}
+            lead={lead}
+            onClose={() => {
+              setIsSophiaAICallOpen(false);
+              setActivities(getLeadActivities(lead.lead_id, lead));
+              setCommunications(getCommunications(lead.lead_id));
+            }}
+            onLeadUpdated={(leadId, updates) => {
+              onUpdateLead(leadId, updates);
+              setActivities(getLeadActivities(leadId, { ...lead, ...updates }));
+            }}
+            onOpenEmailComposer={() => setIsEmailComposerOpen(true)}
+            onOpenSMSComposer={() => setIsSMSComposerOpen(true)}
+          />
+        )}
 
-      {/* PHASE 3C: Digital Audit Detail Modal */}
-      {selectedAuditForModal && (
-        <AuditDetailModal
-          audit={selectedAuditForModal}
-          lead={lead}
-          onClose={() => setSelectedAuditForModal(null)}
-          onUpdate={() => {
-            const updatedAudits = getAuditsByLead(lead.lead_id);
-            if (updatedAudits.length > 0) setSelectedAuditForModal(updatedAudits[0]);
-          }}
-          onCreateProposal={() => {
-            setSelectedAuditForModal(null);
-            setIsProposalCreateModalOpen(true);
-          }}
-        />
-      )}
+        {/* PHASE 3C: Digital Audit Detail Modal */}
+        {selectedAuditForModal && (
+          <AuditDetailModal
+            audit={selectedAuditForModal}
+            lead={lead}
+            onClose={() => setSelectedAuditForModal(null)}
+            onUpdate={() => {
+              const updatedAudits = getAuditsByLead(lead.lead_id);
+              if (updatedAudits.length > 0) setSelectedAuditForModal(updatedAudits[0]);
+            }}
+            onCreateProposal={() => {
+              setSelectedAuditForModal(null);
+              setIsProposalCreateModalOpen(true);
+            }}
+          />
+        )}
 
-      {/* PHASE 3C: Proposal Detail & Negotiation Modal */}
-      {selectedProposalForModal && (
-        <ProposalDetailModal
-          proposal={selectedProposalForModal}
-          lead={lead}
-          onClose={() => setSelectedProposalForModal(null)}
-          onUpdate={() => {
-            const updatedProps = getProposalsByLead(lead.lead_id);
-            if (updatedProps.length > 0) setSelectedProposalForModal(updatedProps[0]);
-          }}
-        />
-      )}
+        {/* PHASE 3C: Proposal Detail & Negotiation Modal */}
+        {selectedProposalForModal && (
+          <ProposalDetailModal
+            proposal={selectedProposalForModal}
+            lead={lead}
+            onClose={() => setSelectedProposalForModal(null)}
+            onUpdate={() => {
+              const updatedProps = getProposalsByLead(lead.lead_id);
+              if (updatedProps.length > 0) setSelectedProposalForModal(updatedProps[0]);
+            }}
+          />
+        )}
 
-      {/* PHASE 3C: Audit Generation Modal */}
-      {isAuditGenModalOpen && (
-        <AuditGenerationModal
-          leads={leads}
-          initialLead={lead}
-          onClose={() => setIsAuditGenModalOpen(false)}
-          onAuditGenerated={(newAudit) => {
-            setIsAuditGenModalOpen(false);
-            setSelectedAuditForModal(newAudit);
-          }}
-        />
-      )}
+        {/* PHASE 3C: Audit Generation Modal */}
+        {isAuditGenModalOpen && (
+          <AuditGenerationModal
+            leads={leads}
+            initialLead={lead}
+            onClose={() => setIsAuditGenModalOpen(false)}
+            onAuditGenerated={(newAudit) => {
+              setIsAuditGenModalOpen(false);
+              setSelectedAuditForModal(newAudit);
+            }}
+          />
+        )}
 
-      {/* PHASE 3C: Proposal Creation Modal */}
-      {isProposalCreateModalOpen && (
-        <ProposalCreationModal
-          leads={leads}
-          initialLead={lead}
-          initialAudit={selectedAuditForModal || undefined}
-          onClose={() => setIsProposalCreateModalOpen(false)}
-          onProposalCreated={(newProp) => {
-            setIsProposalCreateModalOpen(false);
-            setSelectedProposalForModal(newProp);
-          }}
-        />
-      )}
+        {/* PHASE 3C: Proposal Creation Modal */}
+        {isProposalCreateModalOpen && (
+          <ProposalCreationModal
+            leads={leads}
+            initialLead={lead}
+            initialAudit={selectedAuditForModal || undefined}
+            onClose={() => setIsProposalCreateModalOpen(false)}
+            onProposalCreated={(newProp) => {
+              setIsProposalCreateModalOpen(false);
+              setSelectedProposalForModal(newProp);
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

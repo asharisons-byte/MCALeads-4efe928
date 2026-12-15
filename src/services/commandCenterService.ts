@@ -39,7 +39,6 @@ import { getFollowUpTasks, getAggregatedObjections, getAllCallIntelligence } fro
 import { getEmailDrafts } from './emailService.js';
 import { getSMSMessages } from './messagingService.js';
 import { getCommunications } from './communicationService.js';
-import * as XLSX from 'xlsx';
 
 // Storage keys
 const WIDGETS_CONFIG_KEY = 'mca_command_center_widgets_v1';
@@ -1736,7 +1735,7 @@ export type ReportType =
   | 'revenue_intelligence'
   | 'follow_up_performance';
 
-export function exportReportData(
+export async function exportReportData(
   reportType: ReportType,
   format: 'CSV' | 'Excel' | 'PDF',
   data: {
@@ -1746,7 +1745,7 @@ export function exportReportData(
     campaigns: Campaign[];
     followUps: FollowUpTask[];
   }
-): void {
+): Promise<void> {
   const { leads, calls, campaigns, followUps } = data;
   let rows: any[] = [];
   let filename = `MCA_${reportType}_${new Date().toISOString().split('T')[0]}`;
@@ -1841,6 +1840,7 @@ export function exportReportData(
   }
 
   if (format === 'CSV') {
+    const XLSX = await import('xlsx');
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const csvOutput = XLSX.utils.sheet_to_csv(worksheet);
     const blob = new Blob([csvOutput], { type: 'text/csv;charset=utf-8;' });
@@ -1851,6 +1851,7 @@ export function exportReportData(
     a.click();
     URL.revokeObjectURL(url);
   } else if (format === 'Excel') {
+    const XLSX = await import('xlsx');
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Report');

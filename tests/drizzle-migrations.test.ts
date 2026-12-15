@@ -1,0 +1,74 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = process.cwd();
+
+test('Drizzle configuration, forward-only reconciliation migration, .env.example, and fallback URL hygiene', () => {
+  // 1. drizzle.config.ts exists and points at src/db/schema.ts + ./drizzle
+  const drizzleConfigPath = path.join(ROOT, 'drizzle.config.ts');
+  assert.ok(fs.existsSync(drizzleConfigPath), 'drizzle.config.ts must exist');
+  const drizzleConfig = fs.readFileSync(drizzleConfigPath, 'utf8');
+  assert.match(drizzleConfig, /src\/db\/schema\.ts/);
+  assert.match(drizzleConfig, /\.\/drizzle/);
+  assert.match(drizzleConfig, /postgresql/);
+
+  // 2. package.json includes db:generate and db:migrate scripts
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.ok(pkg.scripts['db:generate'], 'db:generate script must exist');
+  assert.ok(pkg.scripts['db:migrate'], 'db:migrate script must exist');
+
+  // 3. drizzle/meta/_journal.json has sequential indexes ending at 0004_reconcile_schema_and_indexes
+  const journalPath = path.join(ROOT, 'drizzle', 'meta', '_journal.json');
+  const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+  assert.ok(Array.isArray(journal.entries) && journal.entries.length >= 5);
+  assert.equal(journal.entries[4].idx, 4);
+  assert.equal(journal.entries[4].tag, '0004_reconcile_schema_and_indexes');
+
+  // 4. Migration 0004 is idempotent (IF NOT EXISTS) and enforces unique sms_messages_external_msg_id_uniq
+  const mig0004Path = path.join(ROOT, 'drizzle', '0004_reconcile_schema_and_indexes.sql');
+  assert.ok(fs.existsSync(mig0004Path), '0004_reconcile_schema_and_indexes.sql must exist');
+  const mig0004 = fs.readFileSync(mig0004Path, 'utf8');
+  assert.match(mig0004, /CREATE UNIQUE INDEX IF NOT EXISTS "sms_messages_external_msg_id_uniq"/);
+  assert.match(mig0004, /WHERE "external_message_id" IS NOT NULL/);
+  assert.match(mig0004, /CREATE TABLE IF NOT EXISTS "sms_read_states"/);
+  assert.match(mig0004, /CREATE TABLE IF NOT EXISTS "sms_conversation_analyses"/);
+  assert.match(mig0004, /CREATE TABLE IF NOT EXISTS "lead_dedup_backups"/);
+  assert.match(mig0004, /CREATE TABLE IF NOT EXISTS "lead_dedup_dismissals"/);
+  assert.equal(/\bDROP TABLE\b/i.test(mig0004), false, 'Reconciliation migration must never drop tables');
+
+  // 5. .env.example documents required production & client env keys and excludes SIP passwords
+  const envExample = fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8');
+  for (const key of [
+    'FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_API_KEY',
+    'VITE_FIREBASE_PROJECT_ID',
+    'TELNYX_PUBLIC_KEY',
+    'TELNYX_WEBHOOK_PUBLIC_KEY',
+    'TELNYX_VOICE_API_APPLICATION_ID',
+    'VITE_AI_BACKEND_URL',
+    'AI_BACKEND_URL',
+    'WEBAPP_SECRET',
+    'CRON_SECRET',
+  ]) {
+    assert.ok(envExample.includes(`${key}=`), `.env.example must document ${key}`);
+  }
+  assert.equal(envExample.includes('SIP_PASSWORD'), false);
+  assert.equal(envExample.includes('localhost:8000'), false);
+
+  // 6. Client fallback URL check: zero hardcoded localhost:8000 in src/
+  const checkFiles = [
+    'src/services/leadService.ts',
+    'src/services/bulkAICallService.ts',
+    'src/components/SophiaAICallModal.tsx',
+  ];
+  for (const relPath of checkFiles) {
+    const content = fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+    assert.equal(
+      content.includes('localhost:8000'),
+      false,
+      `${relPath} must not contain localhost:8000 fallback`
+    );
+  }
+});

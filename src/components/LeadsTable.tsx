@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, Suspense } from 'react';
+import { auth } from '../lib/firebase.js';
 import {
   Search,
   Filter,
@@ -39,9 +40,12 @@ import {
   Layers,
 } from 'lucide-react';
 import { Lead, PipelineStage, ViewFilterType, ActivityEvent, LeadSMSUnreadInfo } from '../types';
-import * as XLSX from 'xlsx';
-import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
-import { DuplicateCleanupModal } from './DuplicateCleanupModal';
+const ExcelColumnConverterModal = React.lazy(() =>
+  import('./ExcelColumnConverterModal').then((m) => ({ default: m.ExcelColumnConverterModal }))
+);
+const DuplicateCleanupModal = React.lazy(() =>
+  import('./DuplicateCleanupModal').then((m) => ({ default: m.DuplicateCleanupModal }))
+);
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import { validateYelpUrl, toAccessibleYelpHref } from '../utils/yelpUrl';
 import {
@@ -109,8 +113,7 @@ interface LeadsTableProps {
 
 async function getAuthToken(): Promise<string | null> {
   try {
-    const { auth } = await import('../lib/firebase.js');
-    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    return auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   } catch {
     return null;
   }
@@ -529,7 +532,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   };
 
   // Export handlers
-  const handleExport = (format: 'csv' | 'xlsx' | 'json') => {
+  const handleExport = async (format: 'csv' | 'xlsx' | 'json') => {
     const exportData = filteredLeads.map((l) => ({
       'Lead ID': l.lead_id,
       'Business Name': l.business_name,
@@ -564,6 +567,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
       a.download = `mca-leads-${Date.now()}.json`;
       a.click();
     } else {
+      const XLSX = await import('xlsx');
       const ws = XLSX.utils.json_to_sheet(exportData);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Leads');
@@ -1667,21 +1671,29 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
         </div>
       )}
 
-      <ExcelColumnConverterModal
-        isOpen={showColumnConverter}
-        onClose={() => setShowColumnConverter(false)}
-        existingLeads={leads}
-        onImportComplete={(imported, source, count) => {
-          if (onImportComplete) onImportComplete(imported, source, count);
-          setShowColumnConverter(false);
-        }}
-      />
+      {showColumnConverter && (
+        <Suspense fallback={null}>
+          <ExcelColumnConverterModal
+            isOpen={showColumnConverter}
+            onClose={() => setShowColumnConverter(false)}
+            existingLeads={leads}
+            onImportComplete={(imported, source, count) => {
+              if (onImportComplete) onImportComplete(imported, source, count);
+              setShowColumnConverter(false);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <DuplicateCleanupModal
-        isOpen={showDuplicateCleanup}
-        onClose={() => setShowDuplicateCleanup(false)}
-        onLeadsChanged={onRefreshData}
-      />
+      {showDuplicateCleanup && (
+        <Suspense fallback={null}>
+          <DuplicateCleanupModal
+            isOpen={showDuplicateCleanup}
+            onClose={() => setShowDuplicateCleanup(false)}
+            onLeadsChanged={onRefreshData}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, Suspense } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -20,8 +20,9 @@ import {
   Table,
   ExternalLink,
 } from 'lucide-react';
-import * as ExcelJS from 'exceljs';
-import { ExcelColumnConverterModal } from './ExcelColumnConverterModal';
+const ExcelColumnConverterModal = React.lazy(() =>
+  import('./ExcelColumnConverterModal').then((m) => ({ default: m.ExcelColumnConverterModal }))
+);
 import {
   parseFileToRawData,
   parseTextToRawData,
@@ -105,20 +106,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   // Handler functions for repaired CSV and CCB leads
   const handleCopyRepairedCSV = async () => {
     if (importedLeads.length === 0) return;
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet('Leads');
-    
-    // Add headers from first lead object keys
     const headers = Object.keys(importedLeads[0] || {});
-    worksheet.columns = headers.map(key => ({ header: key, key }));
-    
-    // Add rows
-    importedLeads.forEach(lead => {
-      worksheet.addRow(lead);
-    });
-    
-    const csv = await workbook.csv.writeBuffer();
-    navigator.clipboard.writeText(csv.toString()).then(() => {
+    const escapeCsv = (val: unknown) => {
+      const s = val === null || val === undefined ? '' : typeof val === 'object' ? JSON.stringify(val) : String(val);
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csvLines = [
+      headers.map(escapeCsv).join(','),
+      ...importedLeads.map((lead) => headers.map((h) => escapeCsv((lead as any)[h])).join(',')),
+    ];
+    navigator.clipboard.writeText(csvLines.join('\n')).then(() => {
       setCopiedRepaired(true);
       setTimeout(() => setCopiedRepaired(false), 2000);
     });
@@ -1315,16 +1312,20 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       </div>
 
       {/* Excel Column Converter & Paste Formatter Modal */}
-      <ExcelColumnConverterModal
-        isOpen={showConverterModal}
-        onClose={() => setShowConverterModal(false)}
-        existingLeads={existingLeads}
-        onImportComplete={(imported, source, count, skipDup, opts) => {
-          onImportComplete(imported, source, count, skipDup, opts);
-          setShowConverterModal(false);
-          onClose();
-        }}
-      />
+      {showConverterModal && (
+        <Suspense fallback={null}>
+          <ExcelColumnConverterModal
+            isOpen={showConverterModal}
+            onClose={() => setShowConverterModal(false)}
+            existingLeads={existingLeads}
+            onImportComplete={(imported, source, count, skipDup, opts) => {
+              onImportComplete(imported, source, count, skipDup, opts);
+              setShowConverterModal(false);
+              onClose();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

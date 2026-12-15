@@ -49,6 +49,7 @@ import {
 } from '../services/telephonyService';
 import { addActivity, addNoteToLead } from '../services/leadService';
 import { recordOptOut } from '../services/messagingService';
+import { authFetch } from '../lib/authHeaders';
 
 interface SophiaAICallModalProps {
   isOpen: boolean;
@@ -153,7 +154,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
-  const API_BASE = import.meta.env.VITE_AI_BACKEND_URL || 'http://localhost:8000';
+  const API_BASE = import.meta.env.VITE_AI_BACKEND_URL || 'https://dial.marketingcharmagency.com';
 
   // Refs so async callbacks (poll interval, timers) always see the latest values
   const turnsRef = useRef<SophiaCallTurn[]>([]);
@@ -216,7 +217,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
   const speakSophiaUtterance = async (text: string) => {
     if (!isAudioEnabled) return;
     // Fallback inline Web Speech API (used only when backend is not active)
-    const useBrowserTTS = () => {
+    const speakWithBrowserTTS = () => {
       if (typeof window === 'undefined' || !window.speechSynthesis) return;
       try {
         window.speechSynthesis.cancel();
@@ -241,7 +242,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
     };
     // If backend call is active, Kokoro TTS is handled server-side via Telnyx — skip browser audio
     if (backendCallActive) return;
-    useBrowserTTS();
+    speakWithBrowserTTS();
   };
 
   // Generate strategy with Gemini
@@ -339,7 +340,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
         leadScore: lead.lead_score || 0,
         pipelineStage: lead.pipeline_stage || 'New Lead',
       };
-      await fetch('/api/call-callback', {
+      await authFetch('/api/call-callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -366,7 +367,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
     setLoomError(null);
     setLoomScript(null);
     try {
-      const scriptRes = await fetch(`${API_BASE}/api/ai/generate-loom`, {
+      const scriptRes = await authFetch('/api/ai/generate-loom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -454,7 +455,15 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
     try {
       const painPoints = strategy?.pain_points || [];
       const discoveryQ  = strategy?.discovery_questions || [];
-      const objections  = strategy?.objection_handlers || {};
+      const objections = (strategy?.known_objections || []).reduce<Record<string, string>>(
+        (acc, item) => {
+          if (item.objection && item.counter) {
+            acc[item.objection] = item.counter;
+          }
+          return acc;
+        },
+        {}
+      );
 
       addActivity({
         id: `act-call-attempt-${Date.now()}`,

@@ -10,9 +10,10 @@ import {
   PipelineStage,
   MediaStatus,
 } from '../types';
-import { addActivity } from './leadService.js';
+import { addActivity, updateLead } from './leadService.js';
 import { saveCommunication } from './communicationService.js';
 import { recordOptOut } from './messagingService.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 const CALLS_STORAGE_KEY = 'mca_call_records_v1';
 const CALL_QUEUE_STORAGE_KEY = 'mca_call_queue_v1';
@@ -91,7 +92,7 @@ export const TelephonyService = {
 
     let backendSession: any = null;
     try {
-      const res = await fetch('/api/telephony/calls/start', {
+      const res = await authFetch('/api/telephony/calls/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -154,12 +155,10 @@ export const TelephonyService = {
     // If attached to a lead, log call started in activity timeline
     if (lead?.lead_id) {
       if (!lead.first_connection_attempt || lead.pipeline_stage === 'New Lead') {
-        import('./leadService.js').then(({ updateLead }) => {
-          const updates: Partial<Lead> = {};
-          if (!lead.first_connection_attempt) updates.first_connection_attempt = now;
-          if (lead.pipeline_stage === 'New Lead') updates.pipeline_stage = 'Contacted';
-          if (Object.keys(updates).length > 0) updateLead(lead.lead_id, updates);
-        });
+        const updates: Partial<Lead> = {};
+        if (!lead.first_connection_attempt) updates.first_connection_attempt = now;
+        if (lead.pipeline_stage === 'New Lead') updates.pipeline_stage = 'Contacted';
+        if (Object.keys(updates).length > 0) updateLead(lead.lead_id, updates);
       }
       addActivity({
         id: `act-${Date.now()}`,
@@ -194,7 +193,7 @@ export const TelephonyService = {
    */
   async getCallStatus(callId: string): Promise<{ status: CallState; duration?: number }> {
     try {
-      const res = await fetch(`/api/telephony/calls/${callId}/status`);
+      const res = await authFetch(`/api/telephony/calls/${callId}/status`);
       if (res.ok) {
         const data = await res.json();
         if (data.session) {
@@ -220,7 +219,7 @@ export const TelephonyService = {
     params?: { duration?: number; outcome?: CallOutcome; notes?: string }
   ): Promise<{ success: boolean; callRecord: CallRecord }> {
     try {
-      await fetch(`/api/telephony/calls/${callId}/end`, {
+      await authFetch(`/api/telephony/calls/${callId}/end`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params || {}),
@@ -257,7 +256,7 @@ export const TelephonyService = {
    */
   async muteCall(callId: string, muted: boolean): Promise<boolean> {
     try {
-      await fetch(`/api/telephony/calls/${callId}/mute`, {
+      await authFetch(`/api/telephony/calls/${callId}/mute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ muted }),
@@ -279,7 +278,7 @@ export const TelephonyService = {
    */
   async holdCall(callId: string, onHold: boolean): Promise<boolean> {
     try {
-      await fetch(`/api/telephony/calls/${callId}/hold`, {
+      await authFetch(`/api/telephony/calls/${callId}/hold`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ onHold }),
@@ -302,7 +301,7 @@ export const TelephonyService = {
    */
   async saveCallNotes(callId: string, notes: string): Promise<boolean> {
     try {
-      fetch(`/api/telephony/calls/${callId}/notes`, {
+      authFetch(`/api/telephony/calls/${callId}/notes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ notes }),
@@ -348,7 +347,7 @@ export const TelephonyService = {
 
     // Synchronize to backend
     try {
-      fetch(`/api/telephony/calls/${callRecord.call_id}/outcome`, {
+      authFetch(`/api/telephony/calls/${callRecord.call_id}/outcome`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ outcome, notes }),
@@ -597,7 +596,7 @@ export const TelephonyService = {
    */
   async generateCallScript(lead: Lead): Promise<CallScript> {
     try {
-      const res = await fetch('/api/telephony/script/generate', {
+      const res = await authFetch('/api/telephony/script/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lead }),
@@ -648,7 +647,7 @@ export const TelephonyService = {
    */
   async getSophiaTalkingPoints(lead: Lead): Promise<SophiaTalkingPoints> {
     try {
-      const res = await fetch('/api/telephony/script/talking-points', {
+      const res = await authFetch('/api/telephony/script/talking-points', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lead }),

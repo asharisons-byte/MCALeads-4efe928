@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, UserCheck, AlertCircle, Bot } from 'lucide-react';
+import { auth } from '../lib/firebase.js';
 
 interface TeamMember {
   id: number;
@@ -16,8 +17,7 @@ interface BulkAssignModalProps {
 
 async function getAuthToken(): Promise<string | null> {
   try {
-    const { auth } = await import('../lib/firebase.js');
-    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    return auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   } catch {
     return null;
   }

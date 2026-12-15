@@ -23,6 +23,7 @@ import {
   ActivityEvent,
 } from '../types';
 import { updateLead, addActivity, scheduleFollowUp } from './leadService.js';
+import { authFetch } from '../lib/authHeaders.js';
 import { saveEmailDraft } from './emailService.js';
 
 // Storage keys
@@ -544,7 +545,7 @@ export async function generateAIAuditReport(lead: Lead, customNotes?: string): P
 
   // Try AI call to server
   try {
-    const res = await fetch('/api/audit/generate', {
+    const res = await authFetch('/api/audit/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -810,7 +811,7 @@ export async function createProposalDraft(
 
   // Try server AI generation for personalized proposal
   try {
-    const res = await fetch('/api/proposal/generate', {
+    const res = await authFetch('/api/proposal/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1173,6 +1174,9 @@ const DEFAULT_SEED_CLIENTS: Client[] = [
     client_id: 'cli_west_coast',
     original_lead_id: 'ccb-001',
     business_name: 'West Coast Plumbing & Rooter',
+    city: 'Portland',
+    state: 'OR',
+    niche: 'Plumbing',
     primary_contact: {
       name: 'Dave Martinez',
       phone: '(503) 555-0149',
@@ -1209,6 +1213,9 @@ const DEFAULT_SEED_CLIENTS: Client[] = [
     client_id: 'cli_apex_roofing',
     original_lead_id: 'ccb-002',
     business_name: 'Apex Roofing & Restoration',
+    city: 'Beaverton',
+    state: 'OR',
+    niche: 'Roofing',
     primary_contact: {
       name: 'Robert Vance',
       phone: '(503) 555-0188',
@@ -1244,6 +1251,9 @@ const DEFAULT_SEED_CLIENTS: Client[] = [
     client_id: 'cli_cascade_hvac',
     original_lead_id: 'ccb-005',
     business_name: 'Cascade Heating & Air',
+    city: 'Eugene',
+    state: 'OR',
+    niche: 'HVAC',
     primary_contact: {
       name: 'Elena Rostova',
       phone: '(503) 555-0199',
@@ -1467,6 +1477,9 @@ export function convertToWonClient(
     client_id: clientId,
     original_lead_id: lead.lead_id,
     business_name: lead.business_name,
+    city: lead.city,
+    state: lead.state,
+    niche: lead.niche,
     primary_contact: {
       name: lead.business_name,
       phone: lead.phone || '',

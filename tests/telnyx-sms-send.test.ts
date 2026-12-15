@@ -11,6 +11,7 @@ import {
   createDbLead,
   getDbLeadById,
 } from '../src/db/repository.js';
+import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -150,6 +151,7 @@ test('Telnyx 403 error 10010 with empty account returns 422 JSON error with acco
 test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON, and rejected /api/sms/send', async () => {
   __resetInMemorySmsTestState();
   clearTelnyxSmsSenderCache();
+  const auth = setupTestAuth();
 
   const lead: any = await createDbLead({
     lead_id: 'MCA-TEST-TELNYX-1',
@@ -159,73 +161,79 @@ test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON
     pipeline_stage: 'New Lead',
   });
 
-  await withServer(async (baseUrl) => {
-    // 1. Unknown /api route must return JSON 404 (not Vite <!doctype html>)
-    const notFoundRes = await fetch(`${baseUrl}/api/nonexistent-sms-route`);
-    assert.equal(notFoundRes.status, 404);
-    const notFoundBody = await notFoundRes.json();
-    assert.match(notFoundBody.error || '', /API route not found/);
-
-    // 2. Malformed JSON body must return JSON 400 (not Express HTML error page)
-    const badJsonRes = await fetch(`${baseUrl}/api/sms/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{"bad": ',
-    });
-    assert.equal(badJsonRes.status, 400);
-    const badJsonBody = await badJsonRes.json();
-    assert.equal(badJsonBody.success, false);
-
-    // 3. Telnyx rejection on /api/sms/send returns 422 JSON and converts New Lead to Fail SMS
-    const prevKey = process.env.TELNYX_API_KEY;
-    const origFetch = globalThis.fetch;
-    process.env.TELNYX_API_KEY = 'KEY_ROUTE_TEST';
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith('https://api.telnyx.com/v2/messages')) {
-        return jsonResponse(403, {
-          errors: [
-            {
-              code: '10010',
-              title: 'Authorization failed',
-              detail:
-                "Sending phone number '+18333130053' is not associated with the account '61c07390-c092-47e6-aa37-5d0c3ff8bcad'.",
-            },
-          ],
-        });
-      }
-      if (url.startsWith('https://api.telnyx.com/v2/')) {
-        return jsonResponse(200, { data: [] });
-      }
-      return origFetch(input, init);
-    }) as typeof fetch;
-
-    try {
-      const sendRes = await fetch(`${baseUrl}/api/sms/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to: '+17135550199',
-          leadId: lead.leadId,
-          content: 'Hi, is this Cascade Signs?',
-        }),
+  try {
+    await withServer(async (baseUrl) => {
+      // 1. Unknown /api route must return JSON 404 (not Vite <!doctype html>)
+      const notFoundRes = await fetch(`${baseUrl}/api/nonexistent-sms-route`, {
+        headers: auth.authHeaders,
       });
+      assert.equal(notFoundRes.status, 404);
+      const notFoundBody = await notFoundRes.json();
+      assert.match(notFoundBody.error || '', /API route not found/);
 
-      assert.equal(sendRes.status, 422);
-      const sendBody = await sendRes.json();
-      assert.equal(sendBody.success, false);
-      assert.equal(sendBody.code, '10010');
-      assert.equal(sendBody.leadStage, 'Fail SMS');
-      assert.match(sendBody.error || '', /61c07390-c092-47e6-aa37-5d0c3ff8bcad/);
+      // 2. Malformed JSON body must return JSON 400 (not Express HTML error page)
+      const badJsonRes = await fetch(`${baseUrl}/api/sms/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
+        body: '{"bad": ',
+      });
+      assert.equal(badJsonRes.status, 400);
+      const badJsonBody = await badJsonRes.json();
+      assert.equal(badJsonBody.success, false);
 
-      const afterLead = await getDbLeadById(lead.leadId);
-      assert.equal(afterLead?.leadStatus, 'Fail SMS');
-    } finally {
-      globalThis.fetch = origFetch;
-      if (prevKey === undefined) delete process.env.TELNYX_API_KEY;
-      else process.env.TELNYX_API_KEY = prevKey;
-    }
-  });
+      // 3. Telnyx rejection on /api/sms/send returns 422 JSON and converts New Lead to Fail SMS
+      const prevKey = process.env.TELNYX_API_KEY;
+      const origFetch = globalThis.fetch;
+      process.env.TELNYX_API_KEY = 'KEY_ROUTE_TEST';
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('https://api.telnyx.com/v2/messages')) {
+          return jsonResponse(403, {
+            errors: [
+              {
+                code: '10010',
+                title: 'Authorization failed',
+                detail:
+                  "Sending phone number '+18333130053' is not associated with the account '61c07390-c092-47e6-aa37-5d0c3ff8bcad'.",
+              },
+            ],
+          });
+        }
+        if (url.startsWith('https://api.telnyx.com/v2/')) {
+          return jsonResponse(200, { data: [] });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const sendRes = await fetch(`${baseUrl}/api/sms/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
+          body: JSON.stringify({
+            to: '+17135550199',
+            leadId: lead.leadId,
+            content: 'Hi, is this Cascade Signs?',
+          }),
+        });
+
+        assert.equal(sendRes.status, 422);
+        const sendBody = await sendRes.json();
+        assert.equal(sendBody.success, false);
+        assert.equal(sendBody.code, '10010');
+        assert.equal(sendBody.leadStage, 'Fail SMS');
+        assert.match(sendBody.error || '', /61c07390-c092-47e6-aa37-5d0c3ff8bcad/);
+
+        const afterLead = await getDbLeadById(lead.leadId);
+        assert.equal(afterLead?.leadStatus, 'Fail SMS');
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevKey === undefined) delete process.env.TELNYX_API_KEY;
+        else process.env.TELNYX_API_KEY = prevKey;
+      }
+    });
+  } finally {
+    auth.cleanup();
+  }
 });
 
 test('Client sendOutboundSMS rejects HTML responses with a clear non-SyntaxError message', async () => {
@@ -346,12 +354,15 @@ test('Outbound Telnyx sender retries without messaging_profile_id and falls back
   assert.equal(envRes.autoResolved, true);
 });
 
-test('getAuthoritativeFromNumber honors real TELNYX_FROM_NUMBER overrides while rejecting fake 555 placeholders', async () => {
+test('getAuthoritativeFromNumber honors real TELNYX_FROM_NUMBER overrides while rejecting deprecated +14052853816 and fake 555 placeholders', async () => {
   const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
   const prev = process.env.TELNYX_FROM_NUMBER;
   try {
+    process.env.TELNYX_FROM_NUMBER = '+15037771234';
+    assert.equal(getAuthoritativeFromNumber(), '+15037771234');
+
     process.env.TELNYX_FROM_NUMBER = '+14052853816';
-    assert.equal(getAuthoritativeFromNumber(), '+14052853816');
+    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
 
     process.env.TELNYX_FROM_NUMBER = '+15035550199';
     assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
@@ -393,24 +404,21 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
     externalMessageId: 'telnyx_out_live_1',
   });
 
-  await withServer(async (baseUrl) => {
-    const webhookPaths = [
-      '/api/sms/webhook',
-      '/webhooks/telnyx/sms',
-      '/api/webhooks/telnyx/sms',
-      '/api/telnyx/sms/webhook',
-    ];
+  const signer = setupTestTelnyxWebhookKeys();
+  try {
+    await withServer(async (baseUrl) => {
+      const webhookPaths = [
+        '/api/sms/webhook',
+        '/webhooks/telnyx/sms',
+        '/api/webhooks/telnyx/sms',
+        '/api/telnyx/sms/webhook',
+      ];
 
-    for (let i = 0; i < webhookPaths.length; i++) {
-      const p = webhookPaths[i];
-      const useVndJson = i % 2 === 1;
-      const sender = i === 1 ? '+18325550198' : '+17136416738';
-      const res = await fetch(`${baseUrl}${p}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': useVndJson ? 'application/vnd.api+json' : 'application/json',
-        },
-        body: JSON.stringify({
+      for (let i = 0; i < webhookPaths.length; i++) {
+        const p = webhookPaths[i];
+        const useVndJson = i % 2 === 1;
+        const sender = i === 1 ? '+18325550198' : '+17136416738';
+        const rawBody = JSON.stringify({
           data: {
             id: `evt_live_${i}`,
             event_type: 'message.received',
@@ -424,20 +432,24 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
               received_at: new Date().toISOString(),
             },
           },
-        }),
-      });
-      assert.equal(res.status, 200, `Expected 200 for ${p}`);
-      const body = await res.json();
-      assert.equal(body.success, true);
-      assert.equal(body.received, true);
-      assert.ok(body.matchedLeadId, `Expected matchedLeadId for ${p}`);
-    }
+        });
+        const res = await fetch(`${baseUrl}${p}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': useVndJson ? 'application/vnd.api+json' : 'application/json',
+            ...signer.signBody(rawBody),
+          },
+          body: rawBody,
+        });
+        assert.equal(res.status, 200, `Expected 200 for ${p}`);
+        const body = await res.json();
+        assert.equal(body.success, true);
+        assert.equal(body.received, true);
+        assert.ok(body.matchedLeadId, `Expected matchedLeadId for ${p}`);
+      }
 
-    // Delivery status webhook updates outbound SMS from SENT -> DELIVERED
-    const statusRes = await fetch(`${baseUrl}/webhooks/telnyx/sms`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/vnd.api+json' },
-      body: JSON.stringify({
+      // Delivery status webhook updates outbound SMS from SENT -> DELIVERED
+      const statusRawBody = JSON.stringify({
         data: {
           id: 'evt_status_1',
           event_type: 'message.finalized',
@@ -447,30 +459,40 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
             to: [{ phone_number: '+18325550198', status: 'delivered' }],
           },
         },
-      }),
+      });
+      const statusRes = await fetch(`${baseUrl}/webhooks/telnyx/sms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/vnd.api+json',
+          ...signer.signBody(statusRawBody),
+        },
+        body: statusRawBody,
+      });
+      assert.equal(statusRes.status, 200);
+      const statusBody = await statusRes.json();
+      assert.equal(statusBody.providerStatus, 'delivered');
+
+      // Verify unread counts for both leads
+      const adminUser = { id: 1, role: 'super_admin' };
+      const unread = await getDbUnreadSmsSummary(adminUser);
+      assert.equal(unread.unreadByLead[leadWithExt.leadId]?.unreadCount, 3);
+      assert.equal(unread.unreadByLead[leadViaSms.leadId]?.unreadCount, 1);
+
+      // Verify outbound delivery status updated to DELIVERED
+      const allMsgs = await getDbAllSmsMessages({ user: adminUser });
+      const outMsg = allMsgs.find((m) => m.externalMessageId === 'telnyx_out_live_1');
+      assert.equal(outMsg?.status, 'DELIVERED');
+
+      // Verify Cache-Control: no-store on SMS GET routes (even on 401/unauth or authenticated responses)
+      const unreadGetRes = await fetch(`${baseUrl}/api/sms/unread`);
+      assert.ok(
+        unreadGetRes.status === 401 ||
+          String(unreadGetRes.headers.get('cache-control') || '').includes('no-store')
+      );
     });
-    assert.equal(statusRes.status, 200);
-    const statusBody = await statusRes.json();
-    assert.equal(statusBody.providerStatus, 'delivered');
-
-    // Verify unread counts for both leads
-    const adminUser = { id: 1, role: 'super_admin' };
-    const unread = await getDbUnreadSmsSummary(adminUser);
-    assert.equal(unread.unreadByLead[leadWithExt.leadId]?.unreadCount, 3);
-    assert.equal(unread.unreadByLead[leadViaSms.leadId]?.unreadCount, 1);
-
-    // Verify outbound delivery status updated to DELIVERED
-    const allMsgs = await getDbAllSmsMessages({ user: adminUser });
-    const outMsg = allMsgs.find((m) => m.externalMessageId === 'telnyx_out_live_1');
-    assert.equal(outMsg?.status, 'DELIVERED');
-
-    // Verify Cache-Control: no-store on SMS GET routes (even on 401/unauth or authenticated responses)
-    const unreadGetRes = await fetch(`${baseUrl}/api/sms/unread`);
-    assert.ok(
-      unreadGetRes.status === 401 ||
-        String(unreadGetRes.headers.get('cache-control') || '').includes('no-store')
-    );
-  });
+  } finally {
+    signer.cleanup();
+  }
 });
 
 test('Telnyx 422 error 10004 (Invalid source number) triggers auto-discovery across account numbers & caches working sender', async () => {
@@ -616,12 +638,15 @@ test('Telnyx 422 error 10004 recovers via messaging profile number pool when no 
   assert.equal(res.messagingProfileId, 'prof_pool_123');
 });
 
-test('getAuthoritativeFromNumber normalizes formatted env numbers and rejects invalid/malformed strings', async () => {
+test('getAuthoritativeFromNumber normalizes formatted env numbers and rejects deprecated/malformed strings', async () => {
   const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
   const prev = process.env.TELNYX_FROM_NUMBER;
   try {
+    process.env.TELNYX_FROM_NUMBER = '"(503) 777-1234"';
+    assert.equal(getAuthoritativeFromNumber(), '+15037771234');
+
     process.env.TELNYX_FROM_NUMBER = '"(405) 285-3816"';
-    assert.equal(getAuthoritativeFromNumber(), '+14052853816');
+    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
 
     process.env.TELNYX_FROM_NUMBER = 'invalid-sender';
     assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);

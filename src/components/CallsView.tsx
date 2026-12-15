@@ -36,6 +36,7 @@ import {
 } from '../services/telephonyService';
 import { CallDetailModal } from './CallDetailModal';
 import { SophiaAICallModal } from './SophiaAICallModal';
+import { authFetch } from '../lib/authHeaders';
 
 interface CallsViewProps {
   leads: Lead[];
@@ -79,7 +80,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
     const local = getStoredCallRecords();
 
     try {
-      const res = await fetch('/api/calls');
+      const res = await authFetch('/api/calls');
       if (res.ok) {
         const data = await res.json();
         const serverCalls: CallRecord[] = data.calls || [];
@@ -93,7 +94,9 @@ export const CallsView: React.FC<CallsViewProps> = ({
 
         // Sort newest first
         const sorted = Array.from(merged.values()).sort(
-          (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+          (a, b) =>
+            new Date(b.started_at || b.created_at || 0).getTime() -
+            new Date(a.started_at || a.created_at || 0).getTime()
         );
         setCallRecords(sorted);
       } else {

@@ -1,5 +1,6 @@
 import { Lead, SophiaCallStrategy, SophiaCallTurn, SophiaCallAnalysis } from '../types';
 import { getAIModelConfig } from './aiConfig.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 export interface AIServiceProvider {
   name: string;
@@ -25,7 +26,7 @@ export class GeminiProvider implements AIServiceProvider {
   public async generateCallStrategy(lead: Lead): Promise<SophiaCallStrategy> {
     const config = getAIModelConfig();
     try {
-      const res = await fetch('/api/ai/call-strategy', {
+      const res = await authFetch('/api/ai/call-strategy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -116,7 +117,7 @@ INSTRUCTIONS FOR SOPHIA
   }): Promise<{ reply: string; intent?: string; event_note?: string }> {
     const config = getAIModelConfig();
     try {
-      const res = await fetch('/api/ai/call-conversation-turn', {
+      const res = await authFetch('/api/ai/call-conversation-turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -154,7 +155,7 @@ INSTRUCTIONS FOR SOPHIA
   }): Promise<SophiaCallAnalysis> {
     const config = getAIModelConfig();
     try {
-      const res = await fetch('/api/ai/analyze-call', {
+      const res = await authFetch('/api/ai/analyze-call', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,46 +1,96 @@
-import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, Suspense } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
 import { auth, googleAuthProvider } from './lib/firebase';
 import { Sidebar, NavigationItem } from './components/Sidebar';
 import { Header } from './components/Header';
 import { QuickActionDock } from './components/QuickActionDock';
 import { generateAgencyAlerts, getCampaigns } from './services/commandCenterService';
-import { Dashboard } from './components/Dashboard';
-import { LeadsPage } from './components/LeadsPage';
-import { LeadsTable } from './components/LeadsTable';
-import { LeadDetail } from './components/LeadDetail';
-import { PipelineView } from './components/PipelineView';
-import { ImportModal } from './components/ImportModal';
-import { AddLeadModal } from './components/AddLeadModal';
-import { SophiaModal } from './components/SophiaModal';
-import { AgencySettings } from './components/AgencySettings';
-import { IntegrationsView } from './components/IntegrationsView';
-import TeamPage from './components/TeamPage';
-import { LeadListsView } from './components/LeadListsView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { EmailOutreachView } from './components/EmailOutreachView';
-import { SMSOutreachView } from './components/SMSOutreachView';
-import { CallsView } from './components/CallsView';
-import { DialerModal } from './components/DialerModal';
-import { SophiaAICallModal } from './components/SophiaAICallModal';
-import { EmailComposerModal } from './components/EmailComposerModal';
-import { SMSComposerModal } from './components/SMSComposerModal';
-import { CallDetailModal } from './components/CallDetailModal';
-import { CommandCenter } from './components/command-center/CommandCenter';
-import { CallIntelligenceDashboard } from './components/CallIntelligenceDashboard';
-import { FollowUpQueueView } from './components/FollowUpQueueView';
-import { LeadIntelligenceView } from './components/LeadIntelligenceView';
-import { AuditsProposalsView } from './components/AuditsProposalsView';
-import { AIWorkforceCenter } from './components/ai-workforce/AIWorkforceCenter';
 import { ClientPortalUser } from './types/clientPortal';
 import {
   createClientPortalSession,
   clearCurrentClientPortalSession,
   getCurrentClientPortalSession,
 } from './services/clientPortalService';
-import { ClientPortalAgencyHub } from './components/client-portal/ClientPortalAgencyHub';
-import { ClientPortalLayout } from './components/client-portal/ClientPortalLayout';
-import { ClientLoginView } from './components/client-portal/ClientLoginView';
+
+function lazyNamed<T extends Record<string, any>, K extends keyof T>(
+  loader: () => Promise<T>,
+  exportName: K
+) {
+  return React.lazy(() => loader().then((m) => ({ default: m[exportName] })));
+}
+
+const Dashboard = lazyNamed(() => import('./components/Dashboard'), 'Dashboard');
+const LeadsPage = lazyNamed(() => import('./components/LeadsPage'), 'LeadsPage');
+const LeadsTable = lazyNamed(() => import('./components/LeadsTable'), 'LeadsTable');
+const LeadDetail = lazyNamed(() => import('./components/LeadDetail'), 'LeadDetail');
+const PipelineView = lazyNamed(() => import('./components/PipelineView'), 'PipelineView');
+const ImportModal = lazyNamed(() => import('./components/ImportModal'), 'ImportModal');
+const AddLeadModal = lazyNamed(() => import('./components/AddLeadModal'), 'AddLeadModal');
+const SophiaModal = lazyNamed(() => import('./components/SophiaModal'), 'SophiaModal');
+const AgencySettings = lazyNamed(() => import('./components/AgencySettings'), 'AgencySettings');
+const IntegrationsView = lazyNamed(() => import('./components/IntegrationsView'), 'IntegrationsView');
+const TeamPage = React.lazy(() => import('./components/TeamPage'));
+const LeadListsView = lazyNamed(() => import('./components/LeadListsView'), 'LeadListsView');
+const AnalyticsView = lazyNamed(() => import('./components/AnalyticsView'), 'AnalyticsView');
+const EmailOutreachView = lazyNamed(() => import('./components/EmailOutreachView'), 'EmailOutreachView');
+const SMSOutreachView = lazyNamed(() => import('./components/SMSOutreachView'), 'SMSOutreachView');
+const CallsView = lazyNamed(() => import('./components/CallsView'), 'CallsView');
+const DialerModal = lazyNamed(() => import('./components/DialerModal'), 'DialerModal');
+const SophiaAICallModal = lazyNamed(() => import('./components/SophiaAICallModal'), 'SophiaAICallModal');
+const EmailComposerModal = lazyNamed(() => import('./components/EmailComposerModal'), 'EmailComposerModal');
+const SMSComposerModal = lazyNamed(() => import('./components/SMSComposerModal'), 'SMSComposerModal');
+const CallDetailModal = lazyNamed(() => import('./components/CallDetailModal'), 'CallDetailModal');
+const CommandCenter = lazyNamed(() => import('./components/command-center/CommandCenter'), 'CommandCenter');
+const CallIntelligenceDashboard = lazyNamed(
+  () => import('./components/CallIntelligenceDashboard'),
+  'CallIntelligenceDashboard'
+);
+const FollowUpQueueView = lazyNamed(() => import('./components/FollowUpQueueView'), 'FollowUpQueueView');
+const LeadIntelligenceView = lazyNamed(() => import('./components/LeadIntelligenceView'), 'LeadIntelligenceView');
+const AuditsProposalsView = lazyNamed(() => import('./components/AuditsProposalsView'), 'AuditsProposalsView');
+const AIWorkforceCenter = lazyNamed(
+  () => import('./components/ai-workforce/AIWorkforceCenter'),
+  'AIWorkforceCenter'
+);
+const ClientPortalAgencyHub = lazyNamed(
+  () => import('./components/client-portal/ClientPortalAgencyHub'),
+  'ClientPortalAgencyHub'
+);
+const ClientPortalLayout = lazyNamed(
+  () => import('./components/client-portal/ClientPortalLayout'),
+  'ClientPortalLayout'
+);
+const ClientLoginView = lazyNamed(
+  () => import('./components/client-portal/ClientLoginView'),
+  'ClientLoginView'
+);
+const AcceptInvitePage = React.lazy(() => import('./components/AcceptInvitePage.js'));
+
+const ViewLoadingFallback = () => (
+  <div className="flex flex-1 items-center justify-center p-12 text-slate-400">
+    <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
+      Loading view…
+    </p>
+  </div>
+);
+
+const FullScreenLoadingFallback = () => (
+  <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100">
+    <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
+      Loading MCA Lead Suite…
+    </p>
+  </div>
+);
+
+const ModalLoadingFallback = () => (
+  <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs">
+    <div className="rounded-xl border border-emerald-500/30 bg-[#0d121f] px-5 py-3 shadow-2xl">
+      <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
+        Loading module…
+      </p>
+    </div>
+  </div>
+);
 import { getEmailDrafts } from './services/emailService';
 import {
   getSMSMessages,
@@ -79,7 +129,6 @@ import type { BulkProgress } from './services/bulkQueueService';
 import { Lead, ActivityEvent, PipelineStage, CallRecord, LeadSMSUnreadInfo, SMSMessage } from './types';
 import { AppRole } from './constants.js';
 import { normalizeAppRole } from './utils/roleUtils';
-import AcceptInvitePage from './components/AcceptInvitePage.js';
 import {
   removeDeletedIdsFromSelection,
   filterAndSortLeads,
@@ -91,8 +140,20 @@ import {
   type BulkStageUpdateResult,
 } from './utils/leadSelection';
 import { loadTableState } from './types/tableFilters';
+import {
+  getPathForTab,
+  normalizePathname,
+  parseAppLocation,
+} from './utils/routeConfig';
 
 export function App() {
+  const initialRoute = useMemo(
+    () =>
+      parseAppLocation(
+        typeof window !== 'undefined' ? window.location.pathname : '/'
+      ),
+    []
+  );
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [currentUserRole, setCurrentUserRole] = useState<string>('');
@@ -121,7 +182,22 @@ export function App() {
   const [leadTablePageContext, setLeadTablePageContext] = useState<LeadPageQueryContext | null>(null);
   const [customLeadListIds, setCustomLeadListIds] = useState<string[] | null>(null);
   const previousOrderedLeadIdsRef = useRef<string[]>([]);
-  const [currentTab, setCurrentTab] = useState<NavigationItem>('dashboard');
+  const [currentTab, setCurrentTab] = useState<NavigationItem>(
+    initialRoute.kind === 'crm' ? initialRoute.tab : 'dashboard'
+  );
+  const [unknownRoutePath, setUnknownRoutePath] = useState<string | null>(
+    initialRoute.kind === 'not_found' ? initialRoute.pathname : null
+  );
+  const [isAcceptInviteRoute, setIsAcceptInviteRoute] = useState<boolean>(
+    initialRoute.kind === 'accept_invite'
+  );
+  const pendingRouteLeadIdRef = useRef<string | null>(
+    initialRoute.kind === 'crm' && initialRoute.leadId ? initialRoute.leadId : null
+  );
+  const isPopStateNavRef = useRef(false);
+  const isInitialRootPathRef = useRef(
+    typeof window !== 'undefined' && normalizePathname(window.location.pathname) === '/'
+  );
   const [targetSmsThread, setTargetSmsThread] = useState<{ lead: Lead; nonce: number } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
@@ -357,6 +433,20 @@ export function App() {
       return 0;
     }
   }, [leads]);
+
+  const sidebarCounts = useMemo(() => {
+    let hot = 0;
+    for (const l of leads) {
+      if (l.is_hot_target) hot++;
+    }
+    return {
+      hotCount: hot,
+      draftsCount: getEmailDrafts().length,
+      callsCount: getStoredCallRecords().length,
+      followUpsCount: getFollowUpTasks().filter((f) => f.status === 'Pending').length,
+      approvalsCount: getAIApprovals().filter((a) => a.status === 'Pending').length,
+    };
+  }, [leads, activities, currentTab]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -792,11 +882,24 @@ export function App() {
     let es: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let sseConnected = false;
+    let lastFocusRefreshAt = 0;
+
+    const refreshWithCooldown = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshAt < 2500) return;
+      lastFocusRefreshAt = now;
+      refreshUnreadSms();
+    };
+
     const connectSse = () => {
       if (disposed) return;
       getAuthToken().then((token) => {
         if (!token || disposed) return;
         es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+        es.onopen = () => {
+          sseConnected = true;
+        };
         es.onmessage = (e) => {
           try {
             const data = JSON.parse(e.data);
@@ -809,6 +912,7 @@ export function App() {
           } catch {}
         };
         es.onerror = () => {
+          sseConnected = false;
           es?.close();
           es = null;
           // Auto-reconnect after 5s — handles Vercel 30s function timeout drops
@@ -824,20 +928,24 @@ export function App() {
     };
     connectSse();
 
+    // Use a 25s fallback poll when SSE is active, or 10s when disconnected
+    let tickCount = 0;
     const pollTimer = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden') {
+      if (document.visibilityState === 'hidden') return;
+      tickCount += 1;
+      if (!sseConnected || tickCount % 2 === 0) {
         refreshUnreadSms();
       }
-    }, 10000);
+    }, 12000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        refreshUnreadSms();
+        refreshWithCooldown();
       }
     };
 
     const onWindowFocus = () => {
-      refreshUnreadSms();
+      refreshWithCooldown();
     };
 
     const onUnreadChanged = (e: Event) => {
@@ -886,9 +994,108 @@ export function App() {
 
 
 
-  // Early returns
-  if (window.location.pathname === '/accept-invite') {
-    return <AcceptInvitePage />;
+  // Resolve deep-linked /leads/:leadId once leads are loaded
+  useEffect(() => {
+    const requestedId = pendingRouteLeadIdRef.current;
+    if (!requestedId || leads.length === 0) return;
+    const matched = leads.find(
+      (l) =>
+        String(l.lead_id) === requestedId ||
+        (l.id !== undefined && String(l.id) === requestedId)
+    );
+    if (matched) {
+      setSelectedLead(matched);
+      pendingRouteLeadIdRef.current = null;
+    }
+  }, [leads]);
+
+  // Listen to browser Back/Forward navigation
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseAppLocation(window.location.pathname);
+      isPopStateNavRef.current = true;
+
+      if (parsed.kind === 'accept_invite') {
+        setIsAcceptInviteRoute(true);
+        setUnknownRoutePath(null);
+        return;
+      }
+
+      setIsAcceptInviteRoute(false);
+
+      if (parsed.kind === 'not_found') {
+        setUnknownRoutePath(parsed.pathname);
+        setSelectedLead(null);
+        return;
+      }
+
+      setUnknownRoutePath(null);
+      setCurrentTab(parsed.tab);
+
+      if (parsed.leadId) {
+        const matched = leadsRef.current.find(
+          (l) =>
+            String(l.lead_id) === parsed.leadId ||
+            (l.id !== undefined && String(l.id) === parsed.leadId)
+        );
+        if (matched) {
+          setSelectedLead(matched);
+          pendingRouteLeadIdRef.current = null;
+        } else {
+          pendingRouteLeadIdRef.current = parsed.leadId;
+          setSelectedLead(null);
+        }
+      } else {
+        pendingRouteLeadIdRef.current = null;
+        setSelectedLead(null);
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Synchronize URL pathname when tab or selected lead changes inside the CRM
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (isAcceptInviteRoute) return;
+    if (clientPortalScreen !== 'none') return;
+
+    if (isPopStateNavRef.current) {
+      isPopStateNavRef.current = false;
+      return;
+    }
+
+    if (unknownRoutePath) {
+      return;
+    }
+
+    const currentNormalized = normalizePathname(window.location.pathname);
+    if (
+      isInitialRootPathRef.current &&
+      currentNormalized === '/' &&
+      currentTab === 'dashboard' &&
+      !selectedLead
+    ) {
+      isInitialRootPathRef.current = false;
+      return;
+    }
+    isInitialRootPathRef.current = false;
+
+    const desiredPath = getPathForTab(currentTab, selectedLead?.lead_id || null);
+    if (currentNormalized !== desiredPath) {
+      window.history.pushState({ tab: currentTab, leadId: selectedLead?.lead_id || null }, '', desiredPath);
+    }
+  }, [currentTab, selectedLead, unknownRoutePath, isAcceptInviteRoute, clientPortalScreen]);
+
+  // Early returns (all Hooks must remain above this line)
+  if (isAcceptInviteRoute || normalizePathname(window.location.pathname).toLowerCase() === '/accept-invite') {
+    return (
+      <Suspense fallback={<FullScreenLoadingFallback />}>
+        <AcceptInvitePage />
+      </Suspense>
+    );
   }
 
   if (authLoading) {
@@ -1568,33 +1775,37 @@ export function App() {
   // Full-Screen Client Portal Override (Strict Multi-Tenant Isolation from Agency Suite)
   if (clientPortalScreen === 'portal' && clientPortalActiveUser) {
     return (
-      <ClientPortalLayout
-        currentUser={clientPortalActiveUser}
-        onLogout={() => {
-          clearCurrentClientPortalSession();
-          setClientPortalActiveUser(null);
-          setClientPortalScreen('login');
-        }}
-        onExitToAgencySuite={() => {
-          setClientPortalScreen('none');
-          setCurrentTab('client_portal');
-        }}
-      />
+      <Suspense fallback={<FullScreenLoadingFallback />}>
+        <ClientPortalLayout
+          currentUser={clientPortalActiveUser}
+          onLogout={() => {
+            clearCurrentClientPortalSession();
+            setClientPortalActiveUser(null);
+            setClientPortalScreen('login');
+          }}
+          onExitToAgencySuite={() => {
+            setClientPortalScreen('none');
+            setCurrentTab('client_portal');
+          }}
+        />
+      </Suspense>
     );
   }
 
   if (clientPortalScreen === 'login') {
     return (
-      <ClientLoginView
-        onLoginSuccess={(user) => {
-          setClientPortalActiveUser(user);
-          setClientPortalScreen('portal');
-        }}
-        onExitToAgencySuite={() => {
-          setClientPortalScreen('none');
-          setCurrentTab('client_portal');
-        }}
-      />
+      <Suspense fallback={<FullScreenLoadingFallback />}>
+        <ClientLoginView
+          onLoginSuccess={(user) => {
+            setClientPortalActiveUser(user);
+            setClientPortalScreen('portal');
+          }}
+          onExitToAgencySuite={() => {
+            setClientPortalScreen('none');
+            setCurrentTab('client_portal');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -1606,6 +1817,8 @@ export function App() {
         onNavigate={(tab) => {
           sessionStorage.removeItem('leads-scroll-top');
           sessionStorage.removeItem('leads-scroll-left');
+          setUnknownRoutePath(null);
+          pendingRouteLeadIdRef.current = null;
           setSelectedLead(null);
           setCustomLeadListIds(null);
           setTargetSmsThread(null);
@@ -1613,12 +1826,12 @@ export function App() {
         }}
         onOpenImport={() => setImportModalOpen(true)}
         leadsCount={leads.length}
-        hotCount={leads.filter((l) => l.is_hot_target).length}
-        draftsCount={getEmailDrafts().length}
+        hotCount={sidebarCounts.hotCount}
+        draftsCount={sidebarCounts.draftsCount}
         smsCount={smsCount}
-        callsCount={getStoredCallRecords().length}
-        followUpsCount={getFollowUpTasks().filter((f) => f.status === 'Pending').length}
-        approvalsCount={getAIApprovals().filter((a) => a.status === 'Pending').length}
+        callsCount={sidebarCounts.callsCount}
+        followUpsCount={sidebarCounts.followUpsCount}
+        approvalsCount={sidebarCounts.approvalsCount}
         currentUserRole={currentUserRole}
       />
       
@@ -1655,7 +1868,47 @@ export function App() {
               </button>
             </div>
           )}
-          {selectedLead ? (
+          <Suspense fallback={<ViewLoadingFallback />}>
+          {unknownRoutePath ? (
+            <div className="flex flex-1 items-center justify-center p-8">
+              <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900/90 p-8 text-center shadow-2xl space-y-4">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 font-mono text-sm font-bold text-amber-400">
+                  404
+                </div>
+                <div className="space-y-2">
+                  <h2 className="text-lg font-bold text-white">Page Not Found</h2>
+                  <p className="text-xs text-slate-400">
+                    No CRM workspace route matches{' '}
+                    <span className="font-mono text-slate-200">{unknownRoutePath}</span>.
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnknownRoutePath(null);
+                      setSelectedLead(null);
+                      setCurrentTab('dashboard');
+                    }}
+                    className="px-4 py-2 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/30 transition cursor-pointer"
+                  >
+                    Return to Dashboard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnknownRoutePath(null);
+                      setSelectedLead(null);
+                      setCurrentTab('leads');
+                    }}
+                    className="px-4 py-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold hover:bg-slate-700 transition cursor-pointer"
+                  >
+                    Open Leads
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : selectedLead ? (
             <LeadDetail
               key={selectedLead.lead_id}
               lead={selectedLead}
@@ -1966,6 +2219,7 @@ export function App() {
               }}
             />
           )}
+          </Suspense>
         </main>
 
         {/* Quick Action Dock (Stitch footer) */}
@@ -2012,132 +2266,154 @@ export function App() {
       </div>
 
       {/* Import Modal */}
-      <ImportModal
-        isOpen={importModalOpen}
-        initialMode={importInitialMode}
-        onClose={() => setImportModalOpen(false)}
-        existingLeads={leads}
-        onImportComplete={handleImportComplete}
-      />
+      {importModalOpen && (
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <ImportModal
+            isOpen={importModalOpen}
+            initialMode={importInitialMode}
+            onClose={() => setImportModalOpen(false)}
+            existingLeads={leads}
+            onImportComplete={handleImportComplete}
+          />
+        </Suspense>
+      )}
 
       {/* Add Lead Modal */}
-      <AddLeadModal
-        isOpen={addLeadModalOpen}
-        onClose={() => setAddLeadModalOpen(false)}
-        existingLeads={leads}
-        onAddLead={handleAddLead}
-        onOpenExistingLead={handleOpenExistingLead}
-      />
+      {addLeadModalOpen && (
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <AddLeadModal
+            isOpen={addLeadModalOpen}
+            onClose={() => setAddLeadModalOpen(false)}
+            existingLeads={leads}
+            onAddLead={handleAddLead}
+            onOpenExistingLead={handleOpenExistingLead}
+          />
+        </Suspense>
+      )}
 
       {/* Sophia AI Assistant Modal */}
-      <SophiaModal
-        isOpen={sophiaModalOpen}
-        onClose={() => setSophiaModalOpen(false)}
-        leads={leads}
-        activeLead={selectedLead}
-        onSelectLead={(lead) => setSelectedLead(lead)}
-      />
+      {sophiaModalOpen && (
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <SophiaModal
+            isOpen={sophiaModalOpen}
+            onClose={() => setSophiaModalOpen(false)}
+            leads={leads}
+            activeLead={selectedLead}
+            onSelectLead={(lead) => setSelectedLead(lead)}
+          />
+        </Suspense>
+      )}
 
       {/* Global Email Outreach Composer Modal */}
       {composerLead && (
-        <EmailComposerModal
-          lead={composerLead}
-          isOpen={Boolean(composerLead)}
-          activities={activities}
-          onClose={() => setComposerLead(null)}
-          onEmailPrepared={() => {
-            setActivities(getActivities());
-            getLeads().then((fresh) => setLeads(fresh));
-          }}
-          onDraftSaved={() => {
-            setActivities(getActivities());
-          }}
-        />
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <EmailComposerModal
+            lead={composerLead}
+            isOpen={Boolean(composerLead)}
+            activities={activities}
+            onClose={() => setComposerLead(null)}
+            onEmailPrepared={() => {
+              setActivities(getActivities());
+              getLeads().then((fresh) => setLeads(fresh));
+            }}
+            onDraftSaved={() => {
+              setActivities(getActivities());
+            }}
+          />
+        </Suspense>
       )}
 
       {/* PHASE 2D: Global Professional CRM Dialer Modal */}
       {dialerModalOpen && (
-        <DialerModal
-          isOpen={dialerModalOpen}
-          initialLead={dialerLead}
-          initialPhoneNumber={dialerPhoneNumber}
-          allLeads={leads}
-          onOpenAICall={(lead) => {
-            setDialerModalOpen(false);
-            setSophiaAICallLead(lead);
-          }}
-          onClose={async () => {
-            setDialerModalOpen(false);
-            setDialerLead(null);
-            setDialerPhoneNumber('');
-            
-            // Only force return to Leads tab if a bulk session is running, 
-            // ensuring standard dialer sessions respect the user's current context.
-            if (activeBulkProgress) {
-                setCurrentTab('leads');
-            }
-            
-            setLeads(await getLeads());
-            setActivities(getActivities());
-          }}
-          onLeadUpdated={handleUpdateLead}
-        />
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <DialerModal
+            isOpen={dialerModalOpen}
+            initialLead={dialerLead}
+            initialPhoneNumber={dialerPhoneNumber}
+            allLeads={leads}
+            onOpenAICall={(lead) => {
+              setDialerModalOpen(false);
+              setSophiaAICallLead(lead);
+            }}
+            onClose={async () => {
+              setDialerModalOpen(false);
+              setDialerLead(null);
+              setDialerPhoneNumber('');
+              
+              // Only force return to Leads tab if a bulk session is running, 
+              // ensuring standard dialer sessions respect the user's current context.
+              if (activeBulkProgress) {
+                  setCurrentTab('leads');
+              }
+              
+              setLeads(await getLeads());
+              setActivities(getActivities());
+            }}
+            onLeadUpdated={handleUpdateLead}
+          />
+        </Suspense>
       )}
 
       {/* PHASE 2E: Sophia AI Voice Calling Agent Modal */}
       {sophiaAICallLead && (
-        <SophiaAICallModal
-          isOpen={Boolean(sophiaAICallLead)}
-          lead={sophiaAICallLead}
-          onClose={() => {
-            setSophiaAICallLead(null);
-            getLeads().then((fresh) => setLeads(fresh));
-            setActivities(getActivities());
-          }}
-          onLeadUpdated={(leadId, updates) => {
-            handleUpdateLead(leadId, updates);
-          }}
-          onOpenEmailComposer={() => {
-            setComposerLead(sophiaAICallLead);
-          }}
-        />
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <SophiaAICallModal
+            isOpen={Boolean(sophiaAICallLead)}
+            lead={sophiaAICallLead}
+            onClose={() => {
+              setSophiaAICallLead(null);
+              getLeads().then((fresh) => setLeads(fresh));
+              setActivities(getActivities());
+            }}
+            onLeadUpdated={(leadId, updates) => {
+              handleUpdateLead(leadId, updates);
+            }}
+            onOpenEmailComposer={() => {
+              setComposerLead(sophiaAICallLead);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Global SMS Composer Modal */}
       {smsComposerLead && (
-        <SMSComposerModal
-          lead={smsComposerLead}
-          isOpen={Boolean(smsComposerLead)}
-          onClose={() => setSmsComposerLead(null)}
-          onSMSSent={() => {
-            setActivities(getActivities());
-            scheduleStageRefresh();
-          }}
-        />
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <SMSComposerModal
+            lead={smsComposerLead}
+            isOpen={Boolean(smsComposerLead)}
+            onClose={() => setSmsComposerLead(null)}
+            onSMSSent={() => {
+              setActivities(getActivities());
+              scheduleStageRefresh();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* PHASE 2F: Call Intelligence Detail Modal */}
       {selectedCallRecord && (
-        <CallDetailModal
-          isOpen={Boolean(selectedCallRecord)}
-          call={selectedCallRecord}
-          onClose={() => setSelectedCallRecord(null)}
-          onSelectLead={(lead) => {
-            setSelectedCallRecord(null);
-            setSelectedLead(lead);
-          }}
-          onOpenDialer={(lead, phone) => {
-            setSelectedCallRecord(null);
-            setDialerLead(lead || null);
-            setDialerPhoneNumber(phone || lead?.phone || '');
-            setDialerModalOpen(true);
-          }}
-          onOpenAICall={(lead) => {
-            setSelectedCallRecord(null);
-            setSophiaAICallLead(lead);
-          }}
-          matchedLead={leads.find((l) => l.lead_id === selectedCallRecord.lead_id)}
-        />
+        <Suspense fallback={<ModalLoadingFallback />}>
+          <CallDetailModal
+            isOpen={Boolean(selectedCallRecord)}
+            call={selectedCallRecord}
+            onClose={() => setSelectedCallRecord(null)}
+            onSelectLead={(lead) => {
+              setSelectedCallRecord(null);
+              setSelectedLead(lead);
+            }}
+            onOpenDialer={(lead, phone) => {
+              setSelectedCallRecord(null);
+              setDialerLead(lead || null);
+              setDialerPhoneNumber(phone || lead?.phone || '');
+              setDialerModalOpen(true);
+            }}
+            onOpenAICall={(lead) => {
+              setSelectedCallRecord(null);
+              setSophiaAICallLead(lead);
+            }}
+            matchedLead={leads.find((l) => l.lead_id === selectedCallRecord.lead_id)}
+          />
+        </Suspense>
       )}
     </div>
   );

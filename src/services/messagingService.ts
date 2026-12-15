@@ -14,6 +14,7 @@ import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
 import { normalizeSmsMediaList } from '../utils/smsMedia.js';
+import { auth } from '../lib/firebase.js';
 
 const OPTOUT_STORAGE_KEY = 'mca_sms_optout_registry_v1';
 
@@ -27,8 +28,7 @@ try { localStorage.removeItem('mca_sms_messages_v2'); } catch {}
 
 export async function getAuthToken(): Promise<string | null> {
   try {
-    const { auth } = await import('../lib/firebase.js');
-    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    return auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   } catch {
     return null;
   }

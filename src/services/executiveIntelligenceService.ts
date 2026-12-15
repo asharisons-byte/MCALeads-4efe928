@@ -1,3 +1,4 @@
+import { authFetch } from '../lib/authHeaders.js';
 import {
   Lead,
   ActivityEvent,
@@ -1205,7 +1206,7 @@ export async function askSophiaExecutiveQuestion(
 
   // Try server-side Gemini API call first
   try {
-    const res = await fetch('/api/command-center/ask-sophia', {
+    const res = await authFetch('/api/command-center/ask-sophia', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

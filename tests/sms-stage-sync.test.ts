@@ -18,6 +18,7 @@ import {
 } from '../src/db/repository.js';
 import { mapDbLeadRowToLead } from '../src/utils/leadMapper.js';
 import { app } from '../server.js';
+import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -243,6 +244,8 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
   assert.ok(allFeed.some((m: any) => m.externalMessageId === 'ext_won_in_1'));
 
   // 7. HTTP Endpoints: /api/leads/:id/contacted + /webhooks/telnyx/sms (inbound & outbound finalized)
+  const auth = setupTestAuth();
+  const signer = setupTestTelnyxWebhookKeys();
   const { server, baseUrl } = await startTestServer();
   try {
     await createDbLead({
@@ -254,7 +257,7 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
 
     const resp = await fetch(`${baseUrl}/api/leads/LEAD-SMS-HTTP/contacted`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({ channel: 'SMS' }),
     });
     assert.equal(resp.status, 200);
@@ -264,38 +267,40 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
     assert.equal(body.firstConnectionLabel, 'SMS-1');
 
     // Simulate inbound SMS webhook against Interurban Signs
+    const inboundWebhookBody = JSON.stringify({
+      data: {
+        event_type: 'message.received',
+        payload: {
+          id: 'webhook_in_interurban_1',
+          direction: 'inbound',
+          from: { phone_number: '+17136416738' },
+          to: [{ phone_number: '+15035550000' }],
+          text: 'Yes, this is Interurban Signs!',
+        },
+      },
+    });
     const webhookRes = await fetch(`${baseUrl}/api/sms/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        data: {
-          event_type: 'message.received',
-          payload: {
-            id: 'webhook_in_interurban_1',
-            direction: 'inbound',
-            from: { phone_number: '+17136416738' },
-            to: [{ phone_number: '+15035550000' }],
-            text: 'Yes, this is Interurban Signs!',
-          },
-        },
-      }),
+      headers: { 'Content-Type': 'application/json', ...signer.signBody(inboundWebhookBody) },
+      body: inboundWebhookBody,
     });
     assert.equal(webhookRes.status, 200);
 
     // Simulate outbound finalized delivery webhook
+    const finalizedWebhookBody = JSON.stringify({
+      data: {
+        event_type: 'message.finalized',
+        payload: {
+          id: 'ext_interurban_1',
+          direction: 'outbound',
+          to: [{ phone_number: '+17136416738', status: 'delivered' }],
+        },
+      },
+    });
     const deliveredWebhook = await fetch(`${baseUrl}/webhooks/telnyx/sms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        data: {
-          event_type: 'message.finalized',
-          payload: {
-            id: 'ext_interurban_1',
-            direction: 'outbound',
-            to: [{ phone_number: '+17136416738', status: 'delivered' }],
-          },
-        },
-      }),
+      headers: { 'Content-Type': 'application/json', ...signer.signBody(finalizedWebhookBody) },
+      body: finalizedWebhookBody,
     });
     assert.equal(deliveredWebhook.status, 200);
 
@@ -315,7 +320,7 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
     // 8. Time-window deduplication + GET /api/activities?leadId= + historical POST /api/leads/:id/sms backfill
     const dupSmsRes = await fetch(`${baseUrl}/api/leads/LEAD-SMS-001/sms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
       body: JSON.stringify({
         phone: '+15035551100',
         message: 'Hi, is this Cascade Plumbing Co?',
@@ -329,11 +334,15 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
     const cascadeAfterDup = await getDbLeadSmsHistory({ leadIdentifier: 'LEAD-SMS-001' });
     assert.equal(cascadeAfterDup.messages?.length, 2, 'Should deduplicate identical message within ±2 min window');
 
-    const leadActRes = await fetch(`${baseUrl}/api/activities?leadId=LEAD-SMS-001&limit=20`);
+    const leadActRes = await fetch(`${baseUrl}/api/activities?leadId=LEAD-SMS-001&limit=20`, {
+      headers: auth.authHeaders,
+    });
     assert.equal(leadActRes.status, 200);
     const leadActData = await leadActRes.json();
     assert.ok(Array.isArray(leadActData.activities) && leadActData.activities.length >= 2);
   } finally {
+    signer.cleanup();
+    auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

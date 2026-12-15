@@ -17,6 +17,7 @@ import {
   getDbInboundSms,
 } from '../src/db/repository.js';
 import { app } from '../server.js';
+import { setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -92,6 +93,7 @@ test('SMS Unread / Read Notification System', async (t) => {
   });
 
   await t.test('Inbound webhook routes reject/record accurately and require auth on unread/read APIs', async () => {
+    const signer = setupTestTelnyxWebhookKeys();
     const { server, baseUrl } = await startTestServer();
     try {
       // Auth enforcement on protected endpoints
@@ -117,7 +119,7 @@ test('SMS Unread / Read Notification System', async (t) => {
       assert.equal(rSingleRead.status, 401);
 
       // Inbound Telnyx webhook delivery #1
-      const webhookPayload = {
+      const webhookRaw1 = JSON.stringify({
         data: {
           event_type: 'message.received',
           payload: {
@@ -128,57 +130,60 @@ test('SMS Unread / Read Notification System', async (t) => {
             text: 'Yes, send me the audit details!',
           },
         },
-      };
+      });
 
       const wh1 = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(webhookPayload),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(webhookRaw1) },
+        body: webhookRaw1,
       });
       assert.equal(wh1.status, 200);
 
       // Duplicate delivery with same externalMessageId must be idempotent
       const whDup = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(webhookPayload),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(webhookRaw1) },
+        body: webhookRaw1,
       });
       assert.equal(whDup.status, 200);
 
       // Second distinct message via alias /webhooks/telnyx/sms
+      const webhookRaw2 = JSON.stringify({
+        data: {
+          payload: {
+            id: 'telnyx-msg-2',
+            direction: 'inbound',
+            from: { phone_number: '+15035550101' },
+            text: 'Can you call at 3pm?',
+          },
+        },
+      });
       const wh2 = await fetch(`${baseUrl}/webhooks/telnyx/sms`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            payload: {
-              id: 'telnyx-msg-2',
-              direction: 'inbound',
-              from: { phone_number: '+15035550101' },
-              text: 'Can you call at 3pm?',
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(webhookRaw2) },
+        body: webhookRaw2,
       });
       assert.equal(wh2.status, 200);
 
       // Unmatched sender phone webhook succeeds and records as an unlinked thread (visible to Admin only, not SDR)
+      const webhookRawUnknown = JSON.stringify({
+        data: {
+          payload: {
+            id: 'telnyx-msg-unknown',
+            direction: 'inbound',
+            from: { phone_number: '+18885550000' },
+            text: 'Wrong number',
+          },
+        },
+      });
       const whUnknown = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            payload: {
-              id: 'telnyx-msg-unknown',
-              direction: 'inbound',
-              from: { phone_number: '+18885550000' },
-              text: 'Wrong number',
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(webhookRawUnknown) },
+        body: webhookRawUnknown,
       });
       assert.equal(whUnknown.status, 200);
     } finally {
+      signer.cleanup();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

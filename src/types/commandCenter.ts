@@ -30,7 +30,9 @@ export interface AgencyGoal {
   unit: '$' | '#' | '%';
   metric_unit?: string;
   period: GoalPeriod;
+  timeframe?: GoalPeriod | string;
   status: 'On Track' | 'At Risk' | 'Behind' | 'Achieved';
+  pacing_status?: 'Ahead' | 'On Track' | 'At Risk' | 'Behind' | 'Achieved' | string;
   progress_pct?: number;
   forecast_value?: number;
   sophia_recommendation?: string;

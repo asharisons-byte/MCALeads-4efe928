@@ -22,6 +22,7 @@ import {
   getDbSmsMessageForUser,
 } from '../src/db/repository.js';
 import { app } from '../server.js';
+import { setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -104,34 +105,36 @@ test('MMS Support: URL sanitization, webhook extraction, persistence, history/un
     });
     assert.ok(lead && 'leadId' in lead);
 
+    const signer = setupTestTelnyxWebhookKeys();
     const { server, baseUrl } = await startTestServer();
     try {
       // 1. Captionless photo MMS (previously rendered Blank)
+      const payload1 = JSON.stringify({
+        data: {
+          id: 'evt-mms-1',
+          event_type: 'message.received',
+          occurred_at: new Date().toISOString(),
+          payload: {
+            id: 'telnyx-mms-1',
+            direction: 'inbound',
+            type: 'MMS',
+            from: { phone_number: '+15035557788' },
+            to: [{ phone_number: '+15035550000' }],
+            text: '',
+            media: [
+              {
+                url: 'https://cdn.telnyx.com/media/site-photo.jpg',
+                content_type: 'image/jpeg',
+                size: 145200,
+              },
+            ],
+          },
+        },
+      });
       const webhookRes1 = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            id: 'evt-mms-1',
-            event_type: 'message.received',
-            occurred_at: new Date().toISOString(),
-            payload: {
-              id: 'telnyx-mms-1',
-              direction: 'inbound',
-              type: 'MMS',
-              from: { phone_number: '+15035557788' },
-              to: [{ phone_number: '+15035550000' }],
-              text: '',
-              media: [
-                {
-                  url: 'https://cdn.telnyx.com/media/site-photo.jpg',
-                  content_type: 'image/jpeg',
-                  size: 145200,
-                },
-              ],
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(payload1) },
+        body: payload1,
       });
       assert.equal(webhookRes1.status, 200);
       const body1: any = await webhookRes1.json();
@@ -139,42 +142,43 @@ test('MMS Support: URL sanitization, webhook extraction, persistence, history/un
       assert.equal(body1.mediaCount, 1);
 
       // 2. Second captionless MMS within 2 minutes (must NOT be suppressed as duplicate of #1)
+      const payload2 = JSON.stringify({
+        data: {
+          id: 'evt-mms-2',
+          event_type: 'message.received',
+          occurred_at: new Date().toISOString(),
+          payload: {
+            id: 'telnyx-mms-2',
+            direction: 'inbound',
+            type: 'MMS',
+            from: { phone_number: '+15035557788' },
+            to: [{ phone_number: '+15035550000' }],
+            text: '',
+            subject: 'Invoice copy',
+            media: [
+              {
+                url: 'https://cdn.telnyx.com/media/invoice.pdf',
+                content_type: 'application/pdf',
+                size: 55100,
+              },
+              {
+                url: 'https://cdn.telnyx.com/media/panel-box.png',
+                content_type: 'image/png',
+              },
+            ],
+          },
+        },
+      });
       const webhookRes2 = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: {
-            id: 'evt-mms-2',
-            event_type: 'message.received',
-            occurred_at: new Date().toISOString(),
-            payload: {
-              id: 'telnyx-mms-2',
-              direction: 'inbound',
-              type: 'MMS',
-              from: { phone_number: '+15035557788' },
-              to: [{ phone_number: '+15035550000' }],
-              text: '',
-              subject: 'Invoice copy',
-              media: [
-                {
-                  url: 'https://cdn.telnyx.com/media/invoice.pdf',
-                  content_type: 'application/pdf',
-                  size: 55100,
-                },
-                {
-                  url: 'https://cdn.telnyx.com/media/panel-box.png',
-                  content_type: 'image/png',
-                },
-              ],
-            },
-          },
-        }),
+        headers: { 'Content-Type': 'application/json', ...signer.signBody(payload2) },
+        body: payload2,
       });
       assert.equal(webhookRes2.status, 200);
       const body2: any = await webhookRes2.json();
       assert.equal(body2.mediaCount, 2);
 
-      // 3. Twilio-style form-urlencoded MMS webhook
+      // 3. Form-urlencoded MMS webhook (signed)
       const formBody = new URLSearchParams({
         MessageSid: 'SM_TWILIO_MMS_1',
         From: '+15035557788',
@@ -183,11 +187,14 @@ test('MMS Support: URL sanitization, webhook extraction, persistence, history/un
         NumMedia: '1',
         MediaUrl0: 'https://api.twilio.com/media/jobsite.webp',
         MediaContentType0: 'image/webp',
-      });
+      }).toString();
       const webhookRes3 = await fetch(`${baseUrl}/api/sms/webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formBody.toString(),
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...signer.signBody(formBody),
+        },
+        body: formBody,
       });
       assert.equal(webhookRes3.status, 200);
       const body3: any = await webhookRes3.json();
@@ -253,6 +260,7 @@ test('MMS Support: URL sanitization, webhook extraction, persistence, history/un
       const sdrForbidden = await getDbSmsMessageForUser(otherSdr, Number(body1.smsId));
       assert.equal(sdrForbidden.status, 'forbidden');
     } finally {
+      signer.cleanup();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

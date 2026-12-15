@@ -15,9 +15,10 @@ import type { Lead } from '../types';
 import { buildCallResearch } from './callResearch';
 import { saveCallRecord } from './telephonyService';
 import { updateLead } from './leadService';
+import { authFetch } from '../lib/authHeaders';
 
 export const AI_BACKEND_URL: string =
-  (import.meta as any).env?.VITE_AI_BACKEND_URL || 'http://localhost:8000';
+  (import.meta as any).env?.VITE_AI_BACKEND_URL || 'https://dial.marketingcharmagency.com';
 
 const POLL_MS = 2000;
 const MAX_CALL_MS = 10 * 60 * 1000;      // hard cap per call, then hang up
@@ -259,7 +260,7 @@ export async function runAICall(lead: Lead, signal?: AbortSignal): Promise<BulkC
 
   // Persist to Neon Postgres via /api/call-callback
   try {
-    await fetch('/api/call-callback', {
+    await authFetch('/api/call-callback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

@@ -22,6 +22,7 @@ import { getClients } from './conversionService.js';
 import { saveEmailDraft } from './emailService.js';
 import { saveSMSMessage } from './messagingService.js';
 import { calculateLeadScore } from './scoringService.js';
+import { authFetch } from '../lib/authHeaders.js';
 import {
   calculateMultiDimensionalScores,
   saveStoredLeadIntelligence,
@@ -1046,7 +1047,7 @@ export async function executeAgentTask(
 
   try {
     // 1. Try backend server-side Gemini execution
-    const res = await fetch('/api/ai-workforce/agent-task', {
+    const res = await authFetch('/api/ai-workforce/agent-task', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

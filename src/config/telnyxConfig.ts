@@ -76,23 +76,33 @@ export function normalizeTelnyxPhoneE164(raw?: string): string | null {
   return null;
 }
 
-function isPlaceholderPhone(raw: string, normalized: string | null): boolean {
+function isPlaceholderOrDeprecatedPhone(raw: string, normalized: string | null): boolean {
   if (PLACEHOLDER_NUMBERS.includes(raw as any)) return true;
   if (normalized && PLACEHOLDER_NUMBERS.includes(normalized as any)) return true;
+  if (DEPRECATED_TELNYX.OLD_NUMBERS.includes(raw as any)) return true;
+  if (normalized && DEPRECATED_TELNYX.OLD_NUMBERS.includes(normalized as any)) return true;
   const digits = (normalized || raw).replace(/\D/g, '');
-  return digits.endsWith('5550199') || digits === '15035550199' || digits === '5035550199';
+  if (digits.endsWith('5550199') || digits === '15035550199' || digits === '5035550199') {
+    return true;
+  }
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  return DEPRECATED_TELNYX.OLD_NUMBERS.some((oldNum) => {
+    const oldDigits = String(oldNum).replace(/\D/g, '');
+    const oldLast10 = oldDigits.length >= 10 ? oldDigits.slice(-10) : oldDigits;
+    return Boolean(oldLast10) && oldLast10 === last10;
+  });
 }
 
 /**
  * Resolves the active Telnyx Caller ID / SMS From Number.
- * Normalizes formatted numbers to E.164 while discarding fake 555 placeholders or invalid values.
+ * Normalizes formatted numbers to E.164 while discarding fake 555 placeholders, deprecated numbers, or invalid values.
  */
 export function getAuthoritativeFromNumber(): string {
   const envVal = getEnv('TELNYX_FROM_NUMBER') || getEnv('VITE_TELNYX_FROM_NUMBER');
   if (envVal) {
     const cleaned = stripWrappingQuotes(envVal);
     const normalized = normalizeTelnyxPhoneE164(cleaned);
-    if (normalized && !isPlaceholderPhone(cleaned, normalized)) {
+    if (normalized && !isPlaceholderOrDeprecatedPhone(cleaned, normalized)) {
       return normalized;
     }
   }
@@ -140,10 +150,13 @@ export function getAuthoritativeMessagingProfileId(): string {
 
 /**
  * Resolves the active Telnyx Voice API Application ID.
+ * Supports both TELNYX_VOICE_API_APPLICATION_ID and TELNYX_VOICE_APPLICATION_ID.
  */
 export function getAuthoritativeVoiceApiAppId(): string {
-  const envVal = getEnv('TELNYX_VOICE_API_APPLICATION_ID');
-  return envVal && envVal.trim() ? envVal.trim() : TELNYX_CONSTANTS.VOICE_API_APPLICATION_ID;
+  const envVal =
+    getEnv('TELNYX_VOICE_API_APPLICATION_ID') || getEnv('TELNYX_VOICE_APPLICATION_ID');
+  const cleaned = envVal ? stripWrappingQuotes(envVal) : '';
+  return cleaned || TELNYX_CONSTANTS.VOICE_API_APPLICATION_ID;
 }
 
 /**

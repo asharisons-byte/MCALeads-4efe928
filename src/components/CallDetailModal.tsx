@@ -74,8 +74,6 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
   matchedLead,
   onUpdateCallRecord,
 }) => {
-  if (!isOpen || !call) return null;
-
   // Active Tab: 6 required tabs
   const [activeTab, setActiveTab] = useState<
     'overview' | 'transcript' | 'recording' | 'analysis' | 'notes' | 'followup'
@@ -83,6 +81,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
 
   // Intelligence state
   const [intelligence, setIntelligence] = useState<CallIntelligence | null>(() => {
+    if (!call) return null;
     return call.intelligence || getCallIntelligence(call.call_id) || null;
   });
   const [isProcessing, setIsProcessing] = useState(false);
@@ -98,16 +97,18 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
   // CRM Notes Editing
   const [isEditingNotes, setIsEditingNotes] = useState(false);
   const [editedNotes, setEditedNotes] = useState(() => {
-    return intelligence?.crm_notes || call.notes || '';
+    const initialIntel = call ? call.intelligence || getCallIntelligence(call.call_id) || null : null;
+    return initialIntel?.crm_notes || call?.notes || '';
   });
   const [copiedNotes, setCopiedNotes] = useState(false);
 
   // Editable / Pasteable Transcript
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
-  const [pastedTranscript, setPastedTranscript] = useState(call.transcript || '');
+  const [pastedTranscript, setPastedTranscript] = useState(call?.transcript || '');
 
   // Follow-Up Tasks
   const [followUpTasks, setFollowUpTasks] = useState<FollowUpTask[]>(() => {
+    if (!call) return [];
     const all = getFollowUpTasks();
     return all.filter(
       (t) =>
@@ -116,12 +117,9 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
     );
   });
 
-  const isAICall = call.call_type === 'AI Call' || call.ai_agent === 'Sophia';
-  const hasRecording =
-    call.recording_url || call.recording_status === 'Available' || call.duration > 20;
-
   // Get full transcript text for search & display
   const rawTranscriptText = useMemo(() => {
+    if (!call) return '';
     if (call.raw_transcript) return call.raw_transcript;
     if (call.transcript_turns && call.transcript_turns.length > 0) {
       return call.transcript_turns
@@ -130,6 +128,30 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
     }
     return call.transcript || '';
   }, [call]);
+
+  React.useEffect(() => {
+    if (!call) return;
+    const nextIntel = call.intelligence || getCallIntelligence(call.call_id) || null;
+    setIntelligence(nextIntel);
+    setEditedNotes(nextIntel?.crm_notes || call.notes || '');
+    setPastedTranscript(call.transcript || '');
+    setIsEditingNotes(false);
+    setIsEditingTranscript(false);
+    const all = getFollowUpTasks();
+    setFollowUpTasks(
+      all.filter(
+        (t) =>
+          t.source_call_id === call.call_id ||
+          (call.lead_id && t.lead_id === call.lead_id)
+      )
+    );
+  }, [call?.call_id]);
+
+  if (!isOpen || !call) return null;
+
+  const isAICall = call.call_type === 'AI Call' || call.ai_agent === 'Sophia';
+  const hasRecording =
+    call.recording_url || call.recording_status === 'Available' || call.duration > 20;
 
   // Handler for running / re-running Gemini transcript processing
   const handleProcessTranscript = async () => {

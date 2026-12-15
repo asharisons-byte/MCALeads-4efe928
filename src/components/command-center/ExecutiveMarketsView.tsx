@@ -94,9 +94,11 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
 
   const activeDrillDownClients = useMemo(() => {
     if (!selectedCity) return [];
-    return clients.filter((c) =>
-      (c.city?.toLowerCase() || '').includes(selectedCity.toLowerCase())
-    );
+    const target = selectedCity.toLowerCase();
+    return clients.filter((c) => {
+      const cityText = c.city || c.handoff_brief?.business_information || '';
+      return cityText.toLowerCase().includes(target);
+    });
   }, [clients, selectedCity]);
 
   // Regional aggregated stats
@@ -328,7 +330,7 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
                       <div>
                         <div className="font-bold text-white">{client.business_name}</div>
                         <div className="text-[11px] text-slate-400">
-                          {client.niche} • {client.services?.join(', ') || 'SEO & Web'}
+                          {client.niche || 'Contractor'} • {client.services?.join(', ') || 'SEO & Web'}
                         </div>
                       </div>
                       <div className="text-right">

@@ -1,3 +1,4 @@
+import { authFetch } from '../lib/authHeaders.js';
 import {
   ClientPortalUser,
   ClientUserRole,
@@ -1673,7 +1674,7 @@ export async function askSophiaAboutReport(
   businessName: string
 ): Promise<string> {
   try {
-    const response = await fetch('/api/client-portal/sophia-explain', {
+    const response = await authFetch('/api/client-portal/sophia-explain', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

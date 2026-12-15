@@ -1,14 +1,29 @@
-import React, { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, Suspense } from 'react';
 import { LeadsTable } from './LeadsTable';
 import { BulkActionsToolbar } from './BulkActionsToolbar';
-import { BulkTagModal } from './BulkTagModal';
-import { BulkMultiDialSetupModal } from './BulkMultiDialSetupModal';
-import { AddLeadsToCampaignModal } from './command-center/AddLeadsToCampaignModal';
-import { BulkChangeStageModal } from './command-center/BulkChangeStageModal';
-import { BulkProgressOverlay } from './BulkProgressOverlay';
-import { BulkManualMultiDialer } from './BulkManualMultiDialer';
-import { BulkAssignModal } from './BulkAssignModal';
 import { bulkUpdateStage, getLeads } from '../services/leadService';
+
+const BulkTagModal = React.lazy(() =>
+  import('./BulkTagModal').then((m) => ({ default: m.BulkTagModal }))
+);
+const BulkMultiDialSetupModal = React.lazy(() =>
+  import('./BulkMultiDialSetupModal').then((m) => ({ default: m.BulkMultiDialSetupModal }))
+);
+const AddLeadsToCampaignModal = React.lazy(() =>
+  import('./command-center/AddLeadsToCampaignModal').then((m) => ({ default: m.AddLeadsToCampaignModal }))
+);
+const BulkChangeStageModal = React.lazy(() =>
+  import('./command-center/BulkChangeStageModal').then((m) => ({ default: m.BulkChangeStageModal }))
+);
+const BulkProgressOverlay = React.lazy(() =>
+  import('./BulkProgressOverlay').then((m) => ({ default: m.BulkProgressOverlay }))
+);
+const BulkManualMultiDialer = React.lazy(() =>
+  import('./BulkManualMultiDialer').then((m) => ({ default: m.BulkManualMultiDialer }))
+);
+const BulkAssignModal = React.lazy(() =>
+  import('./BulkAssignModal').then((m) => ({ default: m.BulkAssignModal }))
+);
 import { BulkQueueController, BulkProgress } from '../services/bulkQueueService';
 import { Lead, ActivityEvent, PipelineStage, LeadSMSUnreadInfo } from '../types';
 import {
@@ -53,7 +68,18 @@ interface LeadsPageProps {
   onClearAllLeads: () => Promise<void>;
   onOpenDialer: (lead: Lead) => void;
   onOpenAICall: (lead: Lead) => void;
-  onImportComplete: () => void;
+  onImportComplete?: (
+    newLeads: Lead[],
+    fileName: string,
+    totalCount: number,
+    skipDuplicateCheck?: boolean,
+    options?: {
+      allowPossible?: boolean;
+      allowPossibleRowIndices?: number[];
+      alreadySyncedToServer?: boolean;
+      serverResult?: any;
+    }
+  ) => Promise<unknown> | void;
   onRefreshData?: () => void;
   currentPage: number;
   onPageChange: (page: number) => void;
@@ -712,62 +738,74 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
         </div>
       )}
 
-      <BulkAssignModal
-        isOpen={showBulkAssignModal}
-          onClose={() => setShowBulkAssignModal(false)}
-          selectedLeadIds={allSelectedIds}
-          onAssigned={() => {
-            props.onRefreshData?.();
-          }}
-        />
-
-        <BulkMultiDialSetupModal
-          isOpen={showMultiDialModal}
-          onClose={() => setShowMultiDialModal(false)}
-          onStart={handleStartMultiDial}
-          selectedLeads={allSelectedLeads}
-        />
-        
-        <AddLeadsToCampaignModal
-          isOpen={showAddCampaignModal}
-          onClose={() => setShowAddCampaignModal(false)}
-          leadIds={allSelectedIds}
-          onSuccess={() => {
-            setShowAddCampaignModal(false);
-            props.onRefreshData?.();
-          }}
-        />
-        
-        <BulkChangeStageModal
-          isOpen={showChangeStageModal}
-          onClose={() => setShowChangeStageModal(false)}
-          selectedCount={allSelectedIds.length}
-          onConfirm={handleBulkChangeStageConfirm}
-        />
-
-      {activeBulkProgress && (
-        activeBulkProgress.opType === 'MULTI_MANUAL_CALL' ? (
-          <BulkManualMultiDialer
-            progress={activeBulkProgress}
-            onClose={handleClose}
-            onCancel={handleCancel}
-            onAdvanceManualCall={handleAdvanceManualCall}
+      <Suspense fallback={null}>
+        {showBulkAssignModal && (
+          <BulkAssignModal
+            isOpen={showBulkAssignModal}
+            onClose={() => setShowBulkAssignModal(false)}
+            selectedLeadIds={allSelectedIds}
+            onAssigned={() => {
+              props.onRefreshData?.();
+            }}
           />
-        ) : (
-          <BulkProgressOverlay
-            progress={activeBulkProgress}
-            onClose={handleClose}
-            onCancel={handleCancel}
-          />
-        )
-      )}
+        )}
 
-      <BulkTagModal
-        isOpen={showTagModal}
-        onClose={() => setShowTagModal(false)}
-        onConfirm={handleBulkTagConfirm}
-        selectedCount={allSelectedIds.length}
-      />
+        {showMultiDialModal && (
+          <BulkMultiDialSetupModal
+            isOpen={showMultiDialModal}
+            onClose={() => setShowMultiDialModal(false)}
+            onStart={handleStartMultiDial}
+            selectedLeads={allSelectedLeads}
+          />
+        )}
+
+        {showAddCampaignModal && (
+          <AddLeadsToCampaignModal
+            isOpen={showAddCampaignModal}
+            onClose={() => setShowAddCampaignModal(false)}
+            leadIds={allSelectedIds}
+            onSuccess={() => {
+              setShowAddCampaignModal(false);
+              props.onRefreshData?.();
+            }}
+          />
+        )}
+
+        {showChangeStageModal && (
+          <BulkChangeStageModal
+            isOpen={showChangeStageModal}
+            onClose={() => setShowChangeStageModal(false)}
+            selectedCount={allSelectedIds.length}
+            onConfirm={handleBulkChangeStageConfirm}
+          />
+        )}
+
+        {activeBulkProgress && (
+          activeBulkProgress.opType === 'MULTI_MANUAL_CALL' ? (
+            <BulkManualMultiDialer
+              progress={activeBulkProgress}
+              onClose={handleClose}
+              onCancel={handleCancel}
+              onAdvanceManualCall={handleAdvanceManualCall}
+            />
+          ) : (
+            <BulkProgressOverlay
+              progress={activeBulkProgress}
+              onClose={handleClose}
+              onCancel={handleCancel}
+            />
+          )
+        )}
+
+        {showTagModal && (
+          <BulkTagModal
+            isOpen={showTagModal}
+            onClose={() => setShowTagModal(false)}
+            onConfirm={handleBulkTagConfirm}
+            selectedCount={allSelectedIds.length}
+          />
+        )}
+      </Suspense>
 
       {showBulkDeleteModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">

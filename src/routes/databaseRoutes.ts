@@ -2,8 +2,15 @@ import crypto from 'node:crypto';
 import express, { Request, Response } from 'express';
 import { getDatabaseDetails, db, schema } from '../db/index.js';
 import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
-import { requireAuth, resolveOptionalAuthUser, AuthRequest } from '../middleware/auth.js';
+import {
+  requireAuth,
+  requireActiveUser,
+  requireRoles,
+  resolveOptionalAuthUser,
+  AuthRequest,
+} from '../middleware/auth.js';
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
+import { isRestrictedSalesRole } from '../db/repositoryShared.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { generateAiSmsReply, AiSmsReplyError } from '../utils/aiSmsReply.js';
 import {
@@ -14,6 +21,7 @@ import {
   initDatabaseDefaults,
   getDbLeads,
   getDbLeadById,
+  isUnlinkedLeadRef,
   checkLeadDuplicate,
   createDbLead,
   updateDbLead,
@@ -76,21 +84,27 @@ import { runSmsConversationAnalysis } from '../services/smsConversationAnalyzer.
 const router = express.Router();
 
 // ── AI Routes (must be first to avoid wildcard conflicts) ──────────────
-router.get('/ai/env-check', async (req: Request, res: Response) => {
-  return res.json({
-    GEMINI_API: !!process.env.GEMINI_API,
-    GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
-    GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
-    GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
-    AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
-    GEMINI_KEY: !!process.env.GEMINI_KEY,
-    SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
-    NODE_ENV: process.env.NODE_ENV,
-  });
-});
+router.get(
+  '/ai/env-check',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'OPERATIONS_ANALYST'),
+  async (_req: AuthRequest, res: Response) => {
+    return res.json({
+      GEMINI_API: !!process.env.GEMINI_API,
+      GEMINI_API_KEY: !!process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: !!process.env.GOOGLE_API_KEY,
+      GOOGLE_GENERATIVE_AI_KEY: !!process.env.GOOGLE_GENERATIVE_AI_KEY,
+      AI_STUDIO_API_KEY: !!process.env.AI_STUDIO_API_KEY,
+      GEMINI_KEY: !!process.env.GEMINI_KEY,
+      SQL_ADMIN_USER: !!process.env.SQL_ADMIN_USER,
+      NODE_ENV: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+    });
+  }
+);
 
-router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
+router.post('/ai/analyze-sms-reply', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const {
       replyText,
       lead,
@@ -121,62 +135,60 @@ router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
       (lead && typeof lead.phone === 'string' && lead.phone.trim()) ||
       '';
 
-    // If caller is authenticated and provides a lead/phone reference, merge server DB history
-    // so AI Reply always has the full chronological chat above even if client state was partial.
     if (resolvedLeadId || resolvedPhone) {
-      try {
-        const authUser = await resolveOptionalAuthUser(req);
-        if (authUser?.uid) {
-          const dbUser = await resolveDbUserByAuth(authUser);
-          if (dbUser) {
-            const dbHistoryResult = await getDbLeadSmsHistory({
-              user: dbUser,
-              leadIdentifier: resolvedLeadId || `unlinked:${resolvedPhone}`,
-              phone: resolvedPhone || undefined,
-            });
-            if (dbHistoryResult.status === 'ok' && Array.isArray(dbHistoryResult.messages) && dbHistoryResult.messages.length > 0) {
-              const targetTs =
-                typeof targetTimestamp === 'string' && targetTimestamp.trim()
-                  ? new Date(targetTimestamp).getTime()
-                  : Number.isFinite(Number(targetTimestamp))
-                  ? Number(targetTimestamp)
-                  : NaN;
-
-              const dbItems = dbHistoryResult.messages
-                .filter((m: any) => {
-                  const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
-                  if (isOutbound && String(m.status || '').toUpperCase() === 'FAILED') return false;
-                  if (Number.isFinite(targetTs) && targetTs > 0) {
-                    const mTs = new Date(m.sentAt || m.createdAt || 0).getTime();
-                    if (Number.isFinite(mTs) && mTs > targetTs + 1000) return false;
-                  }
-                  return true;
-                })
-                .map((m: any) => {
-                  const mediaCount = Array.isArray(m.mediaUrls) ? m.mediaUrls.length : 0;
-                  const text = String(m.message || '').trim();
-                  const content =
-                    text ||
-                    (mediaCount > 0
-                      ? `[MMS with ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
-                      : '');
-                  return {
-                    direction: String(m.direction || 'OUTBOUND').toUpperCase(),
-                    content,
-                    created_at: m.sentAt || m.createdAt || undefined,
-                    status: m.status,
-                  };
-                })
-                .filter((m: any) => Boolean(m.content));
-
-              if (dbItems.length > mergedHistory.length) {
-                mergedHistory = dbItems;
-              }
-            }
-          }
+      if (resolvedLeadId && !isUnlinkedLeadRef(resolvedLeadId)) {
+        const dbLead = await getDbLeadById(resolvedLeadId);
+        if (dbLead && !canUserAccessLead(dbUser, dbLead)) {
+          return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
         }
-      } catch {
-        // Non-fatal: continue with client-provided conversationHistory
+      }
+
+      const dbHistoryResult = await getDbLeadSmsHistory({
+        user: dbUser,
+        leadIdentifier: resolvedLeadId || `unlinked:${resolvedPhone}`,
+        phone: resolvedPhone || undefined,
+      });
+      if (dbHistoryResult.status === 'forbidden') {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this conversation' });
+      }
+      if (dbHistoryResult.status === 'ok' && Array.isArray(dbHistoryResult.messages) && dbHistoryResult.messages.length > 0) {
+        const targetTs =
+          typeof targetTimestamp === 'string' && targetTimestamp.trim()
+            ? new Date(targetTimestamp).getTime()
+            : Number.isFinite(Number(targetTimestamp))
+            ? Number(targetTimestamp)
+            : NaN;
+
+        const dbItems = dbHistoryResult.messages
+          .filter((m: any) => {
+            const isOutbound = String(m.direction || '').toUpperCase() === 'OUTBOUND';
+            if (isOutbound && String(m.status || '').toUpperCase() === 'FAILED') return false;
+            if (Number.isFinite(targetTs) && targetTs > 0) {
+              const mTs = new Date(m.sentAt || m.createdAt || 0).getTime();
+              if (Number.isFinite(mTs) && mTs > targetTs + 1000) return false;
+            }
+            return true;
+          })
+          .map((m: any) => {
+            const mediaCount = Array.isArray(m.mediaUrls) ? m.mediaUrls.length : 0;
+            const text = String(m.message || '').trim();
+            const content =
+              text ||
+              (mediaCount > 0
+                ? `[MMS with ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
+                : '');
+            return {
+              direction: String(m.direction || 'OUTBOUND').toUpperCase(),
+              content,
+              created_at: m.sentAt || m.createdAt || undefined,
+              status: m.status,
+            };
+          })
+          .filter((m: any) => Boolean(m.content));
+
+        if (dbItems.length > mergedHistory.length) {
+          mergedHistory = dbItems;
+        }
       }
     }
 
@@ -199,7 +211,7 @@ router.post('/ai/analyze-sms-reply', async (req: Request, res: Response) => {
     }
     console.error('analyze-sms-reply outer error:', err);
     return res.status(500).json({
-      error: err?.message || 'Failed to generate reply',
+      error: 'Failed to generate AI SMS reply',
     });
   }
 });
@@ -211,19 +223,10 @@ function setSmsNoStoreHeaders(res: Response): void {
   res.set('Pragma', 'no-cache');
 }
 
-router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/unread', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const queryLeadIdRaw = req.query.leadId ?? req.query.lead_id;
     if (queryLeadIdRaw !== undefined) {
@@ -262,19 +265,10 @@ router.get('/sms/unread', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/unread/:leadId', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const leadIdParam = String(req.params.leadId || '').trim();
     if (!leadIdParam || leadIdParam.length > 120) {
@@ -302,18 +296,9 @@ router.get('/sms/unread/:leadId', requireAuth, async (req: AuthRequest, res: Res
   }
 });
 
-router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sms/read', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const body = req.body || {};
 
@@ -387,18 +372,9 @@ router.post('/sms/read', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
-router.post('/sms/messages/:id/read', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sms/messages/:id/read', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const smsId = Number(req.params.id);
     if (!Number.isInteger(smsId) || smsId <= 0) {
@@ -428,16 +404,10 @@ router.post('/sms/messages/:id/read', requireAuth, async (req: AuthRequest, res:
   }
 });
 
-router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/inbound', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
+    const dbUser = req.dbUser!;
 
     const since = req.query.since ? String(req.query.since) : undefined;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
@@ -449,19 +419,10 @@ router.get('/sms/inbound', requireAuth, async (req: AuthRequest, res: Response) 
   }
 });
 
-router.get('/sms/messages', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const since = req.query.since ? String(req.query.since) : undefined;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
@@ -479,19 +440,10 @@ router.get('/sms/messages', requireAuth, async (req: AuthRequest, res: Response)
   }
 });
 
-router.get('/sms/history/:leadId', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/history/:leadId', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const leadIdParam = String(req.params.leadId || '').trim();
     if (!leadIdParam || leadIdParam.length > 120) {
@@ -545,18 +497,9 @@ const SAFE_PROXY_INLINE_MIMES = new Set([
   'text/csv',
 ]);
 
-router.get('/sms/media-proxy', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/media-proxy', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const smsId = Number(req.query.smsId);
     const idx = req.query.idx !== undefined ? Number(req.query.idx) : 0;
@@ -659,40 +602,27 @@ router.get('/sms/media-proxy', requireAuth, async (req: AuthRequest, res: Respon
   }
 });
 
-router.post('/sms/reconcile', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+router.post(
+  '/sms/reconcile',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const force = req.body?.force === true;
+      const report = await reconcileDbContactedFromSms(force);
+      return res.json({ success: true, ...report });
+    } catch (err: any) {
+      console.error('POST /api/sms/reconcile error:', err);
+      return res.status(500).json({ error: 'Failed to reconcile SMS lead statuses' });
     }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
-
-    const force = req.body?.force === true;
-    const report = await reconcileDbContactedFromSms(force);
-    return res.json({ success: true, ...report });
-  } catch (err: any) {
-    console.error('POST /api/sms/reconcile error:', err);
-    return res.status(500).json({ error: 'Failed to reconcile SMS lead statuses' });
   }
-});
+);
 
 // ── No-Reply SMS Auto-Archive Automation ───────────────────────────────
-router.get('/sms/no-reply-archive/preview', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/no-reply-archive/preview', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
-    }
-
+    const dbUser = req.dbUser!;
     const summary = await getNoReplySmsArchiveSummary(dbUser);
     return res.json({ success: true, ...summary });
   } catch (err: any) {
@@ -701,16 +631,10 @@ router.get('/sms/no-reply-archive/preview', requireAuth, async (req: AuthRequest
   }
 });
 
-router.post('/sms/no-reply-archive/run', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sms/no-reply-archive/run', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
-    }
+    const dbUser = req.dbUser!;
 
     const rawMinAge = req.body?.minAgeDays;
     let minAgeDays = 0;
@@ -760,72 +684,74 @@ function canManageAutoArchiveRole(rawRole?: string | null): boolean {
   );
 }
 
-function verifyCronSecretBearer(authHeader: string, cronSecret?: string): boolean {
+function verifyCronSecret(req: AuthRequest, cronSecret?: string): boolean {
   if (!cronSecret || !cronSecret.trim()) return false;
-  const expected = `Bearer ${cronSecret}`;
-  const a = Buffer.from(authHeader, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
+  const expectedSecret = cronSecret.trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const xCronHeader = String(req.headers['x-cron-secret'] || '').trim();
+  const provided =
+    authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : xCronHeader;
+  if (!provided) return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expectedSecret).digest();
   return crypto.timingSafeEqual(a, b);
 }
 
-router.put('/sms/no-reply-archive/settings', requireAuth, async (req: AuthRequest, res: Response) => {
-  setSmsNoStoreHeaders(res);
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not registered' });
-    }
+router.put(
+  '/sms/no-reply-archive/settings',
+  requireActiveUser,
+  async (req: AuthRequest, res: Response) => {
+    setSmsNoStoreHeaders(res);
+    try {
+      const dbUser = req.dbUser!;
 
-    if (!canManageAutoArchiveRole(dbUser.role as string)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to update auto-archive settings' });
-    }
-
-    const { enabled, afterDays, applyNow } = req.body || {};
-    if (enabled !== undefined && typeof enabled !== 'boolean') {
-      return res.status(400).json({ error: 'enabled must be a boolean' });
-    }
-    if (afterDays !== undefined) {
-      const parsedDays = Number(afterDays);
-      if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 30) {
-        return res.status(400).json({ error: 'afterDays must be an integer between 1 and 30' });
+      if (!canManageAutoArchiveRole(dbUser.canonicalRole)) {
+        return res.status(403).json({ error: 'Forbidden: Director or Manager role required to update auto-archive settings' });
       }
+
+      const { enabled, afterDays, applyNow } = req.body || {};
+      if (enabled !== undefined && typeof enabled !== 'boolean') {
+        return res.status(400).json({ error: 'enabled must be a boolean' });
+      }
+      if (afterDays !== undefined) {
+        const parsedDays = Number(afterDays);
+        if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 30) {
+          return res.status(400).json({ error: 'afterDays must be an integer between 1 and 30' });
+        }
+      }
+
+      const settings = await updateDbNoReplySmsArchiveSettings({
+        enabled: typeof enabled === 'boolean' ? enabled : undefined,
+        afterDays: afterDays !== undefined ? Number(afterDays) : undefined,
+        updatedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+      });
+
+      let autoSweepResult = null;
+      if (settings.enabled && applyNow !== false) {
+        autoSweepResult = await runAutoArchiveNoReplySmsIfDue({ force: true });
+      }
+
+      const summary = await getNoReplySmsArchiveSummary(dbUser);
+      return res.json({
+        success: true,
+        settings: summary.settings,
+        autoArchivedCount: autoSweepResult?.archivedCount || 0,
+        archivedIds: autoSweepResult?.archivedIds || [],
+        summary,
+      });
+    } catch (err: any) {
+      console.error('PUT /api/sms/no-reply-archive/settings error:', err);
+      return res.status(500).json({ error: 'Failed to update no-reply SMS auto-archive settings' });
     }
-
-    const settings = await updateDbNoReplySmsArchiveSettings({
-      enabled: typeof enabled === 'boolean' ? enabled : undefined,
-      afterDays: afterDays !== undefined ? Number(afterDays) : undefined,
-      updatedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
-    });
-
-    let autoSweepResult = null;
-    if (settings.enabled && applyNow !== false) {
-      autoSweepResult = await runAutoArchiveNoReplySmsIfDue({ force: true });
-    }
-
-    const summary = await getNoReplySmsArchiveSummary(dbUser);
-    return res.json({
-      success: true,
-      settings: summary.settings,
-      autoArchivedCount: autoSweepResult?.archivedCount || 0,
-      archivedIds: autoSweepResult?.archivedIds || [],
-      summary,
-    });
-  } catch (err: any) {
-    console.error('PUT /api/sms/no-reply-archive/settings error:', err);
-    return res.status(500).json({ error: 'Failed to update no-reply SMS auto-archive settings' });
   }
-});
+);
 
 router.get('/cron/auto-archive-sms', async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    const cronSecret = process.env.CRON_SECRET;
-    const authHeader = req.headers.authorization || '';
-    const matchesCronSecret = verifyCronSecretBearer(authHeader, cronSecret);
+    const matchesCronSecret = verifyCronSecret(req, process.env.CRON_SECRET);
 
     if (!matchesCronSecret) {
       const authUser = await resolveOptionalAuthUser(req);
@@ -833,7 +759,11 @@ router.get('/cron/auto-archive-sms', async (req: AuthRequest, res: Response) => 
         return res.status(401).json({ error: 'Unauthorized: Missing authentication' });
       }
       const dbUser = await resolveDbUserByAuth(authUser);
-      if (!dbUser || dbUser.status === 'suspended' || !canManageAutoArchiveRole(dbUser.role as string)) {
+      if (
+        !dbUser ||
+        String(dbUser.status || '').toLowerCase() !== 'active' ||
+        !canManageAutoArchiveRole(dbUser.role as string)
+      ) {
         return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
       }
     }
@@ -852,20 +782,10 @@ router.get('/cron/auto-archive-sms', async (req: AuthRequest, res: Response) => 
 });
 
 // ── Sophia AI Analyzer – SMS Swarm Inbox Intelligence ──────────────────
-router.get('/sms/analyzer/summary', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/analyzer/summary', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
-
+    const dbUser = req.dbUser!;
     const overview = await getSmsConversationAnalyzerOverview({ user: dbUser });
     return res.json(overview);
   } catch (err: any) {
@@ -874,19 +794,10 @@ router.get('/sms/analyzer/summary', requireAuth, async (req: AuthRequest, res: R
   }
 });
 
-router.post('/sms/analyzer/run', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sms/analyzer/run', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const rawMode = String(req.body?.mode || 'new').trim().toLowerCase();
     const mode: 'new' | 'historical' | 'selected' =
@@ -927,19 +838,10 @@ router.post('/sms/analyzer/run', requireAuth, async (req: AuthRequest, res: Resp
   }
 });
 
-router.get('/sms/analyzer/conversation/:conversationKey', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sms/analyzer/conversation/:conversationKey', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser) {
-      return res.status(403).json({ error: 'Forbidden: User account not registered' });
-    }
-    if (dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is suspended' });
-    }
+    const dbUser = req.dbUser!;
 
     const conversationKey = decodeURIComponent(String(req.params.conversationKey || '').trim());
     if (!conversationKey || conversationKey.length > 160) {
@@ -967,43 +869,34 @@ router.get('/sms/analyzer/conversation/:conversationKey', requireAuth, async (re
 // 1. User Info Endpoint
 router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    if (!db) return res.status(503).json({ error: 'Database not configured' });
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) return res.status(401).json({ error: 'Unauthorized' });
-
-    let result = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-
-    if (result.length === 0 && req.user?.email) {
-      const email = req.user.email.toLowerCase();
-      const existing = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.email, email))
-        .limit(1);
-
-      if (existing.length > 0) {
-        // Link existing user to new UID
-        await db
-          .update(schema.users)
-          .set({ uid: firebaseUid, updatedAt: new Date() })
-          .where(eq(schema.users.id, existing[0].id));
-        result = [ { ...existing[0], uid: firebaseUid } ];
-      }
+    if (!req.user?.uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
     }
-
-    if (result.length === 0) {
+    const dbUser = await resolveDbUserByAuth(req.user);
+    if (!dbUser) {
       return res.status(403).json({
         error: 'Access denied',
         details: 'Your account has not been set up. Contact your administrator for an invitation.',
         code: 'NO_INVITE',
       });
     }
+    if (String(dbUser.status || '').toLowerCase() !== 'active') {
+      return res.status(403).json({
+        error: 'Access denied',
+        details: 'Your account is not active.',
+        code: 'ACCOUNT_INACTIVE',
+      });
+    }
 
-    return res.json({ role: result[0].role, userId: result[0].id });
+    const canonicalRole = normalizeAppRole(dbUser.role) || dbUser.role;
+    return res.json({
+      role: canonicalRole,
+      rawRole: dbUser.role,
+      userId: dbUser.id,
+      organizationId: dbUser.organizationId ?? 1,
+      displayName: dbUser.displayName,
+      status: dbUser.status,
+    });
   } catch (error) {
     console.error('GET /users/me error:', error);
     return res.status(500).json({ error: 'Internal server error' });
@@ -1011,47 +904,21 @@ router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, 
 });
 
 // Team Performance endpoint with proper authentication and authorization
-router.get('/team/performance', requireAuth, async (req: AuthRequest, res: Response) => {
+router.get('/team/performance', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    // Get Firebase UID from authenticated request
-    const firebaseUid = req.user?.uid;
-    
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    
-    // Load user from Neon database using Firebase UID
-    const userResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-    
-    if (userResult.length === 0) {
-      return res.status(401).json({ error: 'Unauthorized: User not found in database' });
-    }
-    
-    const dbUser = userResult[0];
-    
-    // Normalize role to canonical form
-    const canonicalRole = normalizeAppRole(dbUser.role);
-    
-    // Check if user has AGENCY_DIRECTOR role for team access
-    if (!canonicalRole || !canAccessTeamManagement(canonicalRole)) {
-      return res.status(403).json({ 
-        error: 'Forbidden: Only Agency Director can access team management',
+    const dbUser = req.dbUser!;
+    if (!canAccessTeamManagement(dbUser.canonicalRole)) {
+      return res.status(403).json({
+        error: 'Forbidden: Only Agency Director or Sales Manager can access team management',
         requiredRole: 'AGENCY_DIRECTOR',
-        userRole: canonicalRole || dbUser.role
+        userRole: dbUser.canonicalRole,
       });
     }
-    
-    // Get period from query parameter
-    const period = req.query.period as string || 'This Month';
-    
-    // Fetch team performance data from Neon
-    const performance = await getDbTeamPerformance(period);
-    
-    return res.json({ 
+
+    const period = (req.query.period as string) || 'This Month';
+    const performance = await getDbTeamPerformance(period, dbUser.organizationId);
+
+    return res.json({
       success: true,
       performance,
       period,
@@ -1059,108 +926,87 @@ router.get('/team/performance', requireAuth, async (req: AuthRequest, res: Respo
         id: dbUser.id,
         displayName: dbUser.displayName,
         role: dbUser.role,
-        canonicalRole
-      }
+        canonicalRole: dbUser.canonicalRole,
+      },
     });
   } catch (error: any) {
     console.error('Team performance API error:', error);
-    return res.status(500).json({ 
-      error: 'Failed to fetch team performance',
-      details: error.message 
-    });
+    return res.status(500).json({ error: 'Failed to fetch team performance' });
   }
 });
 
-// 1b. Database Diagnostic
-router.get('/debug/db-diagnostic', async (req: Request, res: Response) => {
-  try {
-    const details = getDatabaseDetails();
-    const countResult = await db.select({ count: sql<number>`count(*)` }).from(schema.leads);
-    const smsDiagnostics = await getDbSmsDiagnostics().catch((e: any) => ({ error: e?.message }));
-    return res.json({
-      databaseConfigured: details.configured,
-      databaseProvider: details.provider,
-      databaseHost: details.host,
-      databaseName: details.database,
-      databaseConnection: details.configured ? 'SUCCESS' : 'FAIL',
-      leadTableExists: true, // If query didn't throw, table exists
-      totalDatabaseLeads: Number(countResult[0]?.count || 0),
-      smsDiagnostics,
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      error: 'Database diagnostic failed',
-      details: err.message
-    });
-  }
-});
-
-// Database Connection Details Endpoint
-router.get('/database/details', async (req: Request, res: Response) => {
-  try {
-    const details = getDatabaseDetails();
-    const health = await getDbSystemHealth();
-    return res.json({
-      success: true,
-      details,
-      health: health.services.cloudSqlPostgres,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-router.get('/db-details', async (req: Request, res: Response) => {
-  try {
-    const details = getDatabaseDetails();
-    const health = await getDbSystemHealth();
-    return res.json({
-      success: true,
-      details,
-      health: health.services.cloudSqlPostgres,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// 2. Leads: List & Search
-router.get('/leads', async (req: Request, res: Response) => {
-  // Optional auth — extract user if token provided, don't reject if missing
-  let callerRole = 'AGENCY_DIRECTOR';
-  let callerUid = '';
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
+// 1b. Database Diagnostic (Admin / Operations only; redacted host/credentials)
+router.get(
+  '/debug/db-diagnostic',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'OPERATIONS_ANALYST'),
+  async (req: AuthRequest, res: Response) => {
     try {
-      const { createRemoteJWKSet, jwtVerify } = await import('jose');
-      const JWKS = createRemoteJWKSet(new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'));
-      const { payload } = await jwtVerify(authHeader.split('Bearer ')[1], JWKS, {
-        issuer: `https://securetoken.google.com/${process.env.FIREBASE_PROJECT_ID || 'ai-studio-applet-webapp-cf859'}`,
-        audience: process.env.FIREBASE_PROJECT_ID || 'ai-studio-applet-webapp-cf859',
+      const dbUser = req.dbUser!;
+      const details = getDatabaseDetails();
+      const orgLeads = await getDbLeads({ organizationId: dbUser.organizationId, limit: 10000 });
+      const smsDiagnostics = await getDbSmsDiagnostics().catch(() => ({ error: 'unavailable' }));
+      return res.json({
+        databaseConfigured: details.configured,
+        databaseProvider: details.provider,
+        databaseConnection: details.configured ? 'SUCCESS' : 'FAIL',
+        leadTableExists: true,
+        totalDatabaseLeads: orgLeads.length,
+        smsDiagnostics,
       });
-      callerUid = payload.sub as string;
-      if (db && callerUid) {
-        const userRows = await db.select().from(schema.users).where(eq(schema.users.uid, callerUid)).limit(1);
-        if (userRows[0]) callerRole = userRows[0].role;
-      }
-    } catch {}
-  }
-
-  try {
-    const { search, status, niche, city, isHotTarget, limit, offset } = req.query;
-    
-    const normalizedCallerRole = normalizeAppRole(callerRole) || callerRole;
-    
-    // SDR and APPOINTMENT_SETTER see only their assigned leads
-    const restrictedRoles = ['SDR', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST'];
-    let assignedUserIdFilter: number | undefined = undefined;
-    
-    if (restrictedRoles.includes(normalizedCallerRole) && db && callerUid) {
-      const userRows = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.uid, callerUid)).limit(1);
-      if (userRows[0]) {
-        assignedUserIdFilter = userRows[0].id;
-      }
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Database diagnostic failed' });
     }
+  }
+);
+
+// Database Connection Details Endpoint (Admin / Operations only; redacted host/credentials)
+router.get(
+  '/database/details',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'OPERATIONS_ANALYST'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const details = getDatabaseDetails();
+      const health = await getDbSystemHealth();
+      return res.json({
+        success: true,
+        details: { configured: details.configured, provider: details.provider },
+        health: health.services.cloudSqlPostgres,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Failed to inspect database details' });
+    }
+  }
+);
+
+router.get(
+  '/db-details',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'OPERATIONS_ANALYST'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const details = getDatabaseDetails();
+      const health = await getDbSystemHealth();
+      return res.json({
+        success: true,
+        details: { configured: details.configured, provider: details.provider },
+        health: health.services.cloudSqlPostgres,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Failed to inspect database details' });
+    }
+  }
+);
+
+// 2. Leads: List & Search (Authenticated + Org-Scoped + Role-Scoped)
+router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const { search, status, niche, city, isHotTarget, limit, offset } = req.query;
+    const assignedUserIdFilter = isRestrictedSalesRole(dbUser.canonicalRole)
+      ? dbUser.id
+      : undefined;
 
     if (!process.env.NODE_TEST_CONTEXT) {
       await runAutoArchiveNoReplySmsIfDue().catch(() => null);
@@ -1173,19 +1019,21 @@ router.get('/leads', async (req: Request, res: Response) => {
       city: city ? String(city) : undefined,
       isHotTarget: isHotTarget === 'true',
       assignedUserId: assignedUserIdFilter,
+      organizationId: dbUser.organizationId,
       limit: limit ? Number(limit) : undefined,
       offset: offset ? Number(offset) : undefined,
     });
     return res.json({ leads, total: leads.length });
   } catch (err: any) {
     console.error('API /leads error:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to fetch leads' });
   }
 });
 
-// 3. Leads: Check Duplicates across ENTIRE database
-router.post('/leads/check-duplicate', async (req: Request, res: Response) => {
+// 3. Leads: Check Duplicates across caller's agency database
+router.post('/leads/check-duplicate', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const body = req.body || {};
     const result = await checkLeadDuplicate({
       leadId: body.leadId || body.lead_id,
@@ -1202,221 +1050,200 @@ router.post('/leads/check-duplicate', async (req: Request, res: Response) => {
       state: body.state || body.stateRegion,
       postalCode: body.postalCode || body.postal_code,
       excludeId: body.excludeId,
+      organizationId: dbUser.organizationId,
     });
     return res.json(result);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Duplicate check failed' });
   }
 });
 
-// 3b. Leads: Dry-Run Duplicate Audit Report across ENTIRE database
-router.get('/leads/duplicates/report', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+// 3b. Leads: Dry-Run Duplicate Audit Report across caller's agency
+router.get(
+  '/leads/duplicates/report',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const report = await generateDbDuplicateReport(req.dbUser!.organizationId);
+      return res.json({ success: true, report });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to generate duplicate report' });
     }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required for database duplicate audit' });
-    }
-
-    const report = await generateDbDuplicateReport();
-    return res.json({ success: true, report });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 3c. Leads: List Reversible Duplicate Cleanup Backups
-router.get('/leads/duplicates/backups', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+router.get(
+  '/leads/duplicates/backups',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      const backups = await listDbDuplicateBackups();
+      return res.json({ success: true, backups });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to list duplicate backups' });
     }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
-    }
-
-    const backups = await listDbDuplicateBackups();
-    return res.json({ success: true, backups });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 3d. Leads: Execute Transactional Backup + Consolidation + Cleanup
-router.post('/leads/duplicates/cleanup', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+router.post(
+  '/leads/duplicates/cleanup',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const { groupKeys } = req.body || {};
+      const result = await executeDbDuplicateCleanup({
+        executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+        groupKeys: Array.isArray(groupKeys) ? groupKeys : undefined,
+        organizationId: dbUser.organizationId,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to consolidate duplicate leads' });
     }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to consolidate duplicate leads' });
-    }
-
-    const { groupKeys } = req.body || {};
-    const result = await executeDbDuplicateCleanup({
-      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
-      groupKeys: Array.isArray(groupKeys) ? groupKeys : undefined,
-    });
-
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 3e. Leads: Rollback / Restore a Duplicate Cleanup Backup Batch
-router.post('/leads/duplicates/restore', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+router.post(
+  '/leads/duplicates/restore',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { batchId } = req.body || {};
+      if (!batchId || typeof batchId !== 'string') {
+        return res.status(400).json({ success: false, error: 'batchId is required' });
+      }
+      const result: any = await restoreDbDuplicateCleanup(batchId);
+      return res.status(result.status || (result.success ? 200 : 400)).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to restore duplicate cleanup batch' });
     }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to restore duplicate cleanup backups' });
-    }
-
-    const { batchId } = req.body || {};
-    if (!batchId || typeof batchId !== 'string') {
-      return res.status(400).json({ success: false, error: 'batchId is required' });
-    }
-
-    const result: any = await restoreDbDuplicateCleanup(batchId);
-    return res.status(result.status || (result.success ? 200 : 400)).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 3f. Leads: Manually Merge a Specific Duplicate Pair (with full reversible backup)
-router.post('/leads/duplicates/merge-pair', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to merge leads' });
-    }
+router.post(
+  '/leads/duplicates/merge-pair',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const primaryId = Number(req.body?.primaryId);
+      const duplicateId = Number(req.body?.duplicateId);
+      if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
+        return res.status(400).json({ success: false, error: 'Valid distinct numeric primaryId and duplicateId are required' });
+      }
 
-    const primaryId = Number(req.body?.primaryId);
-    const duplicateId = Number(req.body?.duplicateId);
-    if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
-      return res.status(400).json({ success: false, error: 'Valid distinct numeric primaryId and duplicateId are required' });
+      const result: any = await mergeDbDuplicatePair({
+        primaryId,
+        duplicateId,
+        executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+        organizationId: dbUser.organizationId,
+      });
+      return res.status(result.status || (result.success ? 200 : 400)).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to merge duplicate pair' });
     }
-
-    const result: any = await mergeDbDuplicatePair({
-      primaryId,
-      duplicateId,
-      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
-    });
-    return res.status(result.status || (result.success ? 200 : 400)).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 3g. Leads: Dismiss a Possible-Duplicate Pair as Distinct Businesses
-router.post('/leads/duplicates/dismiss-pair', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Insufficient permissions to dismiss duplicate review pairs' });
-    }
+router.post(
+  '/leads/duplicates/dismiss-pair',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const leadAId = Number(req.body?.leadAId);
+      const leadBId = Number(req.body?.leadBId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || leadAId === leadBId) {
+        return res.status(400).json({ success: false, error: 'Valid distinct numeric leadAId and leadBId are required' });
+      }
 
-    const leadAId = Number(req.body?.leadAId);
-    const leadBId = Number(req.body?.leadBId);
-    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
-    if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || leadAId === leadBId) {
-      return res.status(400).json({ success: false, error: 'Valid distinct numeric leadAId and leadBId are required' });
-    }
+      const [leadA, leadB] = await Promise.all([
+        getDbLeadById(leadAId),
+        getDbLeadById(leadBId),
+      ]);
+      if (!leadA || !leadB) {
+        return res.status(404).json({ success: false, error: 'One or both leads not found' });
+      }
+      if (!canUserAccessLead(dbUser, leadA) || !canUserAccessLead(dbUser, leadB)) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Cross-organization lead pair denied' });
+      }
 
-    const result: any = await dismissDbPossibleDuplicatePair({
-      leadAId,
-      leadBId,
-      reason,
-      dismissedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
-    });
-    return res.status(result.status || (result.success ? 200 : 400)).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+      const result: any = await dismissDbPossibleDuplicatePair({
+        leadAId,
+        leadBId,
+        reason,
+        dismissedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+      });
+      return res.status(result.status || (result.success ? 200 : 400)).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to dismiss duplicate pair' });
+    }
   }
-});
+);
 
 // 3h. Leads: Unlink Wrong Google Maps URL & Place ID from a Lead
-router.post('/leads/duplicates/unlink-maps', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: Account suspended or not found' });
-    }
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Director or Manager role required to clear Google Maps links' });
-    }
+router.post(
+  '/leads/duplicates/unlink-maps',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const leadId = Number(req.body?.leadId);
+      if (!Number.isFinite(leadId)) {
+        return res.status(400).json({ success: false, error: 'Valid numeric leadId is required' });
+      }
 
-    const leadId = Number(req.body?.leadId);
-    if (!Number.isFinite(leadId)) {
-      return res.status(400).json({ success: false, error: 'Valid numeric leadId is required' });
+      const result: any = await unlinkDbMismatchedMapsUrl({
+        leadId,
+        executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+        organizationId: dbUser.organizationId,
+      });
+      return res.status(result.status || (result.success ? 200 : 400)).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to unlink Google Maps link' });
     }
-
-    const result: any = await unlinkDbMismatchedMapsUrl({
-      leadId,
-      executedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
-    });
-    return res.status(result.status || (result.success ? 200 : 400)).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
-// 4. Leads: Batch Import (server-side dedup strictly enforced; skipDuplicateCheck bypass disallowed)
-router.post('/leads/batch-import', async (req: Request, res: Response) => {
+// 4. Leads: Batch Import (authenticated, org-scoped, server-side dedup enforced)
+router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const { rows, meta, allowPossibleRowIndices, allowPossible } = req.body || {};
     if (!Array.isArray(rows)) {
       return res.status(400).json({ error: 'rows must be an array' });
     }
-    const result = await batchImportDbLeads(rows, {
-      ...meta,
+
+    const sanitizedRows = isRestrictedSalesRole(dbUser.canonicalRole)
+      ? rows.map((r: any) => ({
+          ...(r && typeof r === 'object' ? r : {}),
+          assignedUserId: dbUser.id,
+          owner: dbUser.displayName,
+        }))
+      : rows;
+
+    const result = await batchImportDbLeads(sanitizedRows, {
       fileName: meta?.fileName || 'upload.csv',
+      importedBy: dbUser.displayName || dbUser.email,
       allowPossibleRowIndices: Array.isArray(allowPossibleRowIndices)
         ? allowPossibleRowIndices
         : meta?.allowPossibleRowIndices,
       allowPossible: Boolean(allowPossible ?? meta?.allowPossible),
+      organizationId: dbUser.organizationId,
     });
     return res.json({
       success: result.success,
@@ -1435,54 +1262,61 @@ router.post('/leads/batch-import', async (req: Request, res: Response) => {
       failures: result.failures || [],
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to import leads' });
   }
 });
 
 // 5. Leads: Get by ID
-router.get('/leads/:id', async (req: Request, res: Response) => {
+router.get('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const lead = await getDbLeadById(req.params.id);
     if (!lead) {
       return res.status(404).json({ error: 'Lead not found' });
     }
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
     return res.json({ lead });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to load lead' });
   }
 });
 
 // 6. Leads: Create (blocks duplicates with HTTP 409 Conflict + existing Serial No.)
-router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/leads', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const dbUser = req.user ? await resolveDbUserByAuth(req.user) : null;
+    const dbUser = req.dbUser!;
+    const body: any = { ...(req.body || {}) };
+    delete body.organizationId;
+    delete body.organization_id;
 
     let assignment = undefined;
-    if (dbUser) {
-      const canonicalRole = normalizeAppRole(dbUser.role);
-      const salesRoles = ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST'];
-      if (canonicalRole && salesRoles.includes(canonicalRole)) {
-        assignment = {
-          userId: dbUser.id,
-          displayName: dbUser.displayName,
-          role: dbUser.role,
-        };
-      }
+    const salesRoles = ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH_SPECIALIST'];
+    if (salesRoles.includes(dbUser.canonicalRole)) {
+      assignment = {
+        userId: dbUser.id,
+        displayName: dbUser.displayName,
+        role: dbUser.role,
+      };
     }
 
-    if (hasYelpUrlField(req.body)) {
-      const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(req.body));
+    if (hasYelpUrlField(body)) {
+      const yelpCheck = validateYelpUrl(resolveYelpUrlAlias(body));
       if (!yelpCheck.valid) {
         return res.status(400).json({
           success: false,
           error: yelpCheck.error,
         });
       }
-      req.body.yelp_url = yelpCheck.normalized ?? null;
+      body.yelp_url = yelpCheck.normalized ?? null;
     }
 
-    const allowPossibleDuplicate = req.body?.allowPossibleDuplicate === true;
-    const lead: any = await createDbLead(req.body, assignment, { allowPossibleDuplicate });
+    const allowPossibleDuplicate = body?.allowPossibleDuplicate === true;
+    const lead: any = await createDbLead(body, assignment, {
+      allowPossibleDuplicate,
+      organizationId: dbUser.organizationId,
+    });
 
     if (lead?._duplicate) {
       return res.status(409).json({
@@ -1513,18 +1347,26 @@ router.post('/leads', requireAuth, async (req: AuthRequest, res: Response) => {
     }
     return res.status(201).json({ success: true, lead });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: 'Failed to create lead' });
   }
 });
 
-// 6b. Leads: Bulk Create (strictly deduplicated against entire DB + batch)
-router.post('/leads/bulk', async (req: Request, res: Response) => {
+// 6b. Leads: Bulk Create (authenticated, org-scoped, strictly deduplicated)
+router.post('/leads/bulk', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const { leads } = req.body;
+    const dbUser = req.dbUser!;
+    const { leads } = req.body || {};
     if (!Array.isArray(leads)) {
       return res.status(400).json({ error: 'leads must be an array' });
     }
-    const result = await bulkSaveNewDbLeads(leads);
+    const sanitizedLeads = isRestrictedSalesRole(dbUser.canonicalRole)
+      ? leads.map((l: any) => ({
+          ...(l && typeof l === 'object' ? l : {}),
+          assignedUserId: dbUser.id,
+          owner: dbUser.displayName,
+        }))
+      : leads;
+    const result = await bulkSaveNewDbLeads(sanitizedLeads, dbUser.organizationId);
     return res.status(200).json({
       success: result.success,
       insertedCount: result.insertedCount,
@@ -1537,111 +1379,112 @@ router.post('/leads/bulk', async (req: Request, res: Response) => {
       leads: result.leads,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to bulk create leads' });
   }
 });
 
 // 6c. Leads: Bulk Reassign
-router.post('/leads/reassign-bulk', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const { leadIds, targetMemberId } = req.body;
-    if (!Array.isArray(leadIds) || leadIds.length === 0 || !targetMemberId) {
-      return res.status(400).json({ error: 'leadIds array and targetMemberId are required' });
-    }
-
-    const firebaseUid = req.user?.uid;
-    const userResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid!))
-      .limit(1);
-
-    const dbUser = userResult[0];
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-
-    if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Unauthorized to reassign leads' });
-    }
-
-    let assignmentUpdate: any;
-
-    if (String(targetMemberId).toUpperCase() === 'SOPHIA') {
-      assignmentUpdate = {
-        assigned_user: {
-          id: null,
-          firstName: 'Sophia',
-          role: 'AI_SALES_REP',
-        },
-      };
-    } else {
-      // Validate target user
-      const targetUserResult = await db
-        .select({ 
-          id: schema.users.id, 
-          firstName: schema.users.firstName, 
-          displayName: schema.users.displayName, 
-          role: schema.users.role 
-        })
-        .from(schema.users)
-        .where(eq(schema.users.id, Number(targetMemberId)))
-        .limit(1);
-      
-      if (targetUserResult.length === 0) {
-        return res.status(400).json({ error: 'Target user not found' });
+router.post(
+  '/leads/reassign-bulk',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const { leadIds, targetMemberId } = req.body || {};
+      if (!Array.isArray(leadIds) || leadIds.length === 0 || !targetMemberId) {
+        return res.status(400).json({ error: 'leadIds array and targetMemberId are required' });
       }
-      
-      const targetUser = targetUserResult[0];
-      const targetCanonicalRole = normalizeAppRole(targetUser.role as string) || targetUser.role;
-      
-      assignmentUpdate = {
-        assigned_user: {
-          id: targetUser.id,
-          firstName: targetUser.firstName || targetUser.displayName,
-          role: targetCanonicalRole,
-        },
-      };
-    }
 
-    for (const leadId of leadIds) {
-      await updateDbLead(leadId, assignmentUpdate);
+      // Verify every lead belongs to caller organization
+      for (const leadId of leadIds) {
+        const existingLead = await getDbLeadById(leadId);
+        if (!existingLead) {
+          return res.status(404).json({ error: `Lead not found (ID: ${leadId})` });
+        }
+        if (!canUserAccessLead(dbUser, existingLead)) {
+          return res.status(403).json({ error: 'Forbidden: Cross-organization lead reassignment denied' });
+        }
+      }
+
+      let assignmentUpdate: any;
+
+      if (String(targetMemberId).toUpperCase() === 'SOPHIA') {
+        assignmentUpdate = {
+          assigned_user: {
+            id: null,
+            firstName: 'Sophia',
+            role: 'AI_SALES_REP',
+          },
+        };
+      } else {
+        const targetUserResult = await db
+          .select({
+            id: schema.users.id,
+            firstName: schema.users.firstName,
+            displayName: schema.users.displayName,
+            role: schema.users.role,
+            organizationId: schema.users.organizationId,
+          })
+          .from(schema.users)
+          .where(eq(schema.users.id, Number(targetMemberId)))
+          .limit(1);
+
+        if (targetUserResult.length === 0) {
+          return res.status(400).json({ error: 'Target user not found' });
+        }
+
+        const targetUser = targetUserResult[0];
+        if (Number(targetUser.organizationId ?? 1) !== dbUser.organizationId) {
+          return res.status(403).json({ error: 'Forbidden: Cannot reassign leads to a user in another agency' });
+        }
+
+        const targetCanonicalRole = normalizeAppRole(targetUser.role as string) || targetUser.role;
+        assignmentUpdate = {
+          assigned_user: {
+            id: targetUser.id,
+            firstName: targetUser.firstName || targetUser.displayName,
+            role: targetCanonicalRole,
+          },
+        };
+      }
+
+      for (const leadId of leadIds) {
+        await updateDbLead(leadId, assignmentUpdate);
+      }
+
+      return res.status(200).json({ success: true });
+    } catch (err: any) {
+      console.error('Bulk reassign error:', err);
+      return res.status(500).json({ error: 'Bulk reassign failed' });
     }
-    
-    return res.status(200).json({ success: true });
-  } catch (err: any) {
-    console.error('Bulk reassign error:', err);
-    return res.status(500).json({ error: err.message });
   }
-});
+);
 
-// 7. Leads: Update - Requires authentication for ownership changes
-router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+// 7. Leads: Update - Requires active user + access check + strips privileged fields
+router.put('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    
-    // Load authenticated user
-    const [dbUser] = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-    
-    if (!dbUser) {
-      return res.status(404).json({ error: 'User not found in database' });
-    }
-    
-    const canonicalRole = normalizeAppRole(dbUser.role as string) || dbUser.role;
-    
-    // Load existing lead
+    const dbUser = req.dbUser!;
     const existingLead = await getDbLeadById(req.params.id);
     if (!existingLead) {
       return res.status(404).json({ error: `Lead not found (ID: ${req.params.id})` });
     }
-    
-    // Extract updates and handle assignment explicitly
-    const { assigned_to_id, assigned_user, ...otherUpdates } = req.body;
+    if (!canUserAccessLead(dbUser, existingLead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+
+    const {
+      assigned_to_id,
+      assigned_user,
+      organizationId: _ignoredOrgId,
+      organization_id: _ignoredOrgSnake,
+      userId: _ignoredUserId,
+      role: _ignoredRole,
+      id: _ignoredId,
+      deletedAt: _ignoredDeletedAt,
+      deleted_at: _ignoredDeletedSnake,
+      ...otherUpdates
+    } = req.body || {};
     const updates: any = { ...otherUpdates };
 
     if (hasYelpUrlField(updates)) {
@@ -1651,62 +1494,58 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
       }
       updates.yelp_url = yelpCheck.normalized ?? null;
     }
-    
-    // Handle assignment change
+
     if (assigned_to_id !== undefined || assigned_user !== undefined) {
       let targetUserId: number | null = null;
       let targetFirstName: string | null = null;
       let targetRole: string | null = null;
-      let isSophia = false;
 
-      // Handle Sophia assignment
       if (assigned_to_id === 'SOPHIA' || (assigned_user && assigned_user.firstName === 'Sophia')) {
-         isSophia = true;
-         if (!canAssignSophia(canonicalRole)) {
-           return res.status(403).json({ error: 'Unauthorized to assign leads to Sophia.' });
-         }
-         targetFirstName = 'Sophia';
-         targetRole = 'AI_SALES_REP';
+        if (!canAssignSophia(dbUser.canonicalRole)) {
+          return res.status(403).json({ error: 'Unauthorized to assign leads to Sophia.' });
+        }
+        targetFirstName = 'Sophia';
+        targetRole = 'AI_SALES_REP';
       } else {
-        // Handle human assignment
         const userId = Number(assigned_to_id || assigned_user?.id);
         if (isNaN(userId)) {
-           return res.status(400).json({ error: 'Invalid assignment target ID' });
+          return res.status(400).json({ error: 'Invalid assignment target ID' });
+        }
+        if (!['AGENCY_DIRECTOR', 'SALES_MANAGER'].includes(dbUser.canonicalRole)) {
+          return res.status(403).json({ error: 'Unauthorized to reassign leads.' });
         }
 
-        // Validate target user exists
         const [targetUser] = await db
-          .select({ 
-            id: schema.users.id, 
-            firstName: schema.users.firstName, 
-            displayName: schema.users.displayName, 
-            role: schema.users.role 
+          .select({
+            id: schema.users.id,
+            firstName: schema.users.firstName,
+            displayName: schema.users.displayName,
+            role: schema.users.role,
+            organizationId: schema.users.organizationId,
           })
           .from(schema.users)
           .where(eq(schema.users.id, userId))
           .limit(1);
-        
+
         if (!targetUser) {
           return res.status(400).json({ error: 'Target user not found' });
         }
-        
-        // Authorization check
-        if (!['AGENCY_DIRECTOR', 'SALES_MANAGER', 'Director'].includes(canonicalRole)) {
-          return res.status(403).json({ error: 'Unauthorized to reassign leads.' });
+        if (Number(targetUser.organizationId ?? 1) !== dbUser.organizationId) {
+          return res.status(403).json({ error: 'Forbidden: Cross-organization user assignment denied' });
         }
-        
+
         targetUserId = targetUser.id;
         targetFirstName = targetUser.firstName || targetUser.displayName;
         targetRole = normalizeAppRole(targetUser.role as string) || targetUser.role;
       }
-      
+
       updates.assigned_user = {
         id: targetUserId,
         firstName: targetFirstName,
         role: targetRole,
       };
     }
-    
+
     const updated = await updateDbLead(req.params.id, updates, {
       allowPossibleDuplicate: req.body?.allowPossibleDuplicate === true,
     });
@@ -1726,24 +1565,14 @@ router.put('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) =>
       });
     }
     console.error('PUT /leads/:id error:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to update lead' });
   }
 });
 
 // 8. Leads: Bulk Delete / Archive (Multi-Page Selection & Per-Record Authorization Validation)
-router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/leads/bulk-delete', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ success: false, error: 'Unauthorized: Missing user identity' });
-    }
-
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({
-        success: false,
-        error: 'Forbidden: User account is not authorized to delete leads.',
-      });
-    }
+    const dbUser = req.dbUser!;
 
     const { leadIds, pageContext } = req.body || {};
     if (!Array.isArray(leadIds) || leadIds.length === 0) {
@@ -1805,19 +1634,9 @@ router.post('/leads/bulk-delete', requireAuth, async (req: AuthRequest, res: Res
 });
 
 // 8a. Leads: Bulk Stage Update (Atomic batch update replacing N sequential PUTs)
-router.post('/leads/bulk-stage', requireAuth, async (req: AuthRequest, res: Response) => {
+router.post('/leads/bulk-stage', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ success: false, error: 'Unauthorized: Missing user identity' });
-    }
-
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({
-        success: false,
-        error: 'Forbidden: User account is not authorized to update leads.',
-      });
-    }
+    const dbUser = req.dbUser!;
 
     const { leadIds, stage, reason } = req.body || {};
     if (!Array.isArray(leadIds) || leadIds.length === 0) {
@@ -1894,16 +1713,9 @@ router.post('/leads/bulk-stage', requireAuth, async (req: AuthRequest, res: Resp
 });
 
 // 8b. Leads: Delete / Archive
-router.delete('/leads/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+router.delete('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    if (!req.user?.uid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
-    }
-    const dbUser = await resolveDbUserByAuth(req.user);
-    if (!dbUser || dbUser.status === 'suspended') {
-      return res.status(403).json({ error: 'Forbidden: User account is not authorized to delete leads.' });
-    }
-
+    const dbUser = req.dbUser!;
     const existingLead = await getDbLeadById(req.params.id);
     if (!existingLead) {
       return res.status(404).json({ error: `Lead not found (ID: ${req.params.id})` });
@@ -1916,91 +1728,126 @@ router.delete('/leads/:id', requireAuth, async (req: AuthRequest, res: Response)
     const deleted = await archiveOrDeleteDbLead(req.params.id, soft);
     return res.json({ success: true, lead: deleted });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to delete lead' });
   }
 });
 
-// 8b. Leads: DELETE ALL / TRUNCATE - Full database wipe endpoint
-// This is the ONLY way to completely clear all leads from Neon
-router.delete('/leads', requireAuth, async (req: Request, res: Response) => {
-  try {
-    const useTruncate = req.query.method === 'truncate';
-    let result;
-    
-    if (useTruncate) {
-      // TRUNCATE is faster and CASCADE deletes related records
-      result = await truncateAllLeads();
-    } else {
-      // Standard DELETE respects foreign keys but may fail if constraints exist
-      result = await deleteAllDbLeads();
+// 8b. Leads: DELETE ALL / TRUNCATE - Full database wipe endpoint (AGENCY_DIRECTOR only)
+router.delete(
+  '/leads',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const useTruncate = req.query.method === 'truncate';
+      const result = useTruncate ? await truncateAllLeads() : await deleteAllDbLeads();
+      return res.status(result.success ? 200 : 500).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: 'Failed to delete leads' });
     }
-    
-    if (result.success) {
-      return res.json(result);
-    } else {
-      return res.status(500).json(result);
-    }
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
   }
-});
+);
 
 // 9. Lead Notes: Add
-router.post('/leads/:id/notes', async (req: Request, res: Response) => {
+router.post('/leads/:id/notes', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const note = await addDbLeadNote(req.params.id, req.body);
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+    const note = await addDbLeadNote(req.params.id, {
+      ...(req.body || {}),
+      authorUserId: dbUser.id,
+      author: dbUser.displayName,
+      organizationId: dbUser.organizationId,
+    });
     return res.status(201).json({ note });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to add note' });
   }
 });
 
 // 10. Notes: Delete
-router.delete('/notes/:id', async (req: Request, res: Response) => {
+router.delete('/notes/:id', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    await deleteDbLeadNote(Number(req.params.id));
+    const noteId = Number(req.params.id);
+    if (!Number.isInteger(noteId) || noteId <= 0) {
+      return res.status(400).json({ error: 'Valid numeric note id is required' });
+    }
+    const result = await deleteDbLeadNote(noteId, req.dbUser!);
+    if (!result.success) {
+      return res.status(result.status || 403).json({ error: result.error || 'Failed to delete note' });
+    }
     return res.json({ success: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to delete note' });
   }
 });
 
 // 11. Lead Calls: Log
-router.post('/leads/:id/calls', async (req: Request, res: Response) => {
+router.post('/leads/:id/calls', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const call = await addDbLeadCall(req.params.id, req.body);
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+    const call = await addDbLeadCall(req.params.id, {
+      ...(req.body || {}),
+      organizationId: dbUser.organizationId,
+      userId: dbUser.id,
+    });
     return res.status(201).json({ call });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to log call' });
   }
 });
 
 // 12. Lead Emails: Log
-router.post('/leads/:id/emails', async (req: Request, res: Response) => {
+router.post('/leads/:id/emails', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const email = await addDbLeadEmail(req.params.id, req.body);
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+    const email = await addDbLeadEmail(req.params.id, {
+      ...(req.body || {}),
+      organizationId: dbUser.organizationId,
+    });
     return res.status(201).json({ email });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to log email' });
   }
 });
 
-// 12b. Lead: auto-advance New Lead -> Contacted after any outreach (never moves later stages)
-router.post('/leads/:id/contacted', async (req: Request, res: Response) => {
+// 12b. Lead: auto-advance New Lead -> Contacted after any outreach
+router.post('/leads/:id/contacted', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
     const result = await markDbLeadContacted(req.params.id, {
       channel: req.body?.channel,
       reason: req.body?.reason,
     });
     return res.json(result);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to update contacted status' });
   }
 });
 
 // 13. Lead SMS: Log
-router.post('/leads/:id/sms', async (req: AuthRequest, res: Response) => {
+router.post('/leads/:id/sms', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const leadParam = String(req.params.id || '').trim();
     const messageText = String(req.body?.message || '').trim();
     const mediaUrls = normalizeSmsMediaList(
@@ -2009,106 +1856,165 @@ router.post('/leads/:id/sms', async (req: AuthRequest, res: Response) => {
     if (!leadParam || (!messageText && mediaUrls.length === 0)) {
       return res.status(400).json({ error: 'Valid lead id and SMS message or media attachment are required' });
     }
-    const authUser = await resolveOptionalAuthUser(req);
-    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+
+    if (isUnlinkedLeadRef(leadParam)) {
+      if (isRestrictedSalesRole(dbUser.canonicalRole)) {
+        return res.status(403).json({ error: 'Forbidden: Restricted roles cannot post SMS to unlinked threads' });
+      }
+    } else {
+      const lead = await getDbLeadById(leadParam);
+      if (!lead) {
+        return res.status(404).json({ error: 'Lead not found' });
+      }
+      if (!canUserAccessLead(dbUser, lead)) {
+        return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+      }
+    }
+
     const sms = await addDbLeadSms(leadParam, {
-      ...req.body,
+      ...(req.body || {}),
       message: messageText,
       ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
-      user: dbUser || undefined,
+      organizationId: dbUser.organizationId,
+      user: dbUser,
     });
     return res.status(201).json({ sms });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to log SMS message' });
   }
 });
 
 // 14. Lead Tasks: Schedule
-router.post('/leads/:id/tasks', async (req: Request, res: Response) => {
+router.post('/leads/:id/tasks', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const task = await addDbLeadTask(req.params.id, req.body);
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+    const task = await addDbLeadTask(req.params.id, {
+      ...(req.body || {}),
+      organizationId: dbUser.organizationId,
+    });
     return res.status(201).json({ task });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to schedule task' });
   }
 });
 
 // 15. Convert Lead to Client (Transactional)
-router.post('/leads/:id/convert-client', async (req: Request, res: Response) => {
+router.post('/leads/:id/convert-client', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const client = await convertDbLeadToClient(req.params.id, req.body);
+    const dbUser = req.dbUser!;
+    const lead = await getDbLeadById(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    if (!canUserAccessLead(dbUser, lead)) {
+      return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+    }
+    const client = await convertDbLeadToClient(req.params.id, {
+      ...(req.body || {}),
+      organizationId: dbUser.organizationId,
+    });
     return res.status(201).json({ client });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to convert lead to client' });
   }
 });
 
 // 16. Clients: List
-router.get('/clients', async (req: Request, res: Response) => {
+router.get('/clients', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const clients = await getDbClients();
+    const clients = await getDbClients(req.dbUser!.organizationId);
     return res.json({ clients, total: clients.length });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to list clients' });
   }
 });
 
 // 17. Dashboard Metrics
-router.get('/dashboard/metrics', async (req: Request, res: Response) => {
+router.get('/dashboard/metrics', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const metrics = await getDbDashboardMetrics();
+    const dbUser = req.dbUser!;
+    const metrics = await getDbDashboardMetrics({
+      organizationId: dbUser.organizationId,
+      restrictedUserId: isRestrictedSalesRole(dbUser.canonicalRole) ? dbUser.id : undefined,
+    });
     return res.json(metrics);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to load dashboard metrics' });
   }
 });
 
 // 18. Activities Feed
-router.get('/activities', async (req: Request, res: Response) => {
+router.get('/activities', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
-    const activities = await getDbActivities(Number.isFinite(limit) ? limit : 50, leadId);
+    if (leadId) {
+      const lead = await getDbLeadById(leadId);
+      if (lead && !canUserAccessLead(dbUser, lead)) {
+        return res.status(403).json({ error: 'Forbidden: Lead is outside your authorized access.' });
+      }
+    }
+    const activities = await getDbActivities(Number.isFinite(limit) ? limit : 50, leadId, {
+      organizationId: dbUser.organizationId,
+      restrictedUserId: isRestrictedSalesRole(dbUser.canonicalRole) ? dbUser.id : undefined,
+    });
     return res.json({ activities });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to load activities' });
   }
 });
 
 // 19. Audit Logs
-router.get('/audit-logs', async (req: Request, res: Response) => {
-  try {
-    const limit = req.query.limit ? Number(req.query.limit) : 100;
-    const logs = await getDbAuditLogs(limit);
-    return res.json({ logs });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+router.get(
+  '/audit-logs',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const limit = req.query.limit ? Number(req.query.limit) : 100;
+      const logs = await getDbAuditLogs(
+        Number.isFinite(limit) ? limit : 100,
+        req.dbUser!.organizationId
+      );
+      return res.json({ logs });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Failed to load audit logs' });
+    }
   }
-});
+);
 
 // 20. Agency Settings
-router.get('/settings/agency', async (req: Request, res: Response) => {
+router.get('/settings/agency', requireActiveUser, async (_req: AuthRequest, res: Response) => {
   try {
     const settings = await getDbAgencySettings();
     return res.json({ settings });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to fetch agency settings' });
   }
 });
 
-router.put('/settings/agency', async (req: Request, res: Response) => {
-  try {
-    const updated = await updateDbAgencySettings(req.body);
-    return res.json({ settings: updated });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+router.put(
+  '/settings/agency',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const updated = await updateDbAgencySettings(req.body);
+      return res.json({ settings: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Failed to update agency settings' });
+    }
   }
-});
+);
 
-// 21. Google Sheet Fetch Proxy & Parser
-router.post('/import/google-sheet', async (req: Request, res: Response) => {
+// 21. Google Sheet Fetch Proxy & Parser (Authenticated + Strict Google Docs Host SSRF Guard)
+router.post('/import/google-sheet', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const { url, sheetId } = req.body;
+    const { url, sheetId } = req.body || {};
     if (!url && !sheetId) {
       return res.status(400).json({ error: 'Google Sheet URL or Spreadsheet ID is required' });
     }
@@ -2118,14 +2024,26 @@ router.post('/import/google-sheet', async (req: Request, res: Response) => {
 
     if (url) {
       const rawUrl = String(url).trim();
-      const match = rawUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-      if (match) {
-        id = match[1];
-      } else if (rawUrl.startsWith('http')) {
-        id = rawUrl;
-      } else {
-        id = rawUrl;
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        return res.status(400).json({ error: 'Invalid Google Sheets URL' });
       }
+      if (
+        parsedUrl.protocol !== 'https:' ||
+        parsedUrl.hostname.toLowerCase() !== 'docs.google.com' ||
+        isPrivateOrRestrictedHostname(parsedUrl.hostname)
+      ) {
+        return res.status(400).json({
+          error: 'Only HTTPS docs.google.com spreadsheet URLs are permitted',
+        });
+      }
+      const match = parsedUrl.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+      if (!match) {
+        return res.status(400).json({ error: 'URL must reference a valid Google Spreadsheet ID' });
+      }
+      id = match[1];
 
       const gidMatch = rawUrl.match(/[#&?]gid=([0-9]+)/);
       if (gidMatch) {
@@ -2133,16 +2051,27 @@ router.post('/import/google-sheet', async (req: Request, res: Response) => {
       }
     }
 
-    const exportUrl = id.startsWith('http')
-      ? id
-      : `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`;
+    if (!/^[a-zA-Z0-9-_]+$/.test(id) || !/^[0-9]+$/.test(gid)) {
+      return res.status(400).json({ error: 'Invalid Google Spreadsheet ID format' });
+    }
+
+    const exportUrl = `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`;
 
     const fetchResponse = await fetch(exportUrl, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12_000),
     });
+
+    if (fetchResponse.status >= 300 && fetchResponse.status < 400) {
+      return res.status(403).json({
+        error:
+          'Google Sheet requires login or redirected externally. Please set permissions to "Anyone with the link can view" (Viewer), or export as CSV/XLSX and upload.',
+      });
+    }
 
     if (!fetchResponse.ok) {
       return res.status(400).json({
@@ -2165,7 +2094,7 @@ router.post('/import/google-sheet', async (req: Request, res: Response) => {
 
     return res.json({ success: true, csvText: text, spreadsheetId: id });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to fetch Google Sheet' });
+    return res.status(500).json({ error: 'Failed to fetch Google Sheet' });
   }
 });
 
@@ -2174,90 +2103,75 @@ router.post('/import/google-sheet', async (req: Request, res: Response) => {
 // ==========================================
 
 // POST /api/users/invite - Create a new user invite
-router.post('/users/invite', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+router.post(
+  '/users/invite',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const inviter = req.dbUser!;
+      const { email, firstName, lastName, role } = req.body || {};
+
+      if (!email || !firstName || !role) {
+        return res.status(400).json({ error: 'Email, first name, and role are required' });
+      }
+
+      const normalizedInviteRole = normalizeAppRole(String(role));
+      if (!normalizedInviteRole) {
+        return res.status(400).json({ error: 'Invalid role provided' });
+      }
+      if (normalizedInviteRole === 'AGENCY_DIRECTOR' && inviter.canonicalRole !== 'AGENCY_DIRECTOR') {
+        return res.status(403).json({ error: 'Forbidden: Only an Agency Director can invite another Agency Director' });
+      }
+
+      const existingUser = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.email, String(email).trim().toLowerCase()))
+        .limit(1);
+
+      if (existingUser.length > 0) {
+        return res.status(409).json({ error: 'Email already exists in the system' });
+      }
+
+      const inviteToken = crypto.randomUUID();
+      const inviteExpiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
+      const displayName = `${String(firstName).trim()} ${String(lastName || '').trim()}`.trim();
+
+      const [newUser] = await db
+        .insert(schema.users)
+        .values({
+          uid: `invite_${inviteToken}`,
+          email: String(email).trim().toLowerCase(),
+          firstName: String(firstName).trim(),
+          lastName: lastName ? String(lastName).trim() : null,
+          displayName,
+          role: normalizedInviteRole,
+          status: 'invited',
+          inviteToken,
+          inviteExpiresAt,
+          organizationId: inviter.organizationId,
+        })
+        .returning();
+
+      return res.json({
+        success: true,
+        inviteLink: `/accept-invite?token=${inviteToken}`,
+        user: {
+          id: newUser.id,
+          email: newUser.email,
+          displayName: newUser.displayName,
+          role: newUser.role,
+        },
+      });
+    } catch (error: any) {
+      console.error('Invite user error:', error);
+      return res.status(500).json({ error: 'Failed to create invite' });
     }
-
-    // Verify inviter is authorized (Agency Director or Sales Manager)
-    const inviterResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-
-    if (inviterResult.length === 0) {
-      return res.status(401).json({ error: 'Unauthorized: User not found' });
-    }
-
-    const inviter = inviterResult[0];
-    const inviterRole = normalizeAppRole(inviter.role);
-    
-    if (!inviterRole || !['AGENCY_DIRECTOR', 'SALES_MANAGER'].includes(inviterRole)) {
-      return res.status(403).json({ error: 'Forbidden: Only Agency Director or Sales Manager can send invites' });
-    }
-
-    const { email, firstName, lastName, role } = req.body;
-
-    if (!email || !firstName || !role) {
-      return res.status(400).json({ error: 'Email, first name, and role are required' });
-    }
-
-    // Check if email already exists
-    const existingUser = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.email, email.toLowerCase()))
-      .limit(1);
-
-    if (existingUser.length > 0) {
-      return res.status(409).json({ error: 'Email already exists in the system' });
-    }
-
-    // Generate invite token
-    const crypto = await import('crypto');
-    const inviteToken = crypto.randomUUID();
-    const inviteExpiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000); // 72 hours
-
-    // Create displayName
-    const displayName = `${firstName} ${lastName || ''}`.trim() || firstName;
-
-    // Insert invited user
-    const [newUser] = await db
-      .insert(schema.users)
-      .values({
-        uid: `invite_${inviteToken}`, // Temporary UID for invited users
-        email: email.toLowerCase(),
-        firstName,
-        lastName: lastName || null,
-        displayName,
-        role,
-        status: 'invited',
-        inviteToken,
-        inviteExpiresAt,
-        organizationId: inviter.organizationId,
-      })
-      .returning();
-
-    return res.json({
-      success: true,
-      inviteLink: `/accept-invite?token=${inviteToken}`,
-      user: {
-        id: newUser.id,
-        email: newUser.email,
-        displayName: newUser.displayName,
-        role: newUser.role,
-      },
-    });
-  } catch (error: any) {
-    console.error('Invite user error:', error);
-    return res.status(500).json({ error: 'Failed to create invite', details: error.message });
   }
-});
+);
 
-// GET /api/users/invite/accept?token=xxx - Accept an invite
+// GET /api/users/invite/accept?token=xxx - Accept an invite (safe pre-signup metadata only)
 router.get(['/users/invite/accept', '/db/users/invite/accept'], async (req: Request, res: Response) => {
   try {
     const { token } = req.query;
@@ -2282,8 +2196,6 @@ router.get(['/users/invite/accept', '/db/users/invite/accept'], async (req: Requ
     }
 
     const user = userResult[0];
-
-    // Check if invite has expired
     if (user.inviteExpiresAt && new Date(user.inviteExpiresAt) < new Date()) {
       return res.status(410).json({ error: 'Invite token has expired' });
     }
@@ -2296,264 +2208,227 @@ router.get(['/users/invite/accept', '/db/users/invite/accept'], async (req: Requ
     });
   } catch (error: any) {
     console.error('Accept invite error:', error);
-    return res.status(500).json({ error: 'Failed to process invite', details: error.message });
+    return res.status(500).json({ error: 'Failed to process invite' });
   }
 });
 
-// POST /api/users/invite/complete - Complete invite with Firebase UID
-router.post(['/users/invite/complete', '/db/users/invite/complete'], async (req: Request, res: Response) => {
-  try {
-    const { token, firebaseUid } = req.body;
+// POST /api/users/invite/complete - Complete invite with authenticated Firebase token
+router.post(
+  ['/users/invite/complete', '/db/users/invite/complete'],
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const authUid = req.user?.uid;
+      if (!authUid) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
 
-    if (!token || !firebaseUid) {
-      return res.status(400).json({ error: 'Token and Firebase UID are required' });
-    }
+      const { token, firebaseUid } = req.body || {};
+      if (!token || typeof token !== 'string') {
+        return res.status(400).json({ error: 'Invite token is required' });
+      }
+      if (firebaseUid && firebaseUid !== authUid) {
+        return res.status(403).json({ error: 'Forbidden: Firebase UID mismatch' });
+      }
 
-    const userResult = await db
-      .select()
-      .from(schema.users)
-      .where(
-        and(
-          eq(schema.users.inviteToken, token),
-          eq(schema.users.status, 'invited')
+      const userResult = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.inviteToken, token),
+            eq(schema.users.status, 'invited')
+          )
         )
-      )
-      .limit(1);
+        .limit(1);
 
-    if (userResult.length === 0) {
-      return res.status(410).json({ error: 'Invite token is invalid or has expired' });
+      if (userResult.length === 0) {
+        return res.status(410).json({ error: 'Invite token is invalid or has expired' });
+      }
+
+      const user = userResult[0];
+      if (user.inviteExpiresAt && new Date(user.inviteExpiresAt) < new Date()) {
+        return res.status(410).json({ error: 'Invite token has expired' });
+      }
+
+      if (
+        !req.user?.email ||
+        req.user.email.trim().toLowerCase() !== String(user.email || '').trim().toLowerCase()
+      ) {
+        return res.status(403).json({ error: 'Forbidden: Signed-in email does not match this invitation' });
+      }
+
+      const [updatedUser] = await db
+        .update(schema.users)
+        .set({
+          uid: authUid,
+          status: 'active',
+          inviteToken: null,
+          inviteExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.users.id, user.id))
+        .returning();
+
+      return res.json({
+        success: true,
+        user: {
+          id: updatedUser.id,
+          email: updatedUser.email,
+          displayName: updatedUser.displayName,
+          role: updatedUser.role,
+        },
+      });
+    } catch (error: any) {
+      console.error('Complete invite error:', error);
+      return res.status(500).json({ error: 'Failed to complete invite' });
     }
-
-    const user = userResult[0];
-
-    // Check if invite has expired
-    if (user.inviteExpiresAt && new Date(user.inviteExpiresAt) < new Date()) {
-      return res.status(410).json({ error: 'Invite token has expired' });
-    }
-
-    // Update user with Firebase UID and activate
-    const [updatedUser] = await db
-      .update(schema.users)
-      .set({
-        uid: firebaseUid,
-        status: 'active',
-        inviteToken: null,
-        inviteExpiresAt: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.users.id, user.id))
-      .returning();
-
-    return res.json({
-      success: true,
-      user: {
-        id: updatedUser.id,
-        email: updatedUser.email,
-        displayName: updatedUser.displayName,
-        role: updatedUser.role,
-      },
-    });
-  } catch (error: any) {
-    console.error('Complete invite error:', error);
-    return res.status(500).json({ error: 'Failed to complete invite', details: error.message });
   }
-});
+);
 
-// GET /api/users - List all users
-router.get('/users', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+// GET /api/users - List agency users (Organization-scoped)
+router.get(
+  '/users',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const currentUser = req.dbUser!;
+      const users = await db
+        .select({
+          id: schema.users.id,
+          uid: schema.users.uid,
+          displayName: schema.users.displayName,
+          email: schema.users.email,
+          firstName: schema.users.firstName,
+          lastName: schema.users.lastName,
+          role: schema.users.role,
+          status: schema.users.status,
+          lastLoginAt: schema.users.lastLoginAt,
+          createdAt: schema.users.createdAt,
+        })
+        .from(schema.users)
+        .where(sql`COALESCE(${schema.users.organizationId}, 1) = ${currentUser.organizationId}`)
+        .orderBy(desc(schema.users.createdAt));
+
+      return res.json({ users });
+    } catch (error: any) {
+      console.error('List users error:', error);
+      return res.status(500).json({ error: 'Failed to list users' });
     }
-
-    // Get current user to verify access
-    const currentUserResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-
-    if (currentUserResult.length === 0) {
-      return res.status(401).json({ error: 'Unauthorized: User not found' });
-    }
-
-    const currentUser = currentUserResult[0];
-    const canonicalRole = normalizeAppRole(currentUser.role);
-
-    // Only Agency Director and Sales Manager can view all users
-    if (!canonicalRole || !['AGENCY_DIRECTOR', 'SALES_MANAGER'].includes(canonicalRole)) {
-      return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
-    }
-
-    const users = await db
-      .select({
-        id: schema.users.id,
-        uid: schema.users.uid,
-        displayName: schema.users.displayName,
-        email: schema.users.email,
-        firstName: schema.users.firstName,
-        lastName: schema.users.lastName,
-        role: schema.users.role,
-        status: schema.users.status,
-        lastLoginAt: schema.users.lastLoginAt,
-        createdAt: schema.users.createdAt,
-      })
-      .from(schema.users)
-      .orderBy(desc(schema.users.createdAt));
-
-    return res.json({ users });
-  } catch (error: any) {
-    console.error('List users error:', error);
-    return res.status(500).json({ error: 'Failed to list users', details: error.message });
   }
-});
+);
 
-// PUT /api/users/:id/role - Update user role
-router.put('/users/:id/role', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+// PUT /api/users/:id/role - Update user role (Director + same organization)
+router.put(
+  '/users/:id/role',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const currentUser = req.dbUser!;
+      const { id } = req.params;
+      const { role } = req.body || {};
+
+      if (!role) {
+        return res.status(400).json({ error: 'Role is required' });
+      }
+      const canonicalRole = normalizeAppRole(role);
+      if (!canonicalRole) {
+        return res.status(400).json({ error: 'Invalid role provided' });
+      }
+      if (Number(id) === currentUser.id) {
+        return res.status(400).json({ error: 'Cannot update your own role' });
+      }
+
+      const targetUserResult = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, Number(id)))
+        .limit(1);
+
+      if (targetUserResult.length === 0) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      const targetUser = targetUserResult[0];
+      if (Number(targetUser.organizationId ?? 1) !== currentUser.organizationId) {
+        return res.status(403).json({ error: 'Forbidden: Cross-organization user modification denied' });
+      }
+
+      const [updatedUser] = await db
+        .update(schema.users)
+        .set({ role: canonicalRole, updatedAt: new Date() })
+        .where(eq(schema.users.id, Number(id)))
+        .returning();
+
+      return res.json({
+        success: true,
+        user: {
+          id: updatedUser.id,
+          displayName: updatedUser.displayName,
+          email: updatedUser.email,
+          role: updatedUser.role,
+        },
+      });
+    } catch (error: any) {
+      console.error('Update role error:', error);
+      return res.status(500).json({ error: 'Failed to update role' });
     }
-
-    const { id } = req.params;
-    const { role } = req.body;
-
-    if (!role) {
-      return res.status(400).json({ error: 'Role is required' });
-    }
-
-    const canonicalRole = normalizeAppRole(role);
-    if (!canonicalRole) {
-      return res.status(400).json({ error: 'Invalid role provided' });
-    }
-
-    // Get current user
-    const currentUserResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-
-    if (currentUserResult.length === 0) {
-      return res.status(401).json({ error: 'Unauthorized: User not found' });
-    }
-
-    const currentUser = currentUserResult[0];
-    const currentUserRole = normalizeAppRole(currentUser.role);
-
-    // Only Agency Director can update roles
-    if (currentUserRole !== 'AGENCY_DIRECTOR') {
-      return res.status(403).json({ error: 'Forbidden: Only Agency Director can update roles' });
-    }
-
-    // Cannot update own role
-    if (Number(id) === currentUser.id) {
-      return res.status(400).json({ error: 'Cannot update your own role' });
-    }
-
-    // Get target user
-    const targetUserResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.id, Number(id)))
-      .limit(1);
-
-    if (targetUserResult.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const [updatedUser] = await db
-      .update(schema.users)
-      .set({ role: canonicalRole, updatedAt: new Date() })
-      .where(eq(schema.users.id, Number(id)))
-      .returning();
-
-    return res.json({
-      success: true,
-      user: {
-        id: updatedUser.id,
-        displayName: updatedUser.displayName,
-        email: updatedUser.email,
-        role: updatedUser.role,
-      },
-    });
-  } catch (error: any) {
-    console.error('Update role error:', error);
-    return res.status(500).json({ error: 'Failed to update role', details: error.message });
   }
-});
+);
 
-// PUT /api/users/:id/status - Update user status
-router.put('/users/:id/status', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    const firebaseUid = req.user?.uid;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Unauthorized: Missing user identity' });
+// PUT /api/users/:id/status - Update user status (Director + same organization)
+router.put(
+  '/users/:id/status',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const currentUser = req.dbUser!;
+      const { id } = req.params;
+      const { status } = req.body || {};
+
+      if (!status || !['active', 'suspended', 'invited'].includes(status)) {
+        return res.status(400).json({ error: 'Status must be "active", "suspended", or "invited"' });
+      }
+      if (Number(id) === currentUser.id) {
+        return res.status(400).json({ error: 'Cannot suspend yourself' });
+      }
+
+      const targetUserResult = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, Number(id)))
+        .limit(1);
+
+      if (targetUserResult.length === 0) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      const targetUser = targetUserResult[0];
+      if (Number(targetUser.organizationId ?? 1) !== currentUser.organizationId) {
+        return res.status(403).json({ error: 'Forbidden: Cross-organization user modification denied' });
+      }
+
+      const [updatedUser] = await db
+        .update(schema.users)
+        .set({ status, updatedAt: new Date() })
+        .where(eq(schema.users.id, Number(id)))
+        .returning();
+
+      return res.json({
+        success: true,
+        user: {
+          id: updatedUser.id,
+          displayName: updatedUser.displayName,
+          email: updatedUser.email,
+          status: updatedUser.status,
+        },
+      });
+    } catch (error: any) {
+      console.error('Update status error:', error);
+      return res.status(500).json({ error: 'Failed to update status' });
     }
-
-    const { id } = req.params;
-    const { status } = req.body;
-
-    if (!status || !['active', 'suspended', 'invited'].includes(status)) {
-      return res.status(400).json({ error: 'Status must be "active", "suspended", or "invited"' });
-    }
-
-    // Get current user
-    const currentUserResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.uid, firebaseUid))
-      .limit(1);
-
-    if (currentUserResult.length === 0) {
-      return res.status(401).json({ error: 'Unauthorized: User not found' });
-    }
-
-    const currentUser = currentUserResult[0];
-    const canonicalRole = normalizeAppRole(currentUser.role);
-
-    // Only Agency Director can update status
-    if (canonicalRole !== 'AGENCY_DIRECTOR') {
-      return res.status(403).json({ error: 'Forbidden: Only Agency Director can update status' });
-    }
-
-    // Cannot suspend yourself
-    if (Number(id) === currentUser.id) {
-      return res.status(400).json({ error: 'Cannot suspend yourself' });
-    }
-
-    // Get target user
-    const targetUserResult = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.id, Number(id)))
-      .limit(1);
-
-    if (targetUserResult.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const [updatedUser] = await db
-      .update(schema.users)
-      .set({ status, updatedAt: new Date() })
-      .where(eq(schema.users.id, Number(id)))
-      .returning();
-
-    return res.json({
-      success: true,
-      user: {
-        id: updatedUser.id,
-        displayName: updatedUser.displayName,
-        email: updatedUser.email,
-        status: updatedUser.status,
-      },
-    });
-  } catch (error: any) {
-    console.error('Update status error:', error);
-    return res.status(500).json({ error: 'Failed to update status', details: error.message });
   }
-});
+);
 
 export { router as databaseRoutes };

@@ -13,6 +13,7 @@ import {
 import { app } from '../server.js';
 import { getLeads, getLastLeadsFetchError, addActivity, getActivities } from '../src/services/leadService.js';
 import { saveCommunication, getCommunications } from '../src/services/communicationService.js';
+import { setupTestAuth } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -88,16 +89,18 @@ test('getDbLeads supports >5000 leads by default without silent truncation and /
   const all = await getDbLeads({});
   assert.equal(all.length, 5100);
 
+  const auth = setupTestAuth();
   const { server, baseUrl } = await startTestServer();
   try {
     const res = await fetch(`${baseUrl}/api/leads`, {
-      headers: { 'Accept-Encoding': 'gzip' },
+      headers: { 'Accept-Encoding': 'gzip', ...auth.authHeaders },
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-encoding'), 'gzip');
     const json = await res.json();
     assert.equal(json.leads.length, 5100);
   } finally {
+    auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

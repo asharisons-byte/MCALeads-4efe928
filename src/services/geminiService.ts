@@ -1,4 +1,6 @@
 import { Lead, AIEnrichmentData } from '../types';
+import { auth } from '../lib/firebase.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 export interface LeadAnalysisResponse {
   source: 'gemini' | 'deterministic_fallback' | 'fallback_on_error';
@@ -21,7 +23,7 @@ export interface LeadAnalysisResponse {
 
 export async function analyzeLeadWithAI(lead: Partial<Lead>): Promise<AIEnrichmentData> {
   try {
-    const res = await fetch('/api/ai/analyze-lead', {
+    const res = await authFetch('/api/ai/analyze-lead', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lead }),
@@ -81,7 +83,7 @@ export async function batchAnalyzeLeads(leads: Lead[]): Promise<Record<string, A
 
   try {
     console.log('[batchAnalyzeLeads] PRE-REQUEST: Sending POST to /api/ai/batch-analyze, leads count:', leads.length);
-    const res = await fetch('/api/ai/batch-analyze', {
+    const res = await authFetch('/api/ai/batch-analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(outgoingPayload),
@@ -176,7 +178,7 @@ export async function askSophia(
   activeLead?: Lead | null
 ): Promise<string> {
   try {
-    const res = await fetch('/api/ai/chat-sophia', {
+    const res = await authFetch('/api/ai/chat-sophia', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message, leadsSummary, activeLead }),
@@ -194,7 +196,7 @@ export async function askSophia(
 
 export async function fetchSophiaDailyBriefing(stats: any): Promise<any> {
   try {
-    const res = await fetch('/api/ai/daily-briefing', {
+    const res = await authFetch('/api/ai/daily-briefing', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stats }),
@@ -210,7 +212,7 @@ export async function fetchSophiaDailyBriefing(stats: any): Promise<any> {
 
 export async function fetchSophiaExecutiveInsights(summaryData: any): Promise<any> {
   try {
-    const res = await fetch('/api/ai/executive-insights', {
+    const res = await authFetch('/api/ai/executive-insights', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ summaryData }),
@@ -306,8 +308,7 @@ export async function generateSMSReply(options: {
 
   let authToken: string | null = null;
   try {
-    const { auth } = await import('../lib/firebase.js');
-    authToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    authToken = auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   } catch {
     authToken = null;
   }

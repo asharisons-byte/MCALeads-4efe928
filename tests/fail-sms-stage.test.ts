@@ -15,6 +15,7 @@ import {
 import { filterAndSortLeads } from '../src/utils/leadSelection.js';
 import { mapDbLeadRowToLead } from '../src/utils/leadMapper.js';
 import { app } from '../server.js';
+import { setupTestAuth } from './helpers/testAuthHelper.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -224,6 +225,7 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
       localStorage: (globalThis as any).localStorage,
     };
 
+    const auth = setupTestAuth();
     const { server, baseUrl } = await startTestServer();
     const prevKey = process.env.TELNYX_API_KEY;
     process.env.TELNYX_API_KEY = 'KEY_FAIL_SMS_E2E';
@@ -262,7 +264,14 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
           return jsonResponse(200, { data: [] });
         }
         if (url.startsWith('/')) {
-          return origFetch(`${baseUrl}${url}`, init);
+          const mergedHeaders = new Headers(init?.headers || {});
+          if (!mergedHeaders.has('Authorization')) {
+            mergedHeaders.set('Authorization', auth.authHeaders.Authorization);
+          }
+          return origFetch(`${baseUrl}${url}`, {
+            ...init,
+            headers: mergedHeaders,
+          });
         }
         return origFetch(input, init);
       }) as typeof fetch;
@@ -304,6 +313,7 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
         'Should dispatch lead-stage-changed Fail SMS event for invalid phone failure'
       );
     } finally {
+      auth.cleanup();
       globalThis.fetch = origFetch;
       if (prevKey === undefined) delete process.env.TELNYX_API_KEY;
       else process.env.TELNYX_API_KEY = prevKey;

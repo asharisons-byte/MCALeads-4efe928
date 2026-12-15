@@ -365,3 +365,46 @@ test('toAccessibleYelpHref routes yelp.com links through https://www.yelp.co.uk/
     'https://www.yelp.ca/biz/maple-roofing-vancouver'
   );
 });
+
+test('parseFileToRawData reads xlsx hyperlinks, empty headers, and duplicate headers via dynamic xlsx', async () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Leads');
+  ws.addRow(['Business Name', 'Yelp URL', '', 'Yelp URL']);
+  ws.addRow([
+    'Cascade Roofing',
+    { text: 'View Yelp', hyperlink: 'https://www.yelp.com/biz/cascade-roofing-portland' },
+    'Portland',
+    'https://www.yelp.com/biz/alt',
+  ]);
+  const buffer = await wb.xlsx.writeBuffer();
+  const bytes = buffer instanceof ArrayBuffer ? buffer : Uint8Array.from(buffer as any).buffer;
+
+  const prevFileReader = (globalThis as any).FileReader;
+  (globalThis as any).FileReader = class MockFileReader {
+    onload: ((e: any) => void) | null = null;
+    onerror: ((e: any) => void) | null = null;
+    readAsArrayBuffer() {
+      this.onload?.({ target: { result: bytes } });
+    }
+  };
+
+  try {
+    const { parseFileToRawData } = await import('../src/services/importService.js');
+    const parsed = await parseFileToRawData({ name: 'test-leads.xlsx', type: '' } as any);
+    assert.deepEqual(parsed.headers, [
+      'Business Name',
+      'Yelp URL',
+      'Column 3 (No Header)',
+      'Yelp URL (2)',
+    ]);
+    assert.equal(parsed.rows.length, 1);
+    assert.equal(parsed.rows[0]['Business Name'], 'Cascade Roofing');
+    assert.equal(parsed.rows[0]['Yelp URL'], 'https://www.yelp.com/biz/cascade-roofing-portland');
+    assert.equal(parsed.rows[0]['Column 3 (No Header)'], 'Portland');
+    assert.equal(parsed.rows[0]['Yelp URL (2)'], 'https://www.yelp.com/biz/alt');
+  } finally {
+    if (prevFileReader === undefined) delete (globalThis as any).FileReader;
+    else (globalThis as any).FileReader = prevFileReader;
+  }
+});
+

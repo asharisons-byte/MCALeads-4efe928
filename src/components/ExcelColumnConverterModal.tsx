@@ -18,7 +18,6 @@ import {
   Database,
   ArrowUpRight,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { Lead, PipelineStage } from '../types';
 import {
   parseTextToRawData,
@@ -180,7 +179,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
   };
 
   // Download converted leads as .xlsx file
-  const handleDownloadXlsx = () => {
+  const handleDownloadXlsx = async () => {
     if (convertedLeads.length === 0) return;
 
     const exportRows = convertedLeads.map((lead) => {
@@ -191,6 +190,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
       return row;
     });
 
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(exportRows);
     ws['!cols'] = SUITE_DATABASE_FIELDS.map((c) => ({ wch: Math.max(c.label.length + 3, 16) }));

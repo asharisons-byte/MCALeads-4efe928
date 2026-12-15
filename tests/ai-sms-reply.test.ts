@@ -9,6 +9,8 @@ import {
   buildSmsReplyPrompts,
 } from '../src/utils/aiSmsReply.js';
 import { databaseRoutes } from '../src/routes/databaseRoutes.js';
+import { __resetInMemorySmsTestState } from '../src/db/repository.js';
+import { setupTestAuth } from './helpers/testAuthHelper.js';
 
 test('AI SMS Smart Reply generation & resilience', async (t) => {
   await t.test('uses gemini-4-hydrogen with ThinkingLevel.LOW and separates systemInstruction from hostile prospect SMS', async () => {
@@ -232,6 +234,9 @@ test('AI SMS Smart Reply generation & resilience', async (t) => {
     delete process.env.AI_STUDIO_API_KEY;
     delete process.env.GEMINI_KEY;
 
+    __resetInMemorySmsTestState();
+    const auth = setupTestAuth();
+
     const app = express();
     app.use(express.json());
     app.use('/api', databaseRoutes);
@@ -243,20 +248,21 @@ test('AI SMS Smart Reply generation & resilience', async (t) => {
 
       const missingTextRes = await fetch(`${baseUrl}/api/ai/analyze-sms-reply`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
         body: JSON.stringify({}),
       });
       assert.equal(missingTextRes.status, 400);
 
       const missingKeyRes = await fetch(`${baseUrl}/api/ai/analyze-sms-reply`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
         body: JSON.stringify({ replyText: 'Hello' }),
       });
       assert.equal(missingKeyRes.status, 500);
       const missingKeyBody = await missingKeyRes.json();
       assert.match(missingKeyBody.error, /Gemini API key is not configured/i);
     } finally {
+      auth.cleanup();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       for (const [k, v] of Object.entries(savedKeys)) {

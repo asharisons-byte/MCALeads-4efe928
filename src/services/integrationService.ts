@@ -5,6 +5,7 @@
  */
 
 import { TELNYX_CONSTANTS } from '../config/telnyxConfig';
+import { authFetch } from '../lib/authHeaders';
 
 export interface IntegrationItem {
   name: string;
@@ -86,7 +87,7 @@ export interface IntegrationTestResult {
  */
 export async function fetchIntegrationsStatus(): Promise<IntegrationsStatusResponse> {
   try {
-    const res = await fetch('/api/integrations/status');
+    const res = await authFetch('/api/integrations/status');
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: Failed to load integration status`);
     }
@@ -160,7 +161,7 @@ export async function fetchIntegrationsStatus(): Promise<IntegrationsStatusRespo
  */
 export async function testIntegrationConnection(service: string): Promise<IntegrationTestResult> {
   try {
-    const res = await fetch(`/api/integrations/test/${encodeURIComponent(service)}`, {
+    const res = await authFetch(`/api/integrations/test/${encodeURIComponent(service)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -194,7 +195,7 @@ export async function fetchWebhookEvents(
     if (options.provider && options.provider !== 'ALL') params.set('provider', options.provider);
     if (options.search && options.search.trim()) params.set('search', options.search.trim());
 
-    const res = await fetch(`/api/integrations/webhooks/history?${params.toString()}`);
+    const res = await authFetch(`/api/integrations/webhooks/history?${params.toString()}`);
     if (!res.ok) return [];
     const data = await res.json();
     return data.events || [];
@@ -209,7 +210,7 @@ export async function fetchWebhookEvents(
  */
 export async function fetchAutomationRuns(): Promise<AutomationRunRecord[]> {
   try {
-    const res = await fetch('/api/integrations/n8n/runs');
+    const res = await authFetch('/api/integrations/n8n/runs');
     if (!res.ok) return [];
     const data = await res.json();
     return data.runs || [];
@@ -227,7 +228,7 @@ export async function triggerN8nWorkflow(params: {
   leadId?: string | number;
   payload?: any;
 }) {
-  const res = await fetch('/api/integrations/n8n/trigger', {
+  const res = await authFetch('/api/integrations/n8n/trigger', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -261,7 +262,7 @@ export async function simulateInboundSmsWebhook(params: {
     },
   };
 
-  const res = await fetch('/api/sms/webhook', {
+  const res = await authFetch('/api/integrations/webhooks/simulate-sms', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -298,7 +299,7 @@ export async function simulateVoiceWebhook(params: {
     },
   };
 
-  const res = await fetch('/webhooks/telnyx/voice', {
+  const res = await authFetch('/api/integrations/webhooks/simulate-voice', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

@@ -11,7 +11,7 @@ import {
 } from '../types';
 import { calculateLeadScore } from './scoringService.js';
 import { calculateMultiDimensionalScores } from './leadIntelligenceService.js';
-import { TelephonyService } from './telephonyService.js';
+import { auth } from '../lib/firebase.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
 import type {
@@ -174,8 +174,7 @@ export function getDatabaseSyncStatus() {
 // Background API helper that never throws or blocks UI execution
 async function getAuthToken(): Promise<string | null> {
   try {
-    const { auth } = await import('../lib/firebase.js');
-    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    return auth?.currentUser ? await auth.currentUser.getIdToken() : null;
   } catch {
     return null;
   }
@@ -1223,7 +1222,7 @@ export async function executeBulkAICall(
   let skipped = 0;
   
   // Base URL matching SophiaAICallModal
-  const API_BASE = import.meta.env.VITE_AI_BACKEND_URL || 'http://localhost:8000';
+  const API_BASE = import.meta.env.VITE_AI_BACKEND_URL || 'https://dial.marketingcharmagency.com';
   
   for (let i = 0; i < leadIds.length; i++) {
     const leadId = leadIds[i];
@@ -1280,10 +1279,13 @@ export async function executeBulkAICall(
       }
 
       if (!callSuccess) {
+        const callbackHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        const token = await getAuthToken();
+        if (token) callbackHeaders['Authorization'] = `Bearer ${token}`;
         // Direct Sophia AI calling persistence
         await fetch('/api/call-callback', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: callbackHeaders,
           body: JSON.stringify({
             leadId: lead.lead_id,
             leadName: lead.business_name,

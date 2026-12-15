@@ -5,10 +5,20 @@ import zlib from 'zlib';
 import { pathToFileURL } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
+import crypto from 'node:crypto';
 import { telephonyManager } from './telephony-server.js';
 import { databaseRoutes } from './src/routes/databaseRoutes.js';
 import { integrationRoutes } from './src/routes/integrationRoutes.js';
-import { resolveOptionalAuthUser, AuthRequest } from './src/middleware/auth.js';
+import {
+  resolveOptionalAuthUser,
+  verifyFirebaseToken,
+  requireActiveUser,
+  requireRoles,
+  AuthRequest,
+  ActiveDbUser,
+} from './src/middleware/auth.js';
+import { requireTelnyxWebhookSignature } from './src/utils/telnyxWebhookAuth.js';
+import { handleTelnyxVoiceWebhook } from './src/services/telnyxVoiceWebhook.js';
 import {
   initDatabaseDefaults,
   saveDbAiContent,
@@ -36,6 +46,7 @@ import {
   TELNYX_CONSTANTS,
 } from './src/config/telnyxConfig.js';
 import { sendTelnyxSmsWithAutoDiscovery } from './src/services/telnyxSmsSender.js';
+import { resolveTelnyxWebRtcCredentials } from './src/services/telnyxWebRtcCredentials.js';
 import { extractInboundMmsMediaFromWebhook } from './src/utils/smsMedia.js';
 
 dotenv.config({ override: true });
@@ -206,9 +217,20 @@ app.use(
   express.json({
     limit: '10mb',
     type: ['application/json', 'application/*+json'],
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: '2mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 app.use((req, res, next) => {
   if (req.path.includes('/sms/webhook') || req.path.includes('/webhooks/telnyx')) {
@@ -247,29 +269,74 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// SSE client registry for real-time push
-const sseClients = new Set<import('express').Response>();
+interface SseClientEntry {
+  res: import('express').Response;
+  organizationId: number;
+  userId: number;
+  role: string;
+}
 
-function notifySseClientsNewSms(leadId?: string | number) {
-  const payload = JSON.stringify({ type: 'new-sms', leadId: leadId ? String(leadId) : null });
+// SSE client registry for real-time push (scoped by tenant organization & RBAC)
+const sseClients = new Set<SseClientEntry>();
+
+function broadcastSseEvent(
+  eventPayload: Record<string, any>,
+  scope?: { organizationId?: number; assignedUserId?: number | null }
+) {
+  const payload = JSON.stringify(eventPayload);
+  const targetOrg = scope?.organizationId ?? 1;
   for (const client of sseClients) {
-    try { client.write(`data: ${payload}\n\n`); } catch { sseClients.delete(client); }
+    if (Number(client.organizationId ?? 1) !== Number(targetOrg)) continue;
+    if (isRestrictedSalesRole(client.role)) {
+      if (scope?.assignedUserId && Number(scope.assignedUserId) !== Number(client.userId)) {
+        continue;
+      }
+      if (!scope?.assignedUserId && !eventPayload.leadId) {
+        continue;
+      }
+    }
+    try {
+      client.res.write(`data: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(client);
+    }
   }
 }
 
+function notifySseClientsNewSms(
+  leadId?: string | number,
+  organizationId: number = 1,
+  assignedUserId?: number | null
+) {
+  broadcastSseEvent(
+    { type: 'new-sms', leadId: leadId ? String(leadId) : null },
+    { organizationId, assignedUserId }
+  );
+}
+
 app.get('/api/events', async (req: any, res: any) => {
-  const token = req.headers.authorization?.replace('Bearer ', '') || req.query.token;
-  if (!token) return res.status(401).end();
+  const token = String(req.headers.authorization?.replace('Bearer ', '') || req.query.token || '').trim();
+  const verifiedUser = await verifyFirebaseToken(token);
+  if (!verifiedUser?.uid) return res.status(401).end();
+  const dbUser = await resolveDbUserByAuth(verifiedUser);
+  if (!dbUser || dbUser.status !== 'active') return res.status(403).end();
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
   res.write('data: {"type":"connected"}\n\n');
-  sseClients.add(res);
+  const entry: SseClientEntry = {
+    res,
+    organizationId: dbUser.organizationId ?? 1,
+    userId: dbUser.id,
+    role: dbUser.role,
+  };
+  sseClients.add(entry);
   const heartbeat = setInterval(() => {
-    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); sseClients.delete(res); }
+    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); sseClients.delete(entry); }
   }, 20000); // ping every 20s, before Vercel's 30s timeout
-  req.on('close', () => { clearInterval(heartbeat); sseClients.delete(res); });
+  req.on('close', () => { clearInterval(heartbeat); sseClients.delete(entry); });
 });
 
 function extractTelnyxPhone(value: any): string | undefined {
@@ -425,7 +492,9 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
       });
 
       notifySseClientsNewSms(
-        stored?.leadId ?? stored?.lead_id ?? resolveSmsSyntheticLeadId(null, senderPhone)
+        stored?.leadId ?? stored?.lead_id ?? resolveSmsSyntheticLeadId(null, senderPhone),
+        stored?.organizationId ?? 1,
+        stored?.assignedUserId ?? null
       );
 
       await recordDbWebhookEvent({
@@ -475,10 +544,10 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
         const normProv = String(providerStatus || '').trim().toLowerCase();
         if (normProv.includes('fail') || normProv === 'undelivered' || normProv === 'rejected' || normProv === 'error') {
           const leadRef = updatedSms?.leadId;
-          const payload = JSON.stringify({ type: 'sms-failed', leadId: leadRef ? String(leadRef) : null });
-          for (const client of sseClients) {
-            try { client.write(`data: ${payload}\n\n`); } catch { sseClients.delete(client); }
-          }
+          broadcastSseEvent(
+            { type: 'sms-failed', leadId: leadRef ? String(leadRef) : null },
+            { organizationId: updatedSms?.organizationId ?? 1, assignedUserId: updatedSms?.assignedUserId ?? null }
+          );
         }
       }
 
@@ -517,19 +586,33 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
   }
 }
 
-// Inbound & Delivery Status SMS Webhooks (all live & legacy Telnyx aliases)
-app.post('/api/sms/webhook', handleTelnyxSmsWebhook);
-app.post('/api/webhooks/telnyx/sms', handleTelnyxSmsWebhook);
-app.post('/api/telnyx/sms/webhook', handleTelnyxSmsWebhook);
+// Inbound & Delivery Status SMS Webhooks (Ed25519 signature verified)
+app.post('/api/sms/webhook', requireTelnyxWebhookSignature, handleTelnyxSmsWebhook);
+app.post('/api/webhooks/telnyx/sms', requireTelnyxWebhookSignature, handleTelnyxSmsWebhook);
+app.post('/api/telnyx/sms/webhook', requireTelnyxWebhookSignature, handleTelnyxSmsWebhook);
 
-// Note: GET /api/sms/inbound is served by databaseRoutes with requireAuth & role visibility
+// Note: GET /api/sms/inbound is served by databaseRoutes with requireActiveUser & role visibility
+
+async function checkLeadAccessIfPersisted(dbUser: ActiveDbUser, leadRef: any): Promise<boolean> {
+  const ref =
+    typeof leadRef === 'string' || typeof leadRef === 'number'
+      ? leadRef
+      : leadRef?.id ?? leadRef?.lead_id ?? leadRef?.leadId;
+  if (!ref || isUnlinkedLeadRef(ref)) return true;
+  const dbLead = await getDbLeadById(ref).catch(() => null);
+  if (!dbLead) return true;
+  return canUserAccessLead(dbUser, dbLead);
+}
 
 // Server-side AI Lead Analysis Endpoint
-app.post('/api/ai/analyze-lead', async (req, res) => {
+app.post('/api/ai/analyze-lead', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead } = req.body;
     if (!lead) {
       return res.status(400).json({ error: 'Lead data is required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -559,12 +642,17 @@ app.post('/api/ai/analyze-lead', async (req, res) => {
 });
 
 // Server-side AI Batch Lead Analysis Endpoint
-app.post('/api/ai/batch-analyze', async (req, res) => {
+app.post('/api/ai/batch-analyze', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { leads } = req.body;
     console.log(`[API /api/ai/batch-analyze] Received batch analysis request for ${Array.isArray(leads) ? leads.length : 0} leads`);
     if (!Array.isArray(leads) || leads.length === 0) {
       return res.status(400).json({ error: 'Array of leads is required' });
+    }
+    for (const l of leads.slice(0, 30)) {
+      if (!(await checkLeadAccessIfPersisted(req.dbUser!, l))) {
+        return res.status(403).json({ error: 'Forbidden: Batch contains lead outside your access scope' });
+      }
     }
 
     console.log('[API /api/ai/batch-analyze] Tracing incoming leads array indices:');
@@ -608,11 +696,14 @@ app.post('/api/ai/batch-analyze', async (req, res) => {
 });
 
 // Server-side AI Email Generation Endpoint (Phase 2B)
-app.post('/api/ai/generate-email', async (req, res) => {
+app.post('/api/ai/generate-email', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, emailType, tone, personalizationLevel, agencyConfig } = req.body;
     if (!lead) {
       return res.status(400).json({ error: 'Lead data is required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -650,11 +741,14 @@ app.post('/api/ai/generate-email', async (req, res) => {
 });
 
 // Server-side AI SMS Generation Endpoint (Phase 2C)
-app.post('/api/ai/generate-sms', async (req, res) => {
+app.post('/api/ai/generate-sms', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, smsType, personalizationLevel, agencyConfig, conversationHistory } = req.body;
     if (!lead) {
       return res.status(400).json({ error: 'Lead data is required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -694,10 +788,13 @@ app.post('/api/ai/generate-sms', async (req, res) => {
 // Note: /api/ai/env-check and /api/ai/analyze-sms-reply are handled by databaseRoutes (mounted above)
 
 // ── Loom Video Script Generation Endpoint ────────────────────────────────────
-app.post('/api/ai/generate-loom', async (req, res) => {
+app.post('/api/ai/generate-loom', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, agencyConfig } = req.body;
     if (!lead) return res.status(400).json({ error: 'Lead data is required' });
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
 
     const orig = lead.original_data || {};
     const gaps = lead.gaps || [];
@@ -812,10 +909,13 @@ We've done this for similar businesses and the results show up within 60 days."
 });
 
 // ── Manual Call Script Endpoint ───────────────────────────────────────────────
-app.post('/api/ai/generate-call-script', async (req, res) => {
+app.post('/api/ai/generate-call-script', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, scriptType = 'loom_offer', agencyConfig } = req.body;
     if (!lead) return res.status(400).json({ error: 'Lead data is required' });
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
 
     const orig = lead.original_data || {};
     const gaps = lead.gaps || [];
@@ -924,28 +1024,37 @@ REP: "Appreciate your time — take a look whenever you get a chance and feel fr
 
 // Server-side SMS Dispatch Endpoint (Phase 2C & Phase 5C)
 // Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
-app.post('/api/sms/send', async (req: AuthRequest, res) => {
+app.post('/api/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { to, leadId, content, smsType, agencyConfig } = req.body;
     if (!to || !content) {
       return res.status(400).json({ error: 'Recipient phone number and message content are required.' });
     }
 
-    const authUser = await resolveOptionalAuthUser(req);
-    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+    const dbUser = req.dbUser!;
 
     const isUnlinkedTarget = isUnlinkedLeadRef(leadId);
-    let targetLead = leadId && !isUnlinkedTarget ? await getDbLeadById(leadId) : null;
+    let targetLead =
+      leadId && !isUnlinkedTarget
+        ? await getDbLeadById(leadId)
+        : null;
+    if (targetLead && Number(targetLead.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-organization lead access denied' });
+    }
     if (!targetLead || targetLead.deletedAt) {
-      targetLead = await findLeadByPhone(to);
+      targetLead = await findLeadByPhone(to, dbUser.organizationId);
     }
     const resolvedLeadIdentifier: string | number | null =
       targetLead?.id ?? (isUnlinkedTarget ? null : (leadId ?? null));
 
-    if (dbUser && targetLead && !canUserAccessLead(dbUser, targetLead)) {
+    if (leadId && !isUnlinkedTarget && !targetLead) {
+      return res.status(404).json({ error: 'Lead not found in your organization' });
+    }
+
+    if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
-    if (dbUser && !targetLead && isRestrictedSalesRole(dbUser.role)) {
+    if (!targetLead && isRestrictedSalesRole(dbUser.role)) {
       return res.status(403).json({ error: 'Forbidden: Restricted roles cannot message unlinked numbers' });
     }
 
@@ -987,7 +1096,8 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
             provider: 'Telnyx Messaging v2',
             externalMessageId: providerMessageId,
             sentAt: timestamp,
-            user: dbUser || undefined,
+            organizationId: dbUser.organizationId,
+            user: dbUser,
           }).catch(() => null);
           failedSynced = Boolean(persistedFail && targetLead);
           return res.status(telnyxResult.httpStatus || 422).json({
@@ -1010,7 +1120,8 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
           provider: 'Telnyx Messaging v2',
           externalMessageId: providerMessageId,
           sentAt: timestamp,
-          user: dbUser || undefined,
+          organizationId: dbUser.organizationId,
+          user: dbUser,
         }).catch(() => null);
         failedSynced = Boolean(persistedFail && targetLead);
         return res.status(502).json({
@@ -1043,7 +1154,8 @@ app.post('/api/sms/send', async (req: AuthRequest, res) => {
           externalMessageId: providerMessageId,
           sentAt: timestamp,
           deliveredAt: deliveryStatus === 'DELIVERED' ? timestamp : undefined,
-          user: dbUser || undefined,
+          organizationId: dbUser.organizationId,
+          user: dbUser,
         });
         if (persistedSms) {
           dbSynced = true;
@@ -1320,7 +1432,7 @@ function generateDeterministicCallAnalysis(lead: any, duration: number, turns: a
   };
 }
 
-app.post('/api/ai/daily-briefing', async (req, res) => {
+app.post('/api/ai/daily-briefing', requireActiveUser, async (req, res) => {
   try {
     const { stats } = req.body;
     const ai = getGemini();
@@ -1394,7 +1506,7 @@ CRITICAL RULES:
   }
 });
 
-app.post('/api/ai/executive-insights', async (req, res) => {
+app.post('/api/ai/executive-insights', requireActiveUser, async (req, res) => {
   try {
     const { summaryData } = req.body;
     const ai = getGemini();
@@ -1474,10 +1586,13 @@ Rules:
 // =======================================================
 
 // 1. Generate Personalized Sophia Call Strategy
-app.post('/api/ai/call-strategy', async (req, res) => {
+app.post('/api/ai/call-strategy', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, temperature = 0.3 } = req.body;
     if (!lead) return res.status(400).json({ error: 'Lead required' });
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
 
     const ai = getGemini();
     if (!ai) {
@@ -1572,9 +1687,12 @@ CRITICAL RULES:
 });
 
 // 2. Real-Time Conversation Turn (Sophia Voice Agent Response)
-app.post('/api/ai/call-conversation-turn', async (req, res) => {
+app.post('/api/ai/call-conversation-turn', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, systemPrompt, turns = [], userUtterance = '', temperature = 0.5 } = req.body;
+    if (lead && !(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
     const ai = getGemini();
 
     if (!ai) {
@@ -1635,9 +1753,12 @@ Return STRICT JSON:
 });
 
 // 3. Post-Call Analysis & CRM Intelligence
-app.post('/api/ai/analyze-call', async (req, res) => {
+app.post('/api/ai/analyze-call', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, duration = 0, turns = [] } = req.body;
+    if (lead && !(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
     const ai = getGemini();
 
     if (!ai) {
@@ -1716,8 +1837,11 @@ Produce strict JSON conforming to:
 // =======================================================
 // PHASE 2F: TRANSCRIPT INTELLIGENCE & AUTO-NOTES ENDPOINT
 // =======================================================
-app.post('/api/ai/process-transcript', async (req, res) => {
+app.post('/api/ai/process-transcript', requireActiveUser, async (req: AuthRequest, res) => {
   try {
+    if (req.body?.lead && !(await checkLeadAccessIfPersisted(req.dbUser!, req.body.lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
     const {
       transcript,
       transcript_turns = [],
@@ -2163,9 +2287,12 @@ Return a JSON object strictly conforming to this schema:
 }
 
 // Server-side Sophia Assistant Chat Endpoint
-app.post('/api/ai/chat-sophia', async (req, res) => {
+app.post('/api/ai/chat-sophia', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { message, leadsSummary, activeLead } = req.body;
+    if (activeLead && !(await checkLeadAccessIfPersisted(req.dbUser!, activeLead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
     const ai = getGemini();
 
     const systemInstruction = `You are Sophia, the AI Lead Intelligence & Sales Assistant for Marketing Charm Agency (MCA Lead Agency Suite).
@@ -3113,9 +3240,23 @@ function analyzeDeterministicSMSReply(replyText: string, lead?: any): any {
 // PHASE 2D: SECURE TELEPHONY & PROFESSIONAL DIALER API
 // ========================================================
 
+function assertCallSessionAccess(dbUser: ActiveDbUser, session: any): { ok: boolean; status: number; error?: string } {
+  if (!session) {
+    return { ok: false, status: 404, error: 'Call session not found' };
+  }
+  if (Number(session.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)) {
+    return { ok: false, status: 403, error: 'Forbidden: Call session belongs to another organization' };
+  }
+  if (isRestrictedSalesRole(dbUser.role) && session.createdByUid && session.createdByUid !== dbUser.uid) {
+    return { ok: false, status: 403, error: 'Forbidden: You do not have access to this call session' };
+  }
+  return { ok: true, status: 200 };
+}
+
 // Start outbound call session through Secure Telephony Service
-app.post('/api/telephony/calls/start', async (req, res) => {
+app.post('/api/telephony/calls/start', requireActiveUser, async (req: AuthRequest, res) => {
   try {
+    const dbUser = req.dbUser!;
     const {
       leadId,
       serialNo,
@@ -3135,6 +3276,11 @@ app.post('/api/telephony/calls/start', async (req, res) => {
       return res.status(400).json({ error: 'Phone number is required' });
     }
 
+    const leadRef = serialNo || leadId;
+    if (leadRef && !(await checkLeadAccessIfPersisted(dbUser, leadRef))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+
     const session = await telephonyManager.startCall({
       leadId,
       serialNo,
@@ -3148,6 +3294,8 @@ app.post('/api/telephony/calls/start', async (req, res) => {
       location,
       pipelineStage,
       research,
+      organizationId: dbUser.organizationId,
+      createdByUid: dbUser.uid,
     });
 
     res.json({ success: true, session });
@@ -3157,104 +3305,56 @@ app.post('/api/telephony/calls/start', async (req, res) => {
   }
 });
 
-// Secure endpoint to fetch temporary WebRTC credentials
-app.get('/api/telephony/webrtc/token', async (req, res) => {
-  console.log('[TOKEN-A] Token route called');
+// Secure endpoint to fetch temporary short-lived WebRTC login token (never returns SIP passwords or secrets)
+app.get('/api/telephony/webrtc/token', requireActiveUser, async (req: AuthRequest, res) => {
+  const dbUser = req.dbUser!;
+  res.set({
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Expires': '0',
+    'Vercel-CDN-Cache-Control': 'no-store',
+    'Surrogate-Control': 'no-store',
+  });
   try {
-    const sipUsername = getAuthoritativeSipUsername();
-    const sipPassword = process.env.TELNYX_WEBRTC_SIP_PASSWORD || process.env.TELNYX_SIP_PASSWORD;
-    const callerNumber = getAuthoritativeFromNumber();
-    const connectionId = getAuthoritativeConnectionId();
-    let loginToken = getAuthoritativeWebRtcToken();
+    const resolved = await resolveTelnyxWebRtcCredentials({
+      apiKey: process.env.TELNYX_API_KEY,
+      preferredConnectionId: getAuthoritativeConnectionId(),
+      preferredSipUsername: getAuthoritativeSipUsername(),
+      callerNumber: getAuthoritativeFromNumber(),
+      explicitLoginToken: getAuthoritativeWebRtcToken(),
+      userUid: dbUser.uid,
+    });
 
-    // If login_token is not configured directly but TELNYX_API_KEY is present, attempt dynamic generation
-    if (!loginToken && process.env.TELNYX_API_KEY) {
-      try {
-        const credRes = await fetch('https://api.telnyx.com/v2/telephony_credentials', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${process.env.TELNYX_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            connection_id: connectionId,
-            expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          }),
-        });
-        if (credRes.ok) {
-          const credData: any = await credRes.json();
-          const credId = credData.data?.id;
-          if (credId) {
-            const tokenRes = await fetch(`https://api.telnyx.com/v2/telephony_credentials/${credId}/token`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${process.env.TELNYX_API_KEY}`,
-                'Content-Type': 'application/json',
-              },
-            });
-            if (tokenRes.ok) {
-              const tokenText = await tokenRes.text();
-              loginToken = tokenText.replace(/^"|"$/g, '').trim();
-              console.log('[TOKEN] Dynamically generated Telnyx WebRTC login_token for connection:', connectionId);
-            } else {
-              console.warn(`[TOKEN] Telephony credential token fetch failed (${tokenRes.status})`);
-            }
-          }
-        } else {
-          const errBody = await credRes.text().catch(() => '');
-          console.warn(`[TOKEN] Telephony credential creation failed (HTTP ${credRes.status}) for connection ${connectionId}: ${errBody.slice(0, 150)}`);
-          if (credRes.status === 422 || credRes.status === 404 || credRes.status === 401) {
-            console.warn(`[TOKEN-DIAGNOSTIC] Note: TELNYX_API_KEY does not have access to connection ${connectionId}. Verify the API key in environment belongs to the Telnyx account containing connection ${connectionId}.`);
-          }
-        }
-      } catch (genErr: any) {
-        console.warn('[TOKEN] Dynamic login_token generation skipped/failed, using SIP credentials:', genErr.message);
-      }
-    }
-
-    const authMethod = loginToken ? 'login_token' : (sipPassword ? 'sip_credentials' : 'none');
-    console.log('[TOKEN-B] SIP_USERNAME:', sipUsername, 'AUTH_METHOD:', authMethod);
-    console.log('[TOKEN-C] SIP_PASSWORD present:', !!sipPassword, 'LOGIN_TOKEN present:', !!loginToken);
-
-    if (!sipPassword && !loginToken) {
-      console.error('[TOKEN] Missing SIP credentials and WebRTC login token in environment');
-      return res.status(500).json({
-        error: 'WebRTC credentials not configured',
-        details: 'TELNYX_WEBRTC_SIP_PASSWORD, TELNYX_SIP_PASSWORD, or TELNYX_WEBRTC_TOKEN is required',
+    if (!resolved.ok || !resolved.loginToken) {
+      console.error(`[TOKEN] WebRTC credential generation unavailable for userId=${dbUser.id} uid=${dbUser.uid}`);
+      return res.status(503).json({
+        error: 'WebRTC credentials unavailable',
       });
     }
 
-    console.log('[TOKEN] Serving credentials for account:', sipUsername, 'on connection:', connectionId, 'using method:', authMethod);
-
-    res.set({
-      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-      'Pragma': 'no-cache',
-      'Expires': '0',
-      'Vercel-CDN-Cache-Control': 'no-store',
-      'Surrogate-Control': 'no-store',
-    });
+    console.log(
+      `[TOKEN] Serving temporary WebRTC token userId=${dbUser.id} uid=${dbUser.uid} org=${dbUser.organizationId} conn=${resolved.connectionId} method=${resolved.authMethod}`
+    );
 
     res.json({
-      auth_method: authMethod,
-      login_token: loginToken || undefined,
-      sip_username: sipUsername,
-      sip_password: sipPassword || undefined,
-      caller_number: callerNumber,
-      connection_id: connectionId,
-      token_available: Boolean(loginToken),
+      auth_method: resolved.authMethod,
+      login_token: resolved.loginToken,
+      sip_username: resolved.sipUsername,
+      caller_number: resolved.callerNumber,
+      connection_id: resolved.connectionId,
+      token_available: true,
+      auto_resolved: resolved.autoResolved,
     });
-
   } catch (error: any) {
-    console.error('[TOKEN] Unexpected error:', error);
+    console.error(`[TOKEN] Unexpected error for userId=${dbUser.id}:`, error?.message || error);
     res.status(500).json({
       error: 'Failed to fetch WebRTC credentials',
-      details: error.message,
     });
   }
 });
 
 // Dedicated Telnyx Integration Health & Diagnostic Endpoint
-app.get('/api/telnyx/health', (req, res) => {
+app.get('/api/telnyx/health', requireActiveUser, (req, res) => {
   try {
     const fromNumber = getAuthoritativeFromNumber();
     const connectionId = getAuthoritativeConnectionId();
@@ -3262,9 +3362,9 @@ app.get('/api/telnyx/health', (req, res) => {
     const messagingProfileId = getAuthoritativeMessagingProfileId();
     const voiceApiAppId = getAuthoritativeVoiceApiAppId();
     const hasApiKey = Boolean(process.env.TELNYX_API_KEY);
-    const hasSipPassword = Boolean(process.env.TELNYX_WEBRTC_SIP_PASSWORD || process.env.TELNYX_SIP_PASSWORD);
+    const hasWebRtcToken = Boolean(process.env.TELNYX_WEBRTC_TOKEN);
 
-    const isFullyConfigured = hasApiKey && hasSipPassword;
+    const isFullyConfigured = hasApiKey || hasWebRtcToken;
 
     res.json({
       status: isFullyConfigured ? 'healthy' : 'partially_configured',
@@ -3281,27 +3381,33 @@ app.get('/api/telnyx/health', (req, res) => {
       },
       credentials: {
         apiKeyConfigured: hasApiKey,
-        sipPasswordConfigured: hasSipPassword,
+        webrtcTokenConfigured: hasApiKey || hasWebRtcToken,
       },
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Health check failed' });
   }
 });
 
 // Dedicated Voice API outbound call trigger or diagnostic route
-app.post('/api/telnyx/voice/calls', async (req, res) => {
+app.post('/api/telnyx/voice/calls', requireActiveUser, async (req: AuthRequest, res) => {
   try {
+    const dbUser = req.dbUser!;
     const { to, leadId } = req.body;
     if (!to) {
       return res.status(400).json({ error: 'Destination number "to" is required' });
+    }
+    if (leadId && !(await checkLeadAccessIfPersisted(dbUser, leadId))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const session = await telephonyManager.startCall({
       leadId,
       phoneNumber: to,
       callType: 'Outbound Call',
+      organizationId: dbUser.organizationId,
+      createdByUid: dbUser.uid,
     });
 
     res.json({
@@ -3314,30 +3420,43 @@ app.post('/api/telnyx/voice/calls', async (req, res) => {
       status: session.status,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Failed to initiate voice call' });
   }
 });
 
 // Dedicated SMS send endpoint (mirrors /api/sms/send using authoritative Telnyx credentials)
-app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
+app.post('/api/telnyx/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { to, content, leadId } = req.body;
     if (!to || !content) {
       return res.status(400).json({ error: 'Parameters "to" and "content" are required' });
     }
 
-    const authUser = await resolveOptionalAuthUser(req);
-    const dbUser = authUser ? await resolveDbUserByAuth(authUser) : null;
+    const dbUser = req.dbUser!;
 
-    let targetLead = leadId ? await getDbLeadById(leadId) : null;
+    const isUnlinkedTarget = isUnlinkedLeadRef(leadId);
+    let targetLead =
+      leadId && !isUnlinkedTarget
+        ? await getDbLeadById(leadId)
+        : null;
+    if (targetLead && Number(targetLead.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-organization lead access denied' });
+    }
     if (!targetLead || targetLead.deletedAt) {
-      targetLead = await findLeadByPhone(to);
+      targetLead = await findLeadByPhone(to, dbUser.organizationId);
     }
     const resolvedLeadIdentifier: string | number | null =
-      targetLead?.id ?? leadId ?? null;
+      targetLead?.id ?? (isUnlinkedTarget ? null : (leadId ?? null));
 
-    if (dbUser && targetLead && !canUserAccessLead(dbUser, targetLead)) {
+    if (leadId && !isUnlinkedTarget && !targetLead) {
+      return res.status(404).json({ error: 'Lead not found in your organization' });
+    }
+
+    if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+    if (!targetLead && isRestrictedSalesRole(dbUser.role)) {
+      return res.status(403).json({ error: 'Forbidden: Restricted roles cannot message unlinked numbers' });
     }
 
     const apiKey = process.env.TELNYX_API_KEY;
@@ -3378,7 +3497,8 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
             provider: 'Telnyx Messaging v2',
             externalMessageId: telnyxResult.providerMessageId,
             sentAt: nowIso,
-            user: dbUser || undefined,
+            organizationId: dbUser.organizationId,
+            user: dbUser,
           });
           if (persistedSms) {
             dbSynced = true;
@@ -3415,7 +3535,8 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
           provider: 'Telnyx Messaging v2',
           externalMessageId: `msg_telnyx_fail_${Date.now()}`,
           sentAt: nowIso,
-          user: dbUser || undefined,
+          organizationId: dbUser.organizationId,
+          user: dbUser,
         }).catch(() => null);
         failedSynced = Boolean(persistedFail);
       }
@@ -3432,29 +3553,29 @@ app.post('/api/telnyx/sms/send', async (req: AuthRequest, res) => {
   }
 });
 
-// Webhook Aliases for Telnyx Call Control and SMS
-app.post('/webhooks/telnyx/sms', handleTelnyxSmsWebhook);
+// Webhook Aliases for Telnyx Call Control and SMS (Ed25519 signature verified)
+app.post('/webhooks/telnyx/sms', requireTelnyxWebhookSignature, handleTelnyxSmsWebhook);
 
-app.post(['/webhooks/telnyx/voice', '/api/webhooks/telnyx/voice'], (req, res) => {
-  res.status(200).json({ success: true, received: true });
-});
+app.post(['/webhooks/telnyx/voice', '/api/webhooks/telnyx/voice'], requireTelnyxWebhookSignature, handleTelnyxVoiceWebhook);
 
 // Real-time call status endpoint
-app.get('/api/telephony/calls/:id/status', (req, res) => {
+app.get('/api/telephony/calls/:id/status', requireActiveUser, (req: AuthRequest, res) => {
   try {
-    const session = telephonyManager.getCallSession(req.params.id);
-    if (!session) {
-      return res.status(404).json({ error: 'Call session not found' });
-    }
-    res.json({ success: true, session });
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
+    res.json({ success: true, session: existing });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve call status' });
   }
 });
 
 // End call session
-app.post('/api/telephony/calls/:id/end', async (req, res) => {
+app.post('/api/telephony/calls/:id/end', requireActiveUser, async (req: AuthRequest, res) => {
   try {
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
     const { duration, outcome, notes } = req.body;
     const session = await telephonyManager.endCall(req.params.id, { duration, outcome, notes });
     if (!session) {
@@ -3467,8 +3588,11 @@ app.post('/api/telephony/calls/:id/end', async (req, res) => {
 });
 
 // Toggle mute state
-app.post('/api/telephony/calls/:id/mute', (req, res) => {
+app.post('/api/telephony/calls/:id/mute', requireActiveUser, (req: AuthRequest, res) => {
   try {
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
     const { muted } = req.body;
     const session = telephonyManager.toggleMute(req.params.id, muted);
     res.json({ success: true, session });
@@ -3478,8 +3602,11 @@ app.post('/api/telephony/calls/:id/mute', (req, res) => {
 });
 
 // Toggle hold state
-app.post('/api/telephony/calls/:id/hold', (req, res) => {
+app.post('/api/telephony/calls/:id/hold', requireActiveUser, (req: AuthRequest, res) => {
   try {
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
     const { onHold } = req.body;
     const session = telephonyManager.toggleHold(req.params.id, onHold);
     res.json({ success: true, session });
@@ -3489,8 +3616,11 @@ app.post('/api/telephony/calls/:id/hold', (req, res) => {
 });
 
 // Save live call notes
-app.post('/api/telephony/calls/:id/notes', (req, res) => {
+app.post('/api/telephony/calls/:id/notes', requireActiveUser, (req: AuthRequest, res) => {
   try {
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
     const { notes } = req.body;
     const session = telephonyManager.saveNotes(req.params.id, notes || '');
     res.json({ success: true, session });
@@ -3500,8 +3630,11 @@ app.post('/api/telephony/calls/:id/notes', (req, res) => {
 });
 
 // Set call outcome
-app.post('/api/telephony/calls/:id/outcome', (req, res) => {
+app.post('/api/telephony/calls/:id/outcome', requireActiveUser, (req: AuthRequest, res) => {
   try {
+    const existing = telephonyManager.getCallSession(req.params.id);
+    const guard = assertCallSessionAccess(req.dbUser!, existing);
+    if (!guard.ok) return res.status(guard.status).json({ error: guard.error });
     const { outcome, notes } = req.body;
     const session = telephonyManager.setOutcome(req.params.id, outcome, notes);
     res.json({ success: true, session });
@@ -3510,10 +3643,14 @@ app.post('/api/telephony/calls/:id/outcome', (req, res) => {
   }
 });
 
-// Get global call history from server
-app.get('/api/telephony/calls/history', (req, res) => {
+// Get call history from server (scoped by organization & role)
+app.get('/api/telephony/calls/history', requireActiveUser, (req: AuthRequest, res) => {
   try {
-    const history = telephonyManager.getHistory();
+    const dbUser = req.dbUser!;
+    const history = telephonyManager.getHistory(
+      dbUser.organizationId,
+      isRestrictedSalesRole(dbUser.role) ? dbUser.uid : undefined
+    );
     res.json({ success: true, history });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve call history' });
@@ -3521,11 +3658,14 @@ app.get('/api/telephony/calls/history', (req, res) => {
 });
 
 // Generate tailored Call Script (6-part) using Gemini with deterministic fallback
-app.post('/api/telephony/script/generate', async (req, res) => {
+app.post('/api/telephony/script/generate', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead } = req.body;
     if (!lead) {
       return res.status(400).json({ error: 'Lead is required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -3584,10 +3724,13 @@ Return STRICT valid JSON in this structure:
 });
 
 // Generate Sophia talking points
-app.post('/api/telephony/script/talking-points', (req, res) => {
+app.post('/api/telephony/script/talking-points', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead } = req.body;
     if (!lead) return res.status(400).json({ error: 'Lead required' });
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
     const points = generateDeterministicTalkingPoints(lead);
     res.json({ success: true, talkingPoints: points });
   } catch (e: any) {
@@ -3596,7 +3739,11 @@ app.post('/api/telephony/script/talking-points', (req, res) => {
 });
 
 // Sophia Executive Assistant Q&A for Agency Owner
-app.post('/api/command-center/ask-sophia', async (req, res) => {
+app.post(
+  '/api/command-center/ask-sophia',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req, res) => {
   try {
     const { question, context } = req.body;
     if (!question) {
@@ -3646,7 +3793,11 @@ INSTRUCTIONS:
 });
 
 // Sophia Executive Briefing Generator (Daily, Weekly, Monthly)
-app.post('/api/command-center/briefing', async (req, res) => {
+app.post(
+  '/api/command-center/briefing',
+  requireActiveUser,
+  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  async (req, res) => {
   try {
     const { type, metrics } = req.body;
     const ai = getGemini();
@@ -3775,10 +3926,13 @@ function generateDeterministicTalkingPoints(lead: any) {
 // PHASE 3B: ADVANCED LEAD INTELLIGENCE & AI SCORING ENDPOINTS
 // =======================================================
 
-app.post('/api/ai/lead-intelligence', async (req, res) => {
+app.post('/api/ai/lead-intelligence', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, currentIntelligence } = req.body;
     if (!lead) return res.status(400).json({ error: 'Lead data required' });
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
 
     const ai = getGemini();
     if (!ai) {
@@ -3904,11 +4058,14 @@ Return a STRICT valid JSON object with the following schema:
 // ==========================================
 // PHASE 3C: AI DIGITAL AUDIT GENERATION
 // ==========================================
-app.post('/api/audit/generate', async (req, res) => {
+app.post('/api/audit/generate', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, scorecard, findings, customNotes, version = 1 } = req.body;
     if (!lead || !lead.business_name) {
       return res.status(400).json({ error: 'Lead data with business_name required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -3996,11 +4153,14 @@ Return a JSON object conforming strictly to this structure:
 // ==========================================
 // PHASE 3C: AI PROPOSAL GENERATION
 // ==========================================
-app.post('/api/proposal/generate', async (req, res) => {
+app.post('/api/proposal/generate', requireActiveUser, async (req: AuthRequest, res) => {
   try {
     const { lead, audit, services, pricing, version = 1 } = req.body;
     if (!lead || !lead.business_name) {
       return res.status(400).json({ error: 'Lead data with business_name required' });
+    }
+    if (!(await checkLeadAccessIfPersisted(req.dbUser!, lead))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
 
     const ai = getGemini();
@@ -4127,7 +4287,7 @@ const aiWorkforceRuntimeStats = {
   failuresCount: 0,
 };
 
-app.get('/api/ai-workforce/stats', (req, res) => {
+app.get('/api/ai-workforce/stats', requireActiveUser, (req, res) => {
   res.json({
     stats: aiWorkforceRuntimeStats,
     status: 'healthy',
@@ -4135,7 +4295,7 @@ app.get('/api/ai-workforce/stats', (req, res) => {
   });
 });
 
-app.get('/api/ai-workforce/model-config', (req, res) => {
+app.get('/api/ai-workforce/model-config', requireActiveUser, (req, res) => {
   res.json({
     provider: 'Google Gemini',
     defaultModel: 'gemini-3.8-flash',
@@ -4150,8 +4310,13 @@ app.get('/api/ai-workforce/model-config', (req, res) => {
   });
 });
 
-app.post('/api/ai-workforce/agent-task', async (req, res) => {
+app.post('/api/ai-workforce/agent-task', requireActiveUser, async (req: AuthRequest, res) => {
   try {
+    if (req.body?.entity?.type === 'lead' && req.body?.entity?.data) {
+      if (!(await checkLeadAccessIfPersisted(req.dbUser!, req.body.entity.data))) {
+        return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+      }
+    }
     const {
       agentId,
       taskType,
@@ -4281,7 +4446,7 @@ Output JSON schema:
 // ==========================================================
 // PHASE 4B: CLIENT PORTAL CLIENT-SAFE SOPHIA EXPLANATION API
 // ==========================================================
-app.post('/api/client-portal/sophia-explain', async (req, res) => {
+app.post('/api/client-portal/sophia-explain', requireActiveUser, async (req, res) => {
   try {
     const {
       business_name,
@@ -4372,8 +4537,13 @@ const AI_OUTCOME_LABELS: Record<string, string> = {
 };
 
 function checkAgentSecret(req: express.Request): boolean {
-  const secret = req.headers['x-mca-secret'];
-  return !process.env.WEBAPP_SECRET || secret === process.env.WEBAPP_SECRET;
+  const expected = process.env.WEBAPP_SECRET;
+  const rawProvided = req.headers['x-mca-secret'];
+  const provided = Array.isArray(rawProvided) ? rawProvided[0] : rawProvided;
+  if (!expected || !provided) return false;
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(String(provided), 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
 }
 
 function stableRecordingUrl(callControlId: string, fallback: string): string {
@@ -4382,13 +4552,13 @@ function stableRecordingUrl(callControlId: string, fallback: string): string {
   return base && callControlId ? `${base.replace(/\/$/, '')}/api/call/${encodeURIComponent(callControlId)}/recording?redirect=1` : fallback;
 }
 
-async function saveAiCall(body: any) {
+async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
   const {
     leadId, serialNo, leadName, leadPhone, callControlId, turns = [], outcome = 'unclear', outcomeCategory = '',
     evidence = '', auditStatus = '', capturedEmail = '', capturedPhone = '', callbackWhen = '',
     duration = 0, answered, endedAt, agentName = 'Sophia', callObjective = '', primaryCTA = '',
   } = body;
-  console.log('[saveAiCall] Full payload:', JSON.stringify(body));
+  console.log('[saveAiCall] Processing call callback | leadId:', leadId || null, '| serialNo:', serialNo || null, '| cid:', callControlId || null);
   
   if ((!leadId && !serialNo) || !leadPhone) {
     return { http: 400, body: { error: 'leadId/serialNo and leadPhone are required' } };
@@ -4406,9 +4576,10 @@ async function saveAiCall(body: any) {
   if (serialNo) {
     const serialParsed = parseInt(String(serialNo), 10);
     if (!isNaN(serialParsed)) {
-      const serialRows: any[] = await db.execute(sqlExpr`SELECT id FROM leads WHERE id = ${serialParsed} LIMIT 1`);
+      const serialRes = await db.execute(sqlExpr`SELECT id FROM leads WHERE id = ${serialParsed} LIMIT 1`);
+      const serialRows = (serialRes.rows ?? []) as Array<{ id: number }>;
       if (serialRows.length > 0) {
-        numericLeadId = serialRows[0].id;
+        numericLeadId = Number(serialRows[0].id);
         console.log(`[saveAiCall] Matched via serialNo: ${serialNo} -> id: ${numericLeadId}`);
       }
     }
@@ -4418,7 +4589,7 @@ async function saveAiCall(body: any) {
   if (!numericLeadId && leadId) {
     try {
       const cleanLeadId = String(leadId).replace(/^MCA-/, '');
-      const leadRows: any[] = await db.execute(sqlExpr`
+      const leadRes = await db.execute(sqlExpr`
         SELECT id FROM leads 
         WHERE lead_id = ${String(leadId)} 
         OR lead_id = ${cleanLeadId}
@@ -4427,8 +4598,9 @@ async function saveAiCall(body: any) {
         OR business_name ILIKE ${String(leadId)} 
         LIMIT 1
       `);
+      const leadRows = (leadRes.rows ?? []) as Array<{ id: number }>;
       console.log(`[saveAiCall] Database lookup for leadId "${leadId}" (clean: ${cleanLeadId}) returned:`, JSON.stringify(leadRows));
-      if (leadRows.length > 0) numericLeadId = leadRows[0].id;
+      if (leadRows.length > 0) numericLeadId = Number(leadRows[0].id);
     } catch (err) {
       console.error(`[saveAiCall] Database query error for leadId "${leadId}":`, err);
     }
@@ -4437,9 +4609,10 @@ async function saveAiCall(body: any) {
   // 3. Fallback to Phone
   if (!numericLeadId && leadPhone) {
     try {
-      const phoneRows: any[] = await db.execute(sqlExpr`SELECT id FROM leads WHERE phone = ${leadPhone} OR phone_e164 = ${leadPhone} LIMIT 1`);
+      const phoneRes = await db.execute(sqlExpr`SELECT id FROM leads WHERE phone = ${leadPhone} OR phone_e164 = ${leadPhone} LIMIT 1`);
+      const phoneRows = (phoneRes.rows ?? []) as Array<{ id: number }>;
       console.log(`[saveAiCall] Fallback phone lookup for "${leadPhone}" returned:`, JSON.stringify(phoneRows));
-      if (phoneRows.length > 0) numericLeadId = phoneRows[0].id;
+      if (phoneRows.length > 0) numericLeadId = Number(phoneRows[0].id);
     } catch (e) {
       console.error('[saveAiCall] Fallback phone lookup failed:', e);
     }
@@ -4448,15 +4621,23 @@ async function saveAiCall(body: any) {
   // 4. Fallback to Business Name
   if (!numericLeadId && leadName) {
     try {
-      const nameRows: any[] = await db.execute(sqlExpr`SELECT id FROM leads WHERE business_name ILIKE ${leadName} LIMIT 1`);
+      const nameRes = await db.execute(sqlExpr`SELECT id FROM leads WHERE business_name ILIKE ${leadName} LIMIT 1`);
+      const nameRows = (nameRes.rows ?? []) as Array<{ id: number }>;
       console.log(`[saveAiCall] Fallback name lookup for "${leadName}" returned:`, JSON.stringify(nameRows));
-      if (nameRows.length > 0) numericLeadId = nameRows[0].id;
+      if (nameRows.length > 0) numericLeadId = Number(nameRows[0].id);
     } catch (e) {
       console.error('[saveAiCall] Fallback name lookup failed:', e);
     }
   }
 
   if (!numericLeadId) return { http: 200, body: { status: 'skipped', reason: 'lead-not-found' } };
+
+  if (callerUser) {
+    const matchedLead = await getDbLeadById(numericLeadId).catch(() => null);
+    if (!matchedLead || !canUserAccessLead(callerUser, matchedLead)) {
+      return { http: 403, body: { error: 'Forbidden: You do not have access to this lead' } };
+    }
+  }
 
   const t = (turns as Array<{ role: string; content: string }>);
   const fullTranscript = t.map(x => `${x.role === 'assistant' ? agentName : 'Prospect'}: ${x.content}`).join('\n');
@@ -4564,9 +4745,9 @@ async function saveAiCall(body: any) {
       });
       
       // Automatic pipeline advancement: New Lead -> Contacted
-      const leadResult = await db.select({ stage: schema.leads.pipelineStage }).from(schema.leads).where(eq(schema.leads.id, numericLeadId));
+      const leadResult = await db.select({ stage: schema.leads.leadStatus }).from(schema.leads).where(eq(schema.leads.id, numericLeadId));
       if (leadResult.length > 0 && leadResult[0].stage === 'New Lead') {
-        await db.execute(sqlExpr`UPDATE leads SET pipeline_stage = 'Contacted' WHERE id = ${numericLeadId}`);
+        await db.update(schema.leads).set({ leadStatus: 'Contacted', updatedAt: new Date() }).where(eq(schema.leads.id, numericLeadId));
         await db.insert(schema.activities).values({
           leadId: numericLeadId,
           activityType: 'pipeline_stage_changed',
@@ -4610,26 +4791,42 @@ async function saveAiCall(body: any) {
   return { http: 200, body: { status: 'saved', callId: callRow?.id, transcriptTurns: t.length, leadId: numericLeadId } };
 }
 
-// GET /api/calls — returns call history for the CallsView page
-app.get('/api/calls', async (req: express.Request, res: express.Response) => {
+// GET /api/calls — returns tenant- and RBAC-scoped call history for the CallsView page
+app.get('/api/calls', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
   try {
+    const dbUser = req.dbUser!;
     const { db } = await import('./src/db/index.js');
     const { schema } = await import('./src/db/index.js');
     if (!db) return res.json({ calls: [] });
 
-    const { desc } = await import('drizzle-orm');
+    const { desc, eq, and, sql: sqlExpr } = await import('drizzle-orm');
+
+    const filters = [
+      sqlExpr`COALESCE(${schema.leads.organizationId}, 1) = ${dbUser.organizationId ?? 1}`,
+      sqlExpr`${schema.leads.deletedAt} IS NULL`,
+    ];
+    if (isRestrictedSalesRole(dbUser.role)) {
+      filters.push(eq(schema.leads.assignedUserId, dbUser.id));
+    }
 
     const rows = await db
-      .select()
+      .select({
+        call: schema.calls,
+        leadBusinessName: schema.leads.businessName,
+        leadContactName: schema.leads.contactName,
+        publicLeadId: schema.leads.leadId,
+      })
       .from(schema.calls)
+      .innerJoin(schema.leads, eq(schema.calls.leadId, schema.leads.id))
+      .where(and(...filters))
       .orderBy(desc(schema.calls.startedAt))
       .limit(200);
 
     // Shape each row into the CallRecord format the frontend expects
-    const calls = rows.map((r: any) => ({
+    const calls = rows.map(({ call: r, leadBusinessName, leadContactName, publicLeadId }: any) => ({
       call_id: r.externalCallId || String(r.id),
-      business_name: r.leadName || '',
-      contact_name: r.contactName || '',
+      business_name: leadBusinessName || r.leadName || '',
+      contact_name: leadContactName || r.contactName || '',
       phone_number: r.phone || r.contactPhone || '',
       direction: (r.direction || 'Outbound') as 'Inbound' | 'Outbound',
       call_type: 'AI Call' as const,
@@ -4643,7 +4840,7 @@ app.get('/api/calls', async (req: express.Request, res: express.Response) => {
       ai_agent: 'Sophia',
       ai_provider: 'Telnyx-Sophia',
       recording_url: r.recordingUrl || '',
-      lead_id: r.leadId ? String(r.leadId) : '',
+      lead_id: publicLeadId || (r.leadId ? String(r.leadId) : ''),
     }));
 
     return res.json({ calls });
@@ -4653,9 +4850,9 @@ app.get('/api/calls', async (req: express.Request, res: express.Response) => {
   }
 });
 
-app.post('/api/call-callback', async (req: express.Request, res: express.Response) => {
+app.post('/api/call-callback', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
   try {
-    const r = await saveAiCall(req.body || {});
+    const r = await saveAiCall(req.body || {}, req.dbUser!);
     return res.status(r.http).json(r.body);
   } catch (error: any) {
     console.error('[call-callback] Error:', error);
@@ -4687,46 +4884,35 @@ app.post('/api/call-callback/recording', async (req: express.Request, res: expre
   if (!checkAgentSecret(req)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { callControlId, callSessionId, callLegId, recordingUrl = '' } = req.body || {};
-    console.log(`[call-callback/recording] Request body:`, JSON.stringify(req.body));
-    
-    // CID might be different, try multiple identifiers
     const cid = callControlId || '';
     const sid = callSessionId || '';
     const legId = callLegId || '';
-    
+
     if (!cid && !sid && !legId) return res.status(400).json({ error: 'identifier required' });
-    
-    console.log(`[call-callback/recording] Starting attachment. CIDs: ${cid}, SID: ${sid}, LegID: ${legId}`);
+
     const { db } = await import('./src/db/index.js');
     const { schema } = await import('./src/db/index.js');
     if (!db) {
-      console.log('[call-callback/recording] DB not configured');
       return res.json({ status: 'skipped', reason: 'no-db' });
     }
-    const { eq, desc } = await import('drizzle-orm');
-    
-    // Search by any of the possible identifiers
-    console.log(`[call-callback/recording] Searching for call with multiple identifiers. CID: ${cid}, SID: ${sid}, LegID: ${legId}`);
-    
-    const existing = await db.select({id: schema.calls.id})
+    const { eq, or } = await import('drizzle-orm');
+
+    const identifiers = [cid, sid, legId].filter(Boolean);
+    const existing = await db
+      .select({ id: schema.calls.id })
       .from(schema.calls)
-      .where(eq(schema.calls.externalCallId, cid))
+      .where(identifiers.length === 1
+        ? eq(schema.calls.externalCallId, identifiers[0])
+        : or(...identifiers.map((id) => eq(schema.calls.externalCallId, id))))
       .limit(1);
 
     if (existing.length === 0) {
-      console.log(`[call-callback/recording] Call not found using CID: ${cid}. Attempting table dump.`);
-      // Debug: see if the record exists at all
-      const allRecent = await db.select({id: schema.calls.id, externalCallId: schema.calls.externalCallId})
-        .from(schema.calls)
-        .orderBy(desc(schema.calls.createdAt))
-        .limit(5);
-      console.log(`[call-callback/recording] 5 most recent calls:`, JSON.stringify(allRecent));
-      
       return res.status(503).json({ error: 'call-not-saved-yet' });
     }
-    console.log(`[call-callback/recording] Found call ID: ${existing[0].id}. Updating URL.`);
-    await db.update(schema.calls).set({ recordingUrl: stableRecordingUrl(cid, recordingUrl) }).where(eq(schema.calls.id, existing[0].id));
-    console.log(`[call-callback/recording] Successfully attached recording to call ID: ${existing[0].id}`);
+    await db
+      .update(schema.calls)
+      .set({ recordingUrl: stableRecordingUrl(cid || sid || legId, recordingUrl) })
+      .where(eq(schema.calls.id, existing[0].id));
     return res.json({ status: 'attached', callId: existing[0].id });
   } catch (error: any) {
     console.error('[call-callback/recording] Error:', error);

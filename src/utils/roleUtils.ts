@@ -109,3 +109,4 @@ export function getDefaultLeadOwner() {
 }
 
 export { ROLE_DISPLAY_TITLES };
+export type { AppRole };
