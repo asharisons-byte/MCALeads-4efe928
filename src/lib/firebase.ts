@@ -15,10 +15,28 @@ const firebaseConfig = {
   appId: env.VITE_FIREBASE_APP_ID,
 };
 
-const canInitialize = typeof window !== 'undefined' || Boolean(firebaseConfig.apiKey);
+const hasFirebaseConfig = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
 
-const app = canInitialize ? initializeApp(firebaseConfig) : null;
-export const auth: Auth = (app ? getAuth(app) : null) as Auth;
-export const googleAuthProvider: GoogleAuthProvider = (app
-  ? new GoogleAuthProvider()
-  : null) as GoogleAuthProvider;
+let firebaseApp = null;
+let firebaseAuth: Auth | null = null;
+let firebaseGoogleProvider: GoogleAuthProvider | null = null;
+let firebaseInitErrorMsg: string | null = null;
+
+if (typeof window !== 'undefined' || hasFirebaseConfig) {
+  if (!firebaseConfig.apiKey) {
+    firebaseInitErrorMsg = 'Missing Firebase client configuration (VITE_FIREBASE_API_KEY).';
+  } else {
+    try {
+      firebaseApp = initializeApp(firebaseConfig);
+      firebaseAuth = getAuth(firebaseApp);
+      firebaseGoogleProvider = new GoogleAuthProvider();
+    } catch (err: any) {
+      firebaseInitErrorMsg = err?.message || 'Failed to initialize Firebase Authentication.';
+      console.error('[Firebase Init Error]:', err);
+    }
+  }
+}
+
+export const firebaseInitError = firebaseInitErrorMsg;
+export const auth: Auth = firebaseAuth as Auth;
+export const googleAuthProvider: GoogleAuthProvider = firebaseGoogleProvider as GoogleAuthProvider;

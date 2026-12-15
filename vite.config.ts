@@ -1,7 +1,10 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
@@ -15,43 +18,63 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (!id.includes('node_modules')) return;
+            const normalizedId = id.replace(/\\/g, '/');
+            if (!normalizedId.includes('/node_modules/')) return;
 
             if (
-              id.includes('/react/') ||
-              id.includes('/react-dom/') ||
-              id.includes('/scheduler/')
+              normalizedId.includes('/node_modules/react/') ||
+              normalizedId.includes('/node_modules/react-dom/') ||
+              normalizedId.includes('/node_modules/scheduler/')
             ) {
               return 'vendor-react';
             }
-            if (id.includes('/firebase/') || id.includes('/@firebase/')) {
+            if (
+              normalizedId.includes('/node_modules/react-is/') ||
+              normalizedId.includes('/node_modules/prop-types/') ||
+              normalizedId.includes('/node_modules/clsx/') ||
+              normalizedId.includes('/node_modules/hoist-non-react-statics/') ||
+              normalizedId.includes('/node_modules/@babel/runtime/') ||
+              normalizedId.includes('/node_modules/tslib/')
+            ) {
+              return 'vendor-ui-utils';
+            }
+            if (
+              normalizedId.includes('/node_modules/firebase/') ||
+              normalizedId.includes('/node_modules/@firebase/')
+            ) {
               return 'vendor-firebase';
             }
             if (
-              id.includes('/recharts/') ||
-              id.includes('/d3-') ||
-              id.includes('/victory-vendor/') ||
-              id.includes('/recharts-scale/') ||
-              id.includes('/decimal.js-light/')
+              normalizedId.includes('/node_modules/recharts/') ||
+              normalizedId.includes('/node_modules/d3-') ||
+              normalizedId.includes('/node_modules/victory-vendor/') ||
+              normalizedId.includes('/node_modules/recharts-scale/') ||
+              normalizedId.includes('/node_modules/decimal.js-light/')
             ) {
               return 'vendor-charts';
             }
-            if (id.includes('/@mui/') || id.includes('/@emotion/')) {
+            if (
+              normalizedId.includes('/node_modules/@mui/') ||
+              normalizedId.includes('/node_modules/@emotion/')
+            ) {
               return 'vendor-mui';
             }
-            if (id.includes('/lucide-react/')) {
+            if (normalizedId.includes('/node_modules/lucide-react/')) {
               return 'vendor-icons';
             }
-            if (id.includes('/@vis.gl/react-google-maps/')) {
+            if (normalizedId.includes('/node_modules/@vis.gl/react-google-maps/')) {
               return 'vendor-maps';
             }
-            if (id.includes('/@telnyx/webrtc/')) {
+            if (normalizedId.includes('/node_modules/@telnyx/webrtc/')) {
               return 'vendor-telnyx';
             }
-            if (id.includes('/xlsx/')) {
+            if (normalizedId.includes('/node_modules/xlsx/')) {
               return 'vendor-excel';
             }
-            if (id.includes('/motion/') || id.includes('/framer-motion/')) {
+            if (
+              normalizedId.includes('/node_modules/motion/') ||
+              normalizedId.includes('/node_modules/framer-motion/')
+            ) {
               return 'vendor-motion';
             }
           },

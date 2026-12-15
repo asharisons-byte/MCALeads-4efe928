@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef, Suspense } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
-import { auth, googleAuthProvider } from './lib/firebase';
+import { auth, googleAuthProvider, firebaseInitError } from './lib/firebase';
 import { Sidebar, NavigationItem } from './components/Sidebar';
 import { Header } from './components/Header';
 import { QuickActionDock } from './components/QuickActionDock';
@@ -449,6 +449,12 @@ export function App() {
   }, [leads, activities, currentTab]);
 
   useEffect(() => {
+    if (!auth) {
+      setCurrentUserRole('');
+      setAccessDenied({ denied: false });
+      setAuthLoading(false);
+      return;
+    }
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (user) {
@@ -1135,6 +1141,19 @@ export function App() {
           >
             Sign Out
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!auth) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
+        <div className="w-full max-w-md bg-[#0d0f17] border border-white/10 border-t-2 border-t-amber-400 p-8 text-center space-y-4">
+          <h1 className="text-xl font-bold tracking-tight text-white">Authentication Unavailable</h1>
+          <p className="font-mono text-xs text-slate-300 leading-relaxed">
+            {firebaseInitError || 'Firebase authentication could not be initialized in this environment.'}
+          </p>
         </div>
       </div>
     );

@@ -4942,8 +4942,10 @@ const isDirectEntry =
   Boolean(process.argv[1]) &&
   (() => {
     try {
-      const entryHref = pathToFileURL(path.resolve(process.argv[1])).href;
-      return import.meta.url === entryHref;
+      const resolvedArgv = path.resolve(process.argv[1]);
+      if (import.meta.url === pathToFileURL(resolvedArgv).href) return true;
+      const realArgv = fs.realpathSync(resolvedArgv);
+      return import.meta.url === pathToFileURL(realArgv).href;
     } catch {
       return false;
     }
@@ -4959,7 +4961,7 @@ if (
   const distIndex = path.join(distDir, 'index.html');
   if (fs.existsSync(distIndex)) {
     app.use(express.static(distDir));
-    app.get(/^(?!\/(?:api|webhooks)(?:\/|$)).*/, (_req, res) => {
+    app.get(/^(?!\/(?:api|webhooks|assets)(?:\/|$)).*/, (_req, res) => {
       res.sendFile(distIndex);
     });
   }
