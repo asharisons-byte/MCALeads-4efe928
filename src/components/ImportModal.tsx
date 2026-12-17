@@ -20,8 +20,10 @@ import {
   Table,
   ExternalLink,
 } from 'lucide-react';
-const ExcelColumnConverterModal = React.lazy(() =>
-  import('./ExcelColumnConverterModal').then((m) => ({ default: m.ExcelColumnConverterModal }))
+import { lazyNamed } from '../utils/lazyRetry';
+const ExcelColumnConverterModal = lazyNamed(
+  () => import('./ExcelColumnConverterModal'),
+  'ExcelColumnConverterModal'
 );
 import {
   parseFileToRawData,

@@ -18,6 +18,7 @@ interface BulkActionsToolbarProps {
   onBulkFailSms?: () => void;
   onBulkChangeStage: () => void;
   onBulkAddToCampaign: () => void;
+  isBulkSmsRunning?: boolean;
 }
 
 interface ActionBtnProps {
@@ -96,6 +97,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
   onBulkFailSms,
   onBulkChangeStage,
   onBulkAddToCampaign,
+  isBulkSmsRunning = false,
 }) => {
   const [showDropdown, setShowDropdown] = React.useState(false);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
@@ -153,8 +155,9 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
       )}
       <ActionBtn
         onClick={onBulkSMS}
+        disabled={isBulkSmsRunning}
         icon={<Send className="w-3 h-3" />}
-        label="Bulk SMS"
+        label={isBulkSmsRunning ? 'SMS Running...' : 'Bulk SMS'}
         color="text-[var(--primary-fixed-dim)] hover:text-emerald-200"
       />
       <ActionBtn

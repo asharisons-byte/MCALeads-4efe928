@@ -70,6 +70,8 @@ import {
   getDbLeadSmsHistory,
   reconcileDbContactedFromSms,
   getDbSmsDiagnostics,
+  getDbSmsSendAttempts,
+  recordDbSmsSendAttempt,
   getNoReplySmsArchiveSummary,
   archiveNoReplySmsLeads,
   updateDbNoReplySmsArchiveSettings,
@@ -252,7 +254,9 @@ router.get('/sms/unread', requireActiveUser, async (req: AuthRequest, res: Respo
 
     const includeMessages =
       req.query.includeMessages === 'true' || req.query.includeMessages === '1';
-    const summary = await getDbUnreadSmsSummary(dbUser, { includeMessages });
+    const countsOnly =
+      req.query.countsOnly === 'true' || req.query.countsOnly === '1' || req.query.perLead === 'false';
+    const summary = await getDbUnreadSmsSummary(dbUser, { includeMessages, countsOnly });
     return res.json({
       unreadByLead: summary.unreadByLead,
       totalUnread: summary.totalUnread,
@@ -425,18 +429,148 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
     const dbUser = req.dbUser!;
 
     const since = req.query.since ? String(req.query.since) : undefined;
+    const before = req.query.before ? String(req.query.before) : undefined;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
-    const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 200;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 2000) : 200;
     const messages = await getDbAllSmsMessages({
       user: dbUser,
       leadIdentifier: leadId,
       since,
-      limit: Number.isFinite(limit) ? limit : undefined,
+      before,
+      limit,
     });
     return res.json({ messages });
   } catch (err: any) {
     console.error('GET /api/sms/messages error:', err);
     return res.status(500).json({ error: 'Failed to load SMS messages' });
+  }
+});
+
+router.get('/sms/export', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    const dbUser = req.dbUser!;
+    const filter = String(req.query.filter || 'ALL').toUpperCase();
+    const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
+
+    const messages = await getDbAllSmsMessages({
+      user: dbUser,
+      limit: 10000,
+    });
+
+    const filtered = messages.filter((msg: any) => {
+      const isIncoming = (msg.direction || '').toLowerCase() === 'inbound';
+      if (filter === 'SENT') return !isIncoming;
+      if (filter === 'RECEIVED') return isIncoming;
+      return true;
+    });
+
+    const rows = filtered.map((msg: any) => {
+      const isIncoming = (msg.direction || '').toLowerCase() === 'inbound';
+      const created = msg.createdAt ? new Date(msg.createdAt) : new Date();
+      const dateStr = !isNaN(created.getTime()) ? created.toISOString().slice(0, 10) : '';
+      const timeStr = !isNaN(created.getTime()) ? created.toTimeString().slice(0, 8) : '';
+      const errorDetail = [msg.error_code, msg.error_message].filter(Boolean).join(': ');
+
+      return {
+        'Company Name': msg.business_name || msg.lead?.business_name || 'Unknown Company',
+        'Contact / Recipient Name': msg.contact_name || msg.lead?.contact_name || '',
+        'Contact Phone Number': msg.phone || msg.phone_e164 || msg.lead?.phone || '',
+        'From Number': msg.from_number || msg.sender_number || '',
+        'To Number': msg.to_number || msg.receiver_number || msg.phone || '',
+        'Message Direction': isIncoming ? 'Received' : 'Sent',
+        'Complete SMS Message Content': msg.message || '',
+        'Message Date': dateStr,
+        'Message Time': timeStr,
+        'Delivery Status': msg.delivery_status || msg.status || (isIncoming ? 'Delivered' : 'Sent'),
+        'Message Status': msg.status || 'SENT',
+        'SMS Provider': msg.provider || 'Telnyx',
+        'Message ID / Reference ID': msg.external_message_id || msg.sms_id || String(msg.id || ''),
+        'Associated Lead ID': msg.lead_id || msg.lead?.lead_id || '',
+        'Assigned Sales Representative': msg.assigned_rep || msg.lead?.assigned_user_name || msg.lead?.owner_name || 'Unassigned',
+        'Campaign Name': msg.campaign_name || 'MCA SMS Outreach',
+        'Sender Number': msg.sender_number || msg.from_number || '',
+        'Receiver Number': msg.receiver_number || msg.to_number || msg.phone || '',
+        'Error Details': errorDetail,
+      };
+    });
+
+    const XLSX = await import('xlsx');
+    const safeFilterSuffix = filter.toLowerCase();
+    const dateSuffix = new Date().toISOString().slice(0, 10);
+
+    if (format === 'csv') {
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      const csvOutput = XLSX.utils.sheet_to_csv(worksheet);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="mca_sms_export_${safeFilterSuffix}_${dateSuffix}.csv"`);
+      return res.send(csvOutput);
+    } else {
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'SMS Messages');
+      const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="mca_sms_export_${safeFilterSuffix}_${dateSuffix}.xlsx"`);
+      return res.send(excelBuffer);
+    }
+  } catch (err: any) {
+    console.error('GET /api/sms/export error:', err);
+    return res.status(500).json({ error: 'Failed to generate SMS export' });
+  }
+});
+
+router.get('/sms/attempts', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    const dbUser = req.dbUser!;
+    const batchId = req.query.batchId ? String(req.query.batchId).trim() : undefined;
+    const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
+    const phone = req.query.phone ? String(req.query.phone).trim() : undefined;
+    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 200;
+    const attempts = await getDbSmsSendAttempts({
+      user: dbUser,
+      batchId,
+      leadIdentifier: leadId,
+      phone,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : 200,
+    });
+    return res.json({ attempts });
+  } catch (err: any) {
+    console.error('GET /api/sms/attempts error:', err);
+    return res.status(500).json({ error: 'Failed to load SMS send attempts' });
+  }
+});
+
+router.post('/sms/attempts', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body || {};
+    const phone = String(body.phone || '').trim();
+    const errorMessage = String(body.errorMessage || body.error || '').trim();
+    if (!phone && !body.leadId) {
+      return res.status(400).json({ error: 'phone or leadId is required' });
+    }
+    if (!errorMessage) {
+      return res.status(400).json({ error: 'errorMessage is required' });
+    }
+    const attempt = await recordDbSmsSendAttempt({
+      batchId: body.batchId ? String(body.batchId) : null,
+      leadId: body.leadId ?? null,
+      organizationId: dbUser.organizationId,
+      phone,
+      fromNumber: body.fromNumber ? String(body.fromNumber) : null,
+      httpStatus: body.httpStatus !== undefined ? Number(body.httpStatus) : null,
+      errorCode: body.errorCode ? String(body.errorCode) : null,
+      errorMessage,
+      markFailSms: body.markFailSms !== false,
+    });
+    return res.status(201).json({ success: true, attempt });
+  } catch (err: any) {
+    console.error('POST /api/sms/attempts error:', err);
+    return res.status(500).json({ error: 'Failed to record SMS send attempt' });
   }
 });
 
@@ -466,6 +600,7 @@ router.get('/sms/history/:leadId', requireActiveUser, async (req: AuthRequest, r
     return res.json({
       lead: result.lead,
       messages: result.messages,
+      attempts: result.attempts || [],
       counts: result.counts,
     });
   } catch (err: any) {
@@ -747,6 +882,28 @@ router.put(
     }
   }
 );
+
+const handleCronReconcileSms = async (req: AuthRequest, res: Response) => {
+  setSmsNoStoreHeaders(res);
+  try {
+    if (!verifyCronSecret(req, process.env.CRON_SECRET)) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid or missing cron secret' });
+    }
+    const force = req.query.force === 'true' || req.body?.force === true;
+    const report = await reconcileDbContactedFromSms(force);
+    return res.json({
+      success: true,
+      ...report,
+      ranAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('Cron /api/cron/reconcile-sms error:', err);
+    return res.status(500).json({ error: 'Failed to reconcile SMS lead statuses' });
+  }
+};
+
+router.get('/cron/reconcile-sms', handleCronReconcileSms);
+router.post('/cron/reconcile-sms', handleCronReconcileSms);
 
 router.get('/cron/auto-archive-sms', async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);

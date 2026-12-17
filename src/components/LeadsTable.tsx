@@ -40,11 +40,14 @@ import {
   Layers,
 } from 'lucide-react';
 import { Lead, PipelineStage, ViewFilterType, ActivityEvent, LeadSMSUnreadInfo } from '../types';
-const ExcelColumnConverterModal = React.lazy(() =>
-  import('./ExcelColumnConverterModal').then((m) => ({ default: m.ExcelColumnConverterModal }))
+import { lazyNamed } from '../utils/lazyRetry';
+const ExcelColumnConverterModal = lazyNamed(
+  () => import('./ExcelColumnConverterModal'),
+  'ExcelColumnConverterModal'
 );
-const DuplicateCleanupModal = React.lazy(() =>
-  import('./DuplicateCleanupModal').then((m) => ({ default: m.DuplicateCleanupModal }))
+const DuplicateCleanupModal = lazyNamed(
+  () => import('./DuplicateCleanupModal'),
+  'DuplicateCleanupModal'
 );
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import { validateYelpUrl, toAccessibleYelpHref } from '../utils/yelpUrl';

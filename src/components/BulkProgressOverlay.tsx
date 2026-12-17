@@ -11,6 +11,10 @@ interface BulkProgressOverlayProps {
   onCancel: () => void;
   /** Manual call only — signal that the current call is done, move to next */
   onAdvanceManualCall?: () => void;
+  /** Resume a paused queue (e.g. after 5 consecutive SMS failures) */
+  onResume?: () => void;
+  /** Retry only failed items from this batch */
+  onRetryFailedOnly?: (failedItems: QueueItem[]) => void;
 }
 
 // ── Countdown clock ──────────────────────────────────────────────────────────
@@ -61,16 +65,32 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
   onClose,
   onCancel,
   onAdvanceManualCall,
+  onResume,
+  onRetryFailedOnly,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const remaining = useCountdown(progress.nextScheduledAt);
 
-  const { opType, total, successful, failed, pending, running, isComplete, items } = progress;
-  const processed = successful + failed;
+  const {
+    opType,
+    total,
+    successful,
+    failed,
+    skipped,
+    pending,
+    running,
+    cancelled,
+    isComplete,
+    isPaused,
+    pauseError,
+    items,
+  } = progress;
+  const processed = successful + failed + skipped;
   const pct = total > 0 ? Math.round((processed / total) * 100) : 0;
   const meta = OP_META[opType] || OP_META.AI_CALL;
+  const failedItems = items.filter((i) => i.status === 'FAILED');
 
-  const hasCountdown = !isComplete && remaining > 0 && (opType === 'SMS' || opType === 'EMAIL');
+  const hasCountdown = !isComplete && !isPaused && remaining > 0 && (opType === 'SMS' || opType === 'EMAIL');
   const needsManualAdvance = opType === 'MANUAL_CALL' && !isComplete;
 
   return (
@@ -80,10 +100,13 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
         <div className="flex items-center gap-2">
           <meta.Icon className={`w-4 h-4 ${meta.color}`} />
           <span className="text-sm font-bold text-white">{meta.label}</span>
-          {!isComplete && (
+          {!isComplete && !isPaused && (
             <span className="text-xs font-mono text-[var(--outline)] bg-[var(--surface-container)] px-1.5 py-0.5 rounded">
               {processed}/{total}
             </span>
+          )}
+          {isPaused && (
+            <span className="text-xs font-semibold text-amber-400">Paused</span>
           )}
           {isComplete && (
             <span className="text-xs font-semibold text-[var(--primary-container)]">Complete</span>
@@ -95,7 +118,7 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
               onClick={onCancel}
               className="text-xs text-[var(--error)] hover:text-rose-300 font-semibold px-2 py-1 rounded hover:bg-[var(--surface-container)]"
             >
-              Cancel
+              {isPaused ? 'End Run' : 'Cancel'}
             </button>
           )}
           <button
@@ -106,7 +129,7 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
             {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
           </button>
           {isComplete && (
-            <button onClick={onClose} className="text-[var(--outline)] hover:text-[var(--on-surface)] p-1">
+            <button onClick={onClose} className="text-[var(--outline)] hover:text-[var(--on-surface)] p-1" aria-label="Close bulk summary">
               <X className="w-4 h-4" />
             </button>
           )}
@@ -120,17 +143,21 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
             className="h-1.5 rounded-full transition-all duration-500"
             style={{
               width: `${pct}%`,
-              background: isComplete
-                ? failed > 0 ? '#f87171' : '#34d399'
-                : 'linear-gradient(90deg,#6366f1,#818cf8)',
+              background: isPaused
+                ? '#f59e0b'
+                : isComplete
+                  ? failed > 0 ? '#f87171' : '#34d399'
+                  : 'linear-gradient(90deg,#6366f1,#818cf8)',
             }}
           />
         </div>
         <div className="flex justify-between text-xs text-[var(--outline)] mt-1 mb-2">
           <span>{pct}%</span>
           <span className="flex gap-3">
-            <span className="text-[var(--primary-container)]">✓ {successful}</span>
-            {failed > 0 && <span className="text-[var(--error)]">✗ {failed}</span>}
+            <span className="text-[var(--primary-container)]">Sent {successful}</span>
+            {skipped > 0 && <span className="text-slate-300">Skipped {skipped}</span>}
+            {failed > 0 && <span className="text-[var(--error)]">Failed {failed}</span>}
+            {cancelled > 0 && <span className="text-slate-400">Cancelled {cancelled}</span>}
             {pending > 0 && <span>{pending} pending</span>}
           </span>
         </div>
@@ -143,6 +170,41 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
           <div className="flex items-center gap-2 text-xs text-yellow-300">
             <Loader2 className="w-3 h-3 animate-spin shrink-0" />
             <span className="truncate">Processing: <strong>{progress.currentLeadName}</strong></span>
+          </div>
+        )}
+
+        {/* Pause / Consecutive failures banner */}
+        {(isPaused || (opType === 'SMS' && pauseError)) && pauseError && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200 space-y-2">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="font-semibold text-amber-100">
+                  {isPaused ? 'Run paused after 5 consecutive failures' : '5 consecutive send failures detected'}
+                </p>
+                <p className="text-[11px] text-amber-200/90 break-words mt-0.5">{pauseError}</p>
+              </div>
+            </div>
+            {isPaused && (
+              <div className="flex items-center gap-2">
+                {onResume && (
+                  <button
+                    type="button"
+                    onClick={onResume}
+                    className="flex-1 text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white rounded px-2.5 py-1.5 transition"
+                  >
+                    Resume Run
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="text-xs font-semibold bg-[var(--surface-container)] hover:bg-slate-700 text-slate-200 rounded px-2.5 py-1.5 transition"
+                >
+                  End Run
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -173,10 +235,40 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
 
         {/* Complete summary */}
         {isComplete && (
-          <div className="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-high)] rounded-lg px-3 py-2">
-            {failed === 0
-              ? `✅ All ${successful} leads processed successfully.`
-              : `⚠️ ${successful} succeeded · ${failed} failed. Review failed leads below.`}
+          <div className="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-high)] rounded-lg px-3 py-2 space-y-2">
+            <div className="flex items-center justify-between font-medium">
+              <span>Sent: <strong className="text-[var(--primary-container)]">{successful}</strong></span>
+              {skipped > 0 && (
+                <span>Skipped: <strong className="text-slate-200">{skipped}</strong></span>
+              )}
+              <span>Failed: <strong className={failed > 0 ? 'text-[var(--error)]' : 'text-[var(--outline)]'}>{failed}</strong></span>
+            </div>
+            {failedItems.length > 0 && onRetryFailedOnly && (
+              <button
+                type="button"
+                onClick={() => onRetryFailedOnly(failedItems)}
+                className="w-full text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white rounded-md px-3 py-1.5 transition"
+              >
+                Retry failed only ({failedItems.length})
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Always surface per-lead failure reasons for SMS / ended runs */}
+        {failedItems.length > 0 && !expanded && (opType === 'SMS' || isComplete || isPaused) && (
+          <div className="border border-rose-500/30 bg-rose-950/20 rounded-lg max-h-40 overflow-y-auto divide-y divide-rose-500/20">
+            {failedItems.map((item) => (
+              <div key={item.id} className="px-3 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-rose-100 truncate">{item.leadName}</span>
+                  <span className="font-mono text-[10px] text-rose-400 shrink-0">FAILED</span>
+                </div>
+                <p className="text-[11px] leading-snug text-rose-300 break-words mt-0.5 select-text">
+                  {item.error || 'SMS send failed'}
+                </p>
+              </div>
+            ))}
           </div>
         )}
       </div>

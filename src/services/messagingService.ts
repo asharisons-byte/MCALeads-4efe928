@@ -87,6 +87,36 @@ export interface SendSMSOptions {
   smsType?: SMSType;
   personalizationLevel?: PersonalizationLevel;
   recipientPhone?: string;
+  batchId?: string;
+  fromNumber?: string;
+  idempotencyKey?: string;
+  allowResend?: boolean;
+}
+
+export function isSmsFailureStatus(status?: string | null): boolean {
+  const s = String(status || '').trim().toUpperCase();
+  return (
+    s === 'FAILED' ||
+    s === 'TIMEOUT' ||
+    s === 'ERROR' ||
+    s === 'UNDELIVERED' ||
+    s === 'DELIVERY_FAILED' ||
+    s === 'SENDING_FAILED' ||
+    s === 'REJECTED' ||
+    s === 'CANCELLED' ||
+    s === 'BLOCKED'
+  );
+}
+
+export function generateSmsIdempotencyKey(prefix = 'manual'): string {
+  const cleanPrefix = String(prefix || 'manual').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'manual';
+  const rand =
+    typeof globalThis !== 'undefined' &&
+    globalThis.crypto &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${cleanPrefix}:${rand}`;
 }
 
 export interface ReceiveSMSOptions {
@@ -263,7 +293,7 @@ export function checkSMSEligibility(lead: Lead, phoneValidation?: PhoneValidatio
     };
   }
 
-  if (lead.sms_opt_out || isPhoneOptedOut(phone.e164)) {
+  if (lead.sms_opt_out || (lead as any).do_not_contact || isPhoneOptedOut(phone.e164)) {
     return {
       status: 'OPTED_OUT',
       reason: lead.sms_opt_out_reason || 'This contact has previously opted out of SMS communication.',
@@ -295,11 +325,11 @@ export function checkSMSEligibility(lead: Lead, phoneValidation?: PhoneValidatio
 }
 
 /**
- * Opt-out keyword detection (STOP, UNSUBSCRIBE, CANCEL, QUIT, END)
+ * Opt-out keyword detection (STOP, STOPALL, UNSUBSCRIBE, CANCEL, QUIT, END, stop texting)
  */
 export function detectOptOutKeyword(content: string): { isOptOut: boolean; keyword?: string } {
   const trimmed = content.trim().toUpperCase();
-  const keywords = ['STOP', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT'];
+  const keywords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT', 'STOP TEXTING'];
 
   for (const kw of keywords) {
     if (
@@ -382,7 +412,7 @@ export function detectSMSPersonalizationLevel(lead: Lead): PersonalizationLevel 
 }
 
 /**
- * Storage for SMS Messages
+ * Storage for SMS Messages & Shared 60s Visibility-Aware Poller
  */
 let lastSmsSync = 0;
 let lastSmsSyncIso: string | null = null;
@@ -391,6 +421,248 @@ let inFlightSmsSyncPromise: Promise<void> | null = null;
 const optimisticReadMsgIds = new Map<number, number>();
 const optimisticReadLeadKeys = new Map<string, number>();
 let optimisticReadAllUntil = 0;
+
+export const SHARED_SMS_POLL_INTERVAL_MS = 60_000;
+const CLIENT_MIN_SEND_INTERVAL_MS = 1000;
+
+export interface SharedSmsPollSnapshot {
+  unreadByLead: Record<string, LeadSMSUnreadInfo>;
+  totalUnread: number;
+  unreadMessages?: SMSMessage[];
+  messagesSynced: boolean;
+  polledAt: number;
+}
+
+interface SharedPollSubscriber {
+  listener: (snapshot: SharedSmsPollSnapshot) => void;
+  syncMessages: boolean;
+}
+
+const sharedPollSubscribers = new Set<SharedPollSubscriber>();
+let sharedPollTimer: ReturnType<typeof setInterval> | null = null;
+let sharedVisibilityHandler: (() => void) | null = null;
+let sharedPollInFlight: Promise<SharedSmsPollSnapshot | null> | null = null;
+let lastSharedPollAt = 0;
+let lastSharedUnreadSig: string | null = null;
+let lastSharedSnapshot: SharedSmsPollSnapshot | null = null;
+
+function buildUnreadSig(unreadByLead: Record<string, LeadSMSUnreadInfo>): string {
+  return Object.keys(unreadByLead || {})
+    .sort()
+    .map((k) => `${k}:${unreadByLead[k]?.unreadCount ?? 0}:${unreadByLead[k]?.latestMessageId ?? ''}`)
+    .join('|');
+}
+
+export async function runSharedSmsPoll(options?: {
+  force?: boolean;
+  syncMessages?: boolean;
+}): Promise<SharedSmsPollSnapshot | null> {
+  const force = Boolean(options?.force);
+  if (!force && typeof document !== 'undefined' && document.hidden) {
+    return lastSharedSnapshot;
+  }
+  if (sharedPollInFlight) {
+    return await sharedPollInFlight;
+  }
+  const now = Date.now();
+  if (!force && lastSharedSnapshot && now - lastSharedPollAt < 5000) {
+    return lastSharedSnapshot;
+  }
+
+  const wantsMessages =
+    Boolean(options?.syncMessages) ||
+    Array.from(sharedPollSubscribers).some((s) => s.syncMessages);
+
+  sharedPollInFlight = (async () => {
+    try {
+      const token = await getAuthToken();
+      if (!token) return null;
+
+      const summary = await fetchUnreadSMSSummary(false);
+      const safeUnread = summary.unreadByLead || {};
+      const nextSig = buildUnreadSig(safeUnread);
+      const unreadChanged = lastSharedUnreadSig !== null && lastSharedUnreadSig !== nextSig;
+      lastSharedUnreadSig = nextSig;
+
+      let messagesSynced = false;
+      if (wantsMessages || unreadChanged) {
+        await syncSMSMessagesFromServer(true);
+        messagesSynced = true;
+      }
+
+      const snapshot: SharedSmsPollSnapshot = {
+        unreadByLead: safeUnread,
+        totalUnread: Number(summary.totalUnread || 0),
+        messagesSynced,
+        polledAt: Date.now(),
+      };
+      lastSharedPollAt = snapshot.polledAt;
+      lastSharedSnapshot = snapshot;
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mca-unread-sms-sync', {
+            detail: {
+              unreadByLead: safeUnread,
+              totalUnread: snapshot.totalUnread,
+            },
+          })
+        );
+      }
+
+      for (const sub of Array.from(sharedPollSubscribers)) {
+        try {
+          sub.listener(snapshot);
+        } catch {}
+      }
+
+      return snapshot;
+    } catch (e) {
+      console.warn('Shared SMS poll skipped', e);
+      return lastSharedSnapshot;
+    } finally {
+      sharedPollInFlight = null;
+    }
+  })();
+
+  return await sharedPollInFlight;
+}
+
+function startSharedSmsPoller(): void {
+  if (typeof window === 'undefined' && typeof document === 'undefined') return;
+  if (sharedPollTimer === null) {
+    sharedPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void runSharedSmsPoll({ force: false });
+    }, SHARED_SMS_POLL_INTERVAL_MS);
+  }
+  if (!sharedVisibilityHandler && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    sharedVisibilityHandler = () => {
+      if (!document.hidden) {
+        void runSharedSmsPoll({ force: true });
+      }
+    };
+    document.addEventListener('visibilitychange', sharedVisibilityHandler);
+  }
+}
+
+function stopSharedSmsPollerIfIdle(): void {
+  if (sharedPollSubscribers.size > 0) return;
+  if (sharedPollTimer !== null) {
+    clearInterval(sharedPollTimer);
+    sharedPollTimer = null;
+  }
+  if (sharedVisibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', sharedVisibilityHandler);
+    sharedVisibilityHandler = null;
+  }
+}
+
+export function subscribeSharedSmsPoller(
+  listener: (snapshot: SharedSmsPollSnapshot) => void,
+  options?: { syncMessages?: boolean; immediate?: boolean }
+): () => void {
+  const entry: SharedPollSubscriber = {
+    listener,
+    syncMessages: Boolean(options?.syncMessages),
+  };
+  sharedPollSubscribers.add(entry);
+  startSharedSmsPoller();
+
+  if (options?.immediate !== false) {
+    if (lastSharedSnapshot) {
+      try {
+        listener(lastSharedSnapshot);
+      } catch {}
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      void runSharedSmsPoll({ force: Boolean(options?.syncMessages), syncMessages: options?.syncMessages });
+    }
+  }
+
+  return () => {
+    sharedPollSubscribers.delete(entry);
+    stopSharedSmsPollerIfIdle();
+  };
+}
+
+export function resetSharedSmsPollerForTest(): void {
+  sharedPollSubscribers.clear();
+  if (sharedPollTimer !== null) {
+    clearInterval(sharedPollTimer);
+    sharedPollTimer = null;
+  }
+  if (sharedVisibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', sharedVisibilityHandler);
+  }
+  sharedVisibilityHandler = null;
+  sharedPollInFlight = null;
+  lastSharedPollAt = 0;
+  lastSharedUnreadSig = null;
+  lastSharedSnapshot = null;
+  lastSmsSync = 0;
+  lastSmsSyncIso = null;
+}
+
+// Client-side per-sending-number throttle & Retry-After backoff
+const clientSenderQueue = new Map<string, Promise<void>>();
+const clientSenderNextAllowedAt = new Map<string, number>();
+
+export function parseRetryAfterMsClient(headerVal: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (!headerVal) return undefined;
+  const raw = String(headerVal).trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - nowMs);
+  }
+  return undefined;
+}
+
+export function clearClientSmsThrottleForTest(): void {
+  clientSenderQueue.clear();
+  clientSenderNextAllowedAt.clear();
+}
+
+async function acquireClientSenderSlot(fromNumber?: string): Promise<void> {
+  const key = normalizePhoneLast10(fromNumber) || String(fromNumber || '__default__').trim() || '__default__';
+  const prev = clientSenderQueue.get(key) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+  clientSenderQueue.set(key, gate);
+  try {
+    await prev;
+    const now = Date.now();
+    const nextAt = clientSenderNextAllowedAt.get(key) || 0;
+    const waitMs = Math.max(0, nextAt - now);
+    if (waitMs > 0) {
+      await new Promise((res) => setTimeout(res, waitMs));
+    }
+    clientSenderNextAllowedAt.set(key, Date.now() + CLIENT_MIN_SEND_INTERVAL_MS);
+  } finally {
+    release();
+  }
+}
+
+function recordClientSenderBackoff(fromNumber: string | undefined, status: number, retryAfterMs?: number): void {
+  if (status !== 429 && status < 500) return;
+  const key = normalizePhoneLast10(fromNumber) || String(fromNumber || '__default__').trim() || '__default__';
+  const delayMs =
+    retryAfterMs !== undefined && Number.isFinite(retryAfterMs)
+      ? Math.max(retryAfterMs, CLIENT_MIN_SEND_INTERVAL_MS)
+      : CLIENT_MIN_SEND_INTERVAL_MS;
+  const target = Date.now() + delayMs;
+  const current = clientSenderNextAllowedAt.get(key) || 0;
+  if (target > current) {
+    clientSenderNextAllowedAt.set(key, target);
+  }
+}
 
 function pruneOptimisticReads(nowMs: number) {
   for (const [id, exp] of optimisticReadMsgIds.entries()) {
@@ -539,7 +811,16 @@ function normalizeServerSmsStatus(rawStatus?: string, direction?: string, text?:
     }
     return 'RECEIVED';
   }
-  if (s === 'FAILED' || s === 'ERROR' || s === 'UNDELIVERED' || s === 'DELIVERY_FAILED' || s === 'REJECTED') {
+  if (s === 'TIMEOUT') return 'TIMEOUT';
+  if (
+    s === 'FAILED' ||
+    s === 'ERROR' ||
+    s === 'UNDELIVERED' ||
+    s === 'DELIVERY_FAILED' ||
+    s === 'SENDING_FAILED' ||
+    s === 'REJECTED' ||
+    s === 'CANCELLED'
+  ) {
     return 'FAILED';
   }
   if (s === 'DELIVERED') return 'DELIVERED';
@@ -598,6 +879,13 @@ function mapServerSmsRecord(r: any): SMSMessage {
         (!rawLeadId || rawLeadId.startsWith('unlinked:')))
   );
 
+  const errorCode =
+    r.errorCode !== undefined && r.errorCode !== null && String(r.errorCode).trim() !== ''
+      ? String(r.errorCode).trim()
+      : r.error_code !== undefined && r.error_code !== null && String(r.error_code).trim() !== ''
+      ? String(r.error_code).trim()
+      : undefined;
+
   return {
     sms_id: `sms-${dirUpper === 'INBOUND' ? 'in' : 'out'}-${r.id ?? pid}`,
     db_id: typeof r.id === 'number' ? r.id : undefined,
@@ -611,6 +899,7 @@ function mapServerSmsRecord(r: any): SMSMessage {
     content: text,
     ...(mediaUrls.length > 0 ? { media_urls: mediaUrls, message_type: 'MMS' as const } : { message_type: 'SMS' as const }),
     status,
+    ...(errorCode ? { error_code: errorCode } : {}),
     provider_message_id: pid,
     segments_count: mediaUrls.length > 0 && !text.trim() ? 0 : segmentsCount,
     character_count: characterCount,
@@ -626,6 +915,7 @@ function mapServerSmsRecord(r: any): SMSMessage {
     metadata: {
       provider: r.provider || (dirUpper === 'INBOUND' ? 'Telnyx Inbound Webhook' : 'Telnyx Messaging v2'),
       leadDbId: r.leadDbId,
+      ...(errorCode ? { error_code: errorCode } : {}),
     },
   };
 }
@@ -650,7 +940,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   inFlightSmsSyncPromise = (async () => {
     try {
       const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
-      const syncLimit = sinceParam ? 500 : 2000;
+      const syncLimit = 200;
       let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
         cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` },
@@ -745,6 +1035,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
             cur.is_read !== mergedRow.is_read ||
             cur.read_at !== mergedRow.read_at ||
             cur.status !== mergedRow.status ||
+            cur.error_code !== mergedRow.error_code ||
             cur.created_at !== mergedRow.created_at ||
             cur.db_id !== mergedRow.db_id ||
             cur.lead_id !== mergedRow.lead_id ||
@@ -809,6 +1100,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         if (
           cur.db_id !== mapped.db_id ||
           cur.status !== nextStatus ||
+          cur.error_code !== mapped.error_code ||
           cur.delivered_at !== nextDeliveredAt ||
           cur.is_read !== nextIsRead ||
           cur.read_at !== nextReadAt ||
@@ -826,6 +1118,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
             contact_name: mapped.contact_name || cur.contact_name,
             ...(nextMedia && nextMedia.length > 0 ? { media_urls: nextMedia, message_type: 'MMS' as const } : {}),
             status: nextStatus,
+            ...(mapped.error_code ? { error_code: mapped.error_code } : {}),
             delivered_at: nextDeliveredAt,
             sent_at: mapped.sent_at ?? cur.sent_at,
             received_at: mapped.received_at ?? cur.received_at,
@@ -868,43 +1161,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   }
 }
 
-export async function reconcileSmsStatusOnServer(): Promise<{
-  ran: boolean;
-  correctedLeads: number;
-  matchedSmsRecords: number;
-  unmatchedSmsRecords: number;
-  linkedOrphanSms: number;
-  activitiesCreated: number;
-} | null> {
-  const token = await getAuthToken();
-  if (!token) return null;
 
-  try {
-    const res = await fetch('/api/sms/reconcile', {
-      method: 'POST',
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!res.ok) return null;
-    const parsed = await parseJsonResponseSafe<any>(res, 'SMS reconcile');
-    if (parsed.isHtml || !parsed.data) return null;
-    const data = parsed.data;
-    return {
-      ran: Boolean(data?.ran),
-      correctedLeads: Number(data?.correctedLeads || 0),
-      matchedSmsRecords: Number(data?.matchedSmsRecords || 0),
-      unmatchedSmsRecords: Number(data?.unmatchedSmsRecords || 0),
-      linkedOrphanSms: Number(data?.linkedOrphanSms || 0),
-      activitiesCreated: Number(data?.activitiesCreated || 0),
-    };
-  } catch (e) {
-    console.warn('SMS status reconciliation request skipped', e);
-    return null;
-  }
-}
 
 export interface NoReplySmsArchiveSettings {
   enabled: boolean;
@@ -1504,8 +1761,10 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
 
       const ts = c.timestamp || new Date().toISOString();
       const { characterCount, segmentsCount } = calculateSmsSegments(c.content || '');
-      const isFailed = String(c.status || '').toUpperCase() === 'FAILED';
-      const isOptOut = Boolean(c.metadata?.opt_out) || String(c.status || '').toUpperCase() === 'CANCELLED';
+      const commStatusUpper = String(c.status || '').trim().toUpperCase();
+      const isTimeout = commStatusUpper === 'TIMEOUT';
+      const isFailed = !isTimeout && isSmsFailureStatus(commStatusUpper);
+      const isOptOut = Boolean(c.metadata?.opt_out) || commStatusUpper === 'CANCELLED';
 
       addRecord({
         sms_id: c.metadata?.sms_id || c.communication_id || `comm-${ts}`,
@@ -1516,13 +1775,15 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
         phone_e164: c.metadata?.phone_e164 || leadPhoneNorm.e164 || commPhone || '',
         direction: c.direction === 'INBOUND' ? 'INBOUND' : 'OUTBOUND',
         content: c.content || '',
-        status: isFailed
+        status: isTimeout
+          ? 'TIMEOUT'
+          : isFailed
           ? 'FAILED'
           : isOptOut
           ? 'OPTED_OUT'
           : c.direction === 'INBOUND'
           ? 'RECEIVED'
-          : c.status === 'DELIVERED'
+          : commStatusUpper === 'DELIVERED'
           ? 'DELIVERED'
           : 'SENT',
         provider_message_id: c.metadata?.provider_message_id || c.provider_id,
@@ -1625,6 +1886,8 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
   ) => {
     const msg = String(messageText || '').trim();
     if (!msg) return;
+    if (isSmsFailureStatus(status)) return;
+    if (String(extId || '').startsWith('msg_telnyx')) return;
     const p10 = normalizePhoneLast10(phoneRef);
     const lead =
       (leadRef ? byLeadId.get(String(leadRef)) || byDbId.get(String(leadRef)) : undefined) ||
@@ -1656,6 +1919,7 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     const msgs: SMSMessage[] = [...inMemorySmsMessages];
     for (const m of msgs) {
       if (typeof m.db_id === 'number') continue;
+      if (isSmsFailureStatus(m.status)) continue;
       collectCandidate(
         m.lead_id,
         m.phone_e164 || m.phone_number || m.raw_phone,
@@ -1723,7 +1987,7 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
   const serverExtIds = new Set<string>();
   const serverBuckets = new Set<string>();
   try {
-    const res = await fetch('/api/sms/messages?limit=5000', {
+    const res = await fetch('/api/sms/messages?limit=200', {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.ok) {
@@ -1784,12 +2048,7 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     }
   }
 
-  let correctedLeads = 0;
-  if (uploadedCount > 0) {
-    const rec = await reconcileSmsStatusOnServer().catch(() => null);
-    correctedLeads = rec?.correctedLeads || 0;
-  }
-  return { uploadedCount, correctedLeads };
+  return { uploadedCount, correctedLeads: 0 };
 }
 
 /**
@@ -1830,7 +2089,7 @@ export async function generateSophiaSMS(
     rawHistory = await getLeadSMSHistory(lead, false).catch(() => []);
   }
   const formattedHistory = (Array.isArray(rawHistory) ? rawHistory : [])
-    .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+    .filter((m) => !(m.direction === 'OUTBOUND' && isSmsFailureStatus(m.status)))
     .sort((a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b))
     .slice(-80)
     .map((m) => {
@@ -2052,15 +2311,60 @@ export async function markLeadFailSmsAfterAttempt(
   }
 }
 
+export async function recordSmsSendAttemptClient(params: {
+  batchId?: string;
+  leadId?: string;
+  phone?: string;
+  fromNumber?: string;
+  httpStatus?: number;
+  errorCode?: string;
+  errorMessage: string;
+}): Promise<void> {
+  if (!params.batchId) return;
+  try {
+    const token = await getAuthToken();
+    if (!token) return;
+    await fetch('/api/sms/attempts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        batchId: params.batchId,
+        leadId: params.leadId,
+        phone: params.phone || '',
+        ...(params.fromNumber ? { fromNumber: params.fromNumber } : {}),
+        httpStatus: params.httpStatus ?? 422,
+        errorCode: params.errorCode || 'SMS_FAILED',
+        errorMessage: params.errorMessage,
+      }),
+    });
+  } catch {
+    // Non-fatal attempt log failure
+  }
+}
+
 /**
  * Dispatch an Outbound SMS (calls backend provider abstraction)
  */
 export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   success: boolean;
+  duplicate?: boolean;
   message: SMSMessage;
   activity: ActivityEvent;
 }> {
-  const { lead, content, smsType = 'Initial Outreach', personalizationLevel = 'High', recipientPhone } = options;
+  const {
+    lead,
+    content,
+    smsType = 'Initial Outreach',
+    personalizationLevel = 'High',
+    recipientPhone,
+    batchId,
+    fromNumber,
+    idempotencyKey,
+    allowResend,
+  } = options;
   const isUnlinked = Boolean(
     (lead as any).is_unlinked ||
       String(lead.lead_id || '').startsWith('unlinked:') ||
@@ -2070,21 +2374,46 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
 
   const eligibility = checkSMSEligibility(lead, phoneVal);
   if (!eligibility.canSend) {
+    const reason = eligibility.reason || 'SMS sending is blocked for this contact.';
     if (!isUnlinked && (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED')) {
       await markLeadFailSmsAfterAttempt(
         lead,
-        eligibility.reason || 'Invalid or blocked phone number for SMS',
+        reason,
         phoneVal.display || lead.phone
       ).catch(() => {});
     }
-    throw new Error(eligibility.reason || 'SMS sending is blocked for this contact.');
+    await recordSmsSendAttemptClient({
+      batchId,
+      leadId: lead.lead_id,
+      phone: phoneVal.e164 || phoneVal.display || lead.phone || '',
+      fromNumber,
+      httpStatus: 422,
+      errorCode: eligibility.status || 'SMS_BLOCKED',
+      errorMessage: reason,
+    });
+    const err: any = new Error(reason);
+    err.httpStatus = 422;
+    err.errorCode = eligibility.status || 'SMS_BLOCKED';
+    throw err;
   }
+
+  const effectiveIdempotencyKey =
+    (idempotencyKey && idempotencyKey.trim()) ||
+    (batchId && phoneVal.e164
+      ? `bulk:${batchId}:${phoneVal.e164}`
+      : generateSmsIdempotencyKey(lead.lead_id ? `sms_${lead.lead_id}` : 'manual'));
 
   const { characterCount, segmentsCount } = calculateSmsSegments(content);
   const agencyConfig = getAgencyConfig();
 
-  let providerMessageId = `msg_sim_${Date.now()}`;
+  const senderKey = fromNumber || '__default__';
+  await acquireClientSenderSlot(senderKey);
+
+  let providerMessageId = '';
   let status: SMSStatus = 'SENT';
+  let serverDbId: number | undefined;
+  let serverSentAt: string | undefined;
+  let isDuplicate = false;
   let serverContacted: {
     changed?: boolean;
     status?: string;
@@ -2107,11 +2436,16 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         leadId: lead.lead_id,
         content,
         smsType,
+        idempotencyKey: effectiveIdempotencyKey,
+        ...(allowResend ? { allowResend: true } : {}),
         agencyConfig,
+        ...(batchId ? { batchId } : {}),
+        ...(fromNumber ? { fromNumber } : {}),
       }),
     });
 
     const parsed = await parseJsonResponseSafe<any>(res, 'SMS send endpoint');
+    const retryHeaderMs = parseRetryAfterMsClient(res.headers?.get?.('retry-after'));
 
     if (res.ok) {
       if (parsed.isHtml || !parsed.data) {
@@ -2122,83 +2456,60 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       const data = parsed.data;
       if (data.success === false) {
         serverMarkedFailSms = data.leadStage === 'Fail SMS';
-        throw new Error(data.error || 'SMS provider rejected the message.');
+        const failErr: any = new Error(data.error || 'SMS provider rejected the message.');
+        failErr.httpStatus = Number(data.httpStatus || res.status || 422);
+        failErr.errorCode = data.code;
+        throw failErr;
       }
-      providerMessageId = data.provider_message_id || providerMessageId;
+      providerMessageId = data.provider_message_id || '';
       serverContacted = data.contacted || null;
+      isDuplicate = Boolean(data.duplicate);
+      if (typeof data.db_id === 'number') {
+        serverDbId = data.db_id;
+      }
+      if (data.sent_at) {
+        serverSentAt = String(data.sent_at);
+      }
       if (data.lead_id) {
         resolvedServerLeadId = String(data.lead_id);
       }
-      status = 'SENT'; // accepted by Telnyx; final delivery is only known from the carrier report
-
-      if (!isUnlinked && data.dbSynced === false) {
-        await fetch(`/api/leads/${encodeURIComponent(lead.lead_id)}/sms`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            phone: phoneVal.e164 || phoneVal.display,
-            message: content,
-            direction: 'Outbound',
-            status: 'SENT',
-            provider: 'Telnyx Messaging v2',
-            externalMessageId: providerMessageId,
-            sentAt: data.sent_at || new Date().toISOString(),
-          }),
-        }).catch(() => {});
-      }
+      status = normalizeServerSmsStatus(data.status || 'SENT', 'OUTBOUND');
     } else {
       const errData = parsed.data || {};
       serverMarkedFailSms = errData?.leadStage === 'Fail SMS';
+      const retryAfterMs =
+        retryHeaderMs ??
+        (typeof errData?.retryAfterMs === 'number' ? errData.retryAfterMs : undefined);
+      if (res.status === 429 || res.status >= 500) {
+        recordClientSenderBackoff(senderKey, res.status, retryAfterMs);
+      }
       const errMsg =
         errData?.error ||
         (parsed.isHtml
           ? `SMS server error (HTTP ${res.status}): unexpected HTML response received.`
           : `SMS provider rejected the message (HTTP ${res.status})`);
       console.error('SMS provider rejected the message:', errMsg);
-      throw new Error(errMsg);
+      const err: any = new Error(errMsg);
+      err.httpStatus = res.status;
+      err.errorCode = errData?.code;
+      err.retryAfterMs = retryAfterMs;
+      throw err;
     }
   } catch (e: any) {
-    // Record the failed attempt and automatically move eligible leads to 'Fail SMS'
-    const failTs = new Date().toISOString();
+    // Failures are not messages: record Fail SMS stage/activity only — never write a failed row to sms_messages
     const errReason = e?.message || 'SMS send failed';
-    await saveSMSMessage({
-      sms_id: `sms-fail-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      lead_id: resolvedServerLeadId,
-      contact_id: lead.contact_name,
-      business_name: lead.business_name,
-      contact_name: lead.contact_name,
-      phone_number: phoneVal.display,
-      phone_e164: phoneVal.e164,
-      raw_phone: phoneVal.original,
-      direction: 'OUTBOUND',
-      content,
-      status: 'FAILED',
-      provider_message_id: providerMessageId,
-      sms_type: smsType,
-      personalization_level: personalizationLevel,
-      segments_count: segmentsCount,
-      character_count: characterCount,
-      sent_at: failTs,
-      created_at: failTs,
-      updated_at: failTs,
-      consent_status: 'IMPLIED',
-      opt_out_status: false,
-      is_unlinked: isUnlinked,
-      metadata: {
-        provider: 'Telnyx Messaging Network',
-        error: errReason,
-      },
-    }).catch(() => {});
+    const isGuardRejection =
+      e?.httpStatus === 409 &&
+      (e?.errorCode === 'ALREADY_CONTACTED' ||
+        e?.errorCode === 'RECENT_SEND_BLOCKED' ||
+        e?.errorCode === 'OPTED_OUT');
 
-    if (!isUnlinked) {
+    if (!isUnlinked && !isGuardRejection) {
       await markLeadFailSmsAfterAttempt(
         lead,
         errReason,
         phoneVal.display || lead.phone,
-        providerMessageId,
+        providerMessageId || undefined,
         { serverAlreadyUpdated: serverMarkedFailSms }
       ).catch(() => {});
     }
@@ -2206,11 +2517,12 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     throw e instanceof Error ? e : new Error('Failed to send SMS');
   }
 
-  const timestamp = new Date().toISOString();
+  const timestamp = serverSentAt || new Date().toISOString();
   const smsId = `sms-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
   const message: SMSMessage = {
     sms_id: smsId,
+    ...(serverDbId !== undefined ? { db_id: serverDbId } : {}),
     lead_id: resolvedServerLeadId,
     contact_id: lead.contact_name,
     business_name: lead.business_name,
@@ -2279,7 +2591,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       lead_id: resolvedServerLeadId,
       channel: 'SMS',
       direction: 'OUTBOUND',
-      status: 'DELIVERED',
+      status: status === 'DELIVERED' ? 'DELIVERED' : 'SENT',
       content,
       metadata: {
         sms_id: message.sms_id,
@@ -2325,7 +2637,156 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   // Replying to a lead clears its unread SMS indicator for the active user (including phone-matched & unlinked threads)
   await markLeadSMSAsRead(resolvedServerLeadId, undefined, phoneVal.e164 || lead.phone_e164 || lead.phone);
 
-  return { success: true, message, activity };
+  return { success: true, ...(isDuplicate ? { duplicate: true } : {}), message, activity };
+}
+
+export interface BulkSmsPreparedRecipient {
+  lead: Lead;
+  phoneE164: string;
+  phoneDisplay: string;
+}
+
+export interface BulkSmsSkippedLead {
+  lead: Lead;
+  reason: string;
+  category: 'duplicate' | 'already_contacted' | 'opted_out' | 'invalid';
+}
+
+export interface BulkSmsPreparationSummary {
+  recipients: BulkSmsPreparedRecipient[];
+  skipped: BulkSmsSkippedLead[];
+  duplicateCount: number;
+  alreadyContactedCount: number;
+  optedOutCount: number;
+  invalidCount: number;
+}
+
+export function prepareBulkConfirmContactRecipients(
+  selectedLeads: Lead[],
+  options?: {
+    existingMessages?: SMSMessage[];
+    existingCommunications?: Array<{
+      channel?: string;
+      direction?: string;
+      status?: string;
+      metadata?: Record<string, any>;
+    }>;
+  }
+): BulkSmsPreparationSummary {
+  const msgs = options?.existingMessages ?? inMemorySmsMessages;
+  const comms =
+    options?.existingCommunications ??
+    (() => {
+      try {
+        return getCommunications();
+      } catch {
+        return [];
+      }
+    })();
+
+  const contactedPhonesE164 = new Set<string>();
+  const contactedPhonesLast10 = new Set<string>();
+
+  for (const m of msgs) {
+    if (String(m.direction || '').toUpperCase() !== 'OUTBOUND') continue;
+    if (isSmsFailureStatus(m.status)) continue;
+    const norm = validateAndNormalizePhone(m.phone_e164 || m.phone_number || m.raw_phone);
+    if (norm.valid && norm.e164) contactedPhonesE164.add(norm.e164);
+    const l10 = normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone);
+    if (l10.length >= 10) contactedPhonesLast10.add(l10);
+  }
+
+  for (const c of comms) {
+    if (String(c.channel || '').toUpperCase() !== 'SMS') continue;
+    if (String(c.direction || '').toUpperCase() !== 'OUTBOUND') continue;
+    if (isSmsFailureStatus(c.status)) continue;
+    const raw = String(c.metadata?.phone_e164 || c.metadata?.phone_number || '');
+    const norm = validateAndNormalizePhone(raw);
+    if (norm.valid && norm.e164) contactedPhonesE164.add(norm.e164);
+    const l10 = normalizePhoneLast10(raw);
+    if (l10.length >= 10) contactedPhonesLast10.add(l10);
+  }
+
+  const seenPhones = new Set<string>();
+  const recipients: BulkSmsPreparedRecipient[] = [];
+  const skipped: BulkSmsSkippedLead[] = [];
+  let duplicateCount = 0;
+  let alreadyContactedCount = 0;
+  let optedOutCount = 0;
+  let invalidCount = 0;
+
+  for (const lead of selectedLeads) {
+    const phoneVal = validateAndNormalizePhone(lead.phone_e164 || lead.phone);
+    if (!phoneVal.valid || !phoneVal.e164) {
+      invalidCount += 1;
+      skipped.push({
+        lead,
+        reason: phoneVal.reason || 'No valid phone number available.',
+        category: 'invalid',
+      });
+      continue;
+    }
+
+    const eligibility = checkSMSEligibility(lead, phoneVal);
+    if (!eligibility.canSend) {
+      if (eligibility.status === 'OPTED_OUT') {
+        optedOutCount += 1;
+        skipped.push({
+          lead,
+          reason: eligibility.reason || 'Opted out of SMS.',
+          category: 'opted_out',
+        });
+      } else {
+        invalidCount += 1;
+        skipped.push({
+          lead,
+          reason: eligibility.reason || 'SMS sending blocked.',
+          category: 'invalid',
+        });
+      }
+      continue;
+    }
+
+    if (seenPhones.has(phoneVal.e164)) {
+      duplicateCount += 1;
+      skipped.push({
+        lead,
+        reason: `Duplicate phone number (${phoneVal.display}) in selection.`,
+        category: 'duplicate',
+      });
+      continue;
+    }
+
+    const l10 = normalizePhoneLast10(phoneVal.e164);
+    if (
+      contactedPhonesE164.has(phoneVal.e164) ||
+      (l10.length >= 10 && contactedPhonesLast10.has(l10))
+    ) {
+      alreadyContactedCount += 1;
+      skipped.push({
+        lead,
+        reason: `Already contacted via SMS (${phoneVal.display}).`,
+        category: 'already_contacted',
+      });
+      continue;
+    }
+
+    seenPhones.add(phoneVal.e164);
+    recipients.push({
+      lead,
+      phoneE164: phoneVal.e164,
+      phoneDisplay: phoneVal.display,
+    });
+  }
+
+  return {
+    recipients,
+    skipped,
+    duplicateCount,
+    alreadyContactedCount,
+    optedOutCount,
+    invalidCount,
+  };
 }
 
 /**
@@ -2517,7 +2978,7 @@ export async function analyzeSophiaReply(
 
   try {
     const formattedHistory = (Array.isArray(conversationHistory) ? conversationHistory : [])
-      .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+      .filter((m) => !(m.direction === 'OUTBOUND' && isSmsFailureStatus(m.status)))
       .sort((a, b) => getLatestSMSMessageTimestampMs(a) - getLatestSMSMessageTimestampMs(b))
       .slice(-80)
       .map((m) => {

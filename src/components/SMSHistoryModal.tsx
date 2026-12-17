@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Lead, SMSMessage } from '../types';
-import { getLeadSMSHistory, validateAndNormalizePhone } from '../services/messagingService';
+import { getLeadSMSHistory, validateAndNormalizePhone, isSmsFailureStatus } from '../services/messagingService';
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import {
   X,
@@ -68,7 +68,7 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
     let incoming = 0;
     let failed = 0;
     for (const m of messages) {
-      if (m.status === 'FAILED') {
+      if (isSmsFailureStatus(m.status)) {
         failed += 1;
       } else if (m.direction === 'INBOUND') {
         incoming += 1;
@@ -87,9 +87,10 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
   const filteredMessages = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     const list = messages.filter((m) => {
-      if (filter === 'OUTGOING' && (m.direction !== 'OUTBOUND' || m.status === 'FAILED')) return false;
+      const isFailure = isSmsFailureStatus(m.status);
+      if (filter === 'OUTGOING' && (m.direction !== 'OUTBOUND' || isFailure)) return false;
       if (filter === 'INCOMING' && m.direction !== 'INBOUND') return false;
-      if (filter === 'FAILED' && m.status !== 'FAILED') return false;
+      if (filter === 'FAILED' && !isFailure) return false;
       if (q) {
         const contentMatch = m.content.toLowerCase().includes(q);
         const statusMatch = m.status.toLowerCase().includes(q);
@@ -254,9 +255,10 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
           ) : (
             filteredMessages.map((msg, index) => {
               const isInbound = msg.direction === 'INBOUND';
-              const isFailed = msg.status === 'FAILED';
+              const isFailed = isSmsFailureStatus(msg.status);
+              const isTimeout = String(msg.status || '').toUpperCase() === 'TIMEOUT';
               const isOptOut = msg.status === 'OPTED_OUT' || msg.opt_out_status;
-              const isDelivered = msg.status === 'DELIVERED';
+              const isDelivered = String(msg.status || '').toUpperCase() === 'DELIVERED';
               const primaryTs = isInbound
                 ? msg.received_at || msg.created_at
                 : msg.sent_at || msg.created_at;
@@ -289,7 +291,8 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
                         {isFailed ? (
                           <>
                             <AlertCircle className="w-3 h-3" />
-                            Outgoing SMS • Failed
+                            {isTimeout ? 'Outgoing SMS • Timeout' : 'Outgoing SMS • Failed'}
+                            {msg.error_code ? ` (${msg.error_code})` : ''}
                           </>
                         ) : isInbound ? (
                           <>

@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
-  sendTelnyxSmsWithAutoDiscovery,
+  sendTelnyxSms,
   clearTelnyxSmsSenderCache,
 } from '../src/services/telnyxSmsSender.js';
+import { TELNYX_CONSTANTS } from '../src/config/telnyxConfig.js';
 import { app } from '../server.js';
 import {
   __resetInMemorySmsTestState,
@@ -33,7 +34,7 @@ async function withServer(fn: (baseUrl: string) => Promise<void>) {
   });
 }
 
-test('Telnyx 403 error 10010 triggers account number discovery, caches sender, and delivers SMS', async () => {
+test('Telnyx 403 error 10010 fails fast from +18333130053 without account auto-discovery or fallback', async () => {
   clearTelnyxSmsSenderCache();
 
   const calls: Array<{ url: string; body?: any }> = [];
@@ -42,82 +43,6 @@ test('Telnyx 403 error 10010 triggers account number discovery, caches sender, a
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ url, body });
 
-    if (url === 'https://api.telnyx.com/v2/messages') {
-      if (body?.from === '+18333130053') {
-        return jsonResponse(403, {
-          errors: [
-            {
-              code: '10010',
-              title: 'Authorization failed',
-              detail:
-                "Sending phone number '+18333130053' is not associated with the account '61c07390-c092-47e6-aa37-5d0c3ff8bcad'.",
-            },
-          ],
-        });
-      }
-      if (body?.from === '+14052853816' && body?.messaging_profile_id === 'prof_owned_123') {
-        return jsonResponse(200, { data: { id: 'msg_resolved_123' } });
-      }
-      return jsonResponse(400, { errors: [{ detail: 'Unexpected sender' }] });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/phone_numbers')) {
-      return jsonResponse(200, {
-        data: [
-          {
-            phone_number: '+14052853816',
-            status: 'active',
-            messaging_profile_id: 'prof_owned_123',
-            features: [{ name: 'sms' }],
-          },
-        ],
-      });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles')) {
-      return jsonResponse(200, {
-        data: [{ id: 'prof_owned_123', name: 'Main SMS Profile', enabled: true }],
-      });
-    }
-
-    return jsonResponse(404, { errors: [{ detail: 'Not found' }] });
-  }) as typeof fetch;
-
-  const first = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_ACCOUNT_1',
-    to: '(713) 641-6738',
-    text: 'Hi, is this Interurban Signs?',
-    preferredFromNumber: '+18333130053',
-    preferredMessagingProfileId: '4001a17e-bedb-4ebf-95cc-285718f2789d',
-    fetchImpl: mockFetch,
-  });
-
-  assert.equal(first.ok, true);
-  assert.equal(first.providerMessageId, 'msg_resolved_123');
-  assert.equal(first.fromNumber, '+14052853816');
-  assert.equal(first.messagingProfileId, 'prof_owned_123');
-  assert.equal(first.autoResolved, true);
-
-  // Second send uses cached sender immediately (only 1 fetch call)
-  const beforeCount = calls.length;
-  const second = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_ACCOUNT_1',
-    to: '+17136416738',
-    text: 'Follow up message',
-    preferredFromNumber: '+18333130053',
-    preferredMessagingProfileId: '4001a17e-bedb-4ebf-95cc-285718f2789d',
-    fetchImpl: mockFetch,
-  });
-  assert.equal(second.ok, true);
-  assert.equal(second.fromNumber, '+14052853816');
-  assert.equal(calls.length - beforeCount, 1);
-});
-
-test('Telnyx 403 error 10010 with empty account returns 422 JSON error with account diagnostics', async () => {
-  clearTelnyxSmsSenderCache();
-
-  const mockFetch = (async (input: RequestInfo | URL) => {
-    const url = String(input);
     if (url === 'https://api.telnyx.com/v2/messages') {
       return jsonResponse(403, {
         errors: [
@@ -130,22 +55,51 @@ test('Telnyx 403 error 10010 with empty account returns 422 JSON error with acco
         ],
       });
     }
-    return jsonResponse(200, { data: [] });
+
+    return jsonResponse(500, { errors: [{ detail: 'Unexpected discovery call' }] });
   }) as typeof fetch;
 
-  const res = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_EMPTY_ACCOUNT',
-    to: '+17136416738',
-    text: 'Hello',
+  const res = await sendTelnyxSms({
+    apiKey: 'KEY_TEST_ACCOUNT_1',
+    to: '(713) 641-6738',
+    text: 'Hi, is this Interurban Signs?',
     preferredFromNumber: '+18333130053',
     fetchImpl: mockFetch,
   });
 
   assert.equal(res.ok, false);
-  assert.equal(res.httpStatus, 422);
-  assert.equal(res.accountId, '61c07390-c092-47e6-aa37-5d0c3ff8bcad');
-  assert.match(res.errorDetail || '', /61c07390-c092-47e6-aa37-5d0c3ff8bcad/);
-  assert.match(res.errorDetail || '', /no active numbers/i);
+  assert.equal(res.outcome, 'FAILED');
+  assert.equal(res.httpStatus, 403);
+  assert.equal(res.telnyxErrorCode, '10010');
+  assert.equal(res.fromNumber, TELNYX_CONSTANTS.FROM_NUMBER);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.telnyx.com/v2/messages');
+  assert.equal(calls[0].body.from, TELNYX_CONSTANTS.FROM_NUMBER);
+  assert.equal(calls[0].body.messaging_profile_id, TELNYX_CONSTANTS.MESSAGING_PROFILE_ID);
+});
+
+test('sendTelnyxSms rejects non-allowlisted sender numbers with 400 INVALID_SENDER before calling Telnyx', async () => {
+  clearTelnyxSmsSenderCache();
+
+  let fetchCalled = false;
+  const mockFetch = (async () => {
+    fetchCalled = true;
+    return jsonResponse(200, { data: { id: 'should_not_send' } });
+  }) as typeof fetch;
+
+  const res = await sendTelnyxSms({
+    apiKey: 'KEY_TEST_ALLOWLIST',
+    to: '+17136416738',
+    text: 'Hello',
+    preferredFromNumber: '+14052853816',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.outcome, 'FAILED');
+  assert.equal(res.httpStatus, 400);
+  assert.equal(res.telnyxErrorCode, 'INVALID_SENDER');
+  assert.equal(fetchCalled, false);
 });
 
 test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON, and rejected /api/sms/send', async () => {
@@ -213,10 +167,11 @@ test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON
             to: '+17135550199',
             leadId: lead.leadId,
             content: 'Hi, is this Cascade Signs?',
+            idempotencyKey: 'test-route-403-idem-1',
           }),
         });
 
-        assert.equal(sendRes.status, 422);
+        assert.equal(sendRes.status, 403);
         const sendBody = await sendRes.json();
         assert.equal(sendBody.success, false);
         assert.equal(sendBody.code, '10010');
@@ -280,95 +235,84 @@ test('Client sendOutboundSMS rejects HTML responses with a clear non-SyntaxError
   }
 });
 
-test('Outbound Telnyx sender retries without messaging_profile_id and falls back to envFromNumber when /v2/phone_numbers returns 403', async () => {
+test('Outbound Telnyx sender enforces authoritative profile & sender without profile fallback or envFromNumber override', async () => {
   clearTelnyxSmsSenderCache();
 
-  // Case A: Initial sender rejected due to profile mismatch -> succeeds without messaging_profile_id
-  const profileMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
+  // Case A: Profile error does NOT retry without messaging_profile_id
+  let profileAttempts = 0;
+  const profileMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    profileAttempts += 1;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === 'https://api.telnyx.com/v2/messages') {
-      if (body?.messaging_profile_id) {
-        return jsonResponse(403, {
-          errors: [
-            {
-              code: '40300',
-              title: 'Invalid messaging profile',
-              detail: 'Messaging profile does not belong to this account',
-            },
-          ],
-        });
-      }
-      return jsonResponse(200, { data: { id: 'msg_no_profile_ok' } });
-    }
-    return jsonResponse(403, { errors: [{ detail: 'Forbidden' }] });
+    assert.equal(body?.from, TELNYX_CONSTANTS.FROM_NUMBER);
+    assert.equal(body?.messaging_profile_id, TELNYX_CONSTANTS.MESSAGING_PROFILE_ID);
+    return jsonResponse(403, {
+      errors: [
+        {
+          code: '40300',
+          title: 'Invalid messaging profile',
+          detail: 'Messaging profile does not belong to this account',
+        },
+      ],
+    });
   }) as typeof fetch;
 
-  const profileRes = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_PROFILE_ONLY_FALLBACK',
+  const profileRes = await sendTelnyxSms({
+    apiKey: 'KEY_PROFILE_NO_FALLBACK',
     to: '+17136416738',
-    text: 'Testing profile fallback',
+    text: 'Testing no profile fallback',
     preferredFromNumber: '+18333130053',
-    preferredMessagingProfileId: 'wrong-profile-id',
     fetchImpl: profileMock,
   });
-  assert.equal(profileRes.ok, true);
-  assert.equal(profileRes.providerMessageId, 'msg_no_profile_ok');
-  assert.equal(profileRes.fromNumber, '+18333130053');
-  assert.equal(profileRes.messagingProfileId, undefined);
+  assert.equal(profileRes.ok, false);
+  assert.equal(profileRes.outcome, 'FAILED');
+  assert.equal(profileRes.telnyxErrorCode, '40300');
+  assert.equal(profileAttempts, 1);
 
-  // Case B: API key lacks phone_numbers:read (403), but envFromNumber works directly
+  // Case B: Non-allowlisted envFromNumber is rejected with 400 INVALID_SENDER
   clearTelnyxSmsSenderCache();
-  const envFallbackMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === 'https://api.telnyx.com/v2/messages') {
-      if (body?.from === '+14052853816' && !body?.messaging_profile_id) {
-        return jsonResponse(200, { data: { id: 'msg_env_from_ok' } });
-      }
-      return jsonResponse(403, {
-        errors: [
-          {
-            code: '10010',
-            title: 'Authorization failed',
-            detail: "Sending phone number '+18333130053' is not associated with the account 'acc-env-test'.",
-          },
-        ],
-      });
-    }
-    return jsonResponse(403, { errors: [{ detail: 'Scope phone_numbers:read missing' }] });
+  let envAttempted = false;
+  const envMock = (async () => {
+    envAttempted = true;
+    return jsonResponse(200, { data: { id: 'should_not_run' } });
   }) as typeof fetch;
 
-  const envRes = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_NO_PHONE_READ_SCOPE',
+  const envRes = await sendTelnyxSms({
+    apiKey: 'KEY_ENV_REJECT',
     to: '+17136416738',
-    text: 'Testing envFromNumber fallback',
-    preferredFromNumber: '+18333130053',
-    preferredMessagingProfileId: '4001a17e-bedb-4ebf-95cc-285718f2789d',
+    text: 'Testing envFromNumber rejection',
     envFromNumber: '+14052853816',
-    fetchImpl: envFallbackMock,
+    fetchImpl: envMock,
   });
-  assert.equal(envRes.ok, true);
-  assert.equal(envRes.providerMessageId, 'msg_env_from_ok');
-  assert.equal(envRes.fromNumber, '+14052853816');
-  assert.equal(envRes.autoResolved, true);
+  assert.equal(envRes.ok, false);
+  assert.equal(envRes.httpStatus, 400);
+  assert.equal(envRes.telnyxErrorCode, 'INVALID_SENDER');
+  assert.equal(envAttempted, false);
 });
 
-test('getAuthoritativeFromNumber honors real TELNYX_FROM_NUMBER overrides while rejecting deprecated +14052853816 and fake 555 placeholders', async () => {
-  const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
-  const prev = process.env.TELNYX_FROM_NUMBER;
+test('getAuthoritativeFromNumber and getAuthoritativeMessagingProfileId always return TELNYX_CONSTANTS ignoring env overrides', async () => {
+  const {
+    getAuthoritativeFromNumber,
+    getAuthoritativeMessagingProfileId,
+    TELNYX_CONSTANTS: CONSTS,
+  } = await import('../src/config/telnyxConfig.js');
+  const prevFrom = process.env.TELNYX_FROM_NUMBER;
+  const prevProf = process.env.TELNYX_MESSAGING_PROFILE_ID;
   try {
     process.env.TELNYX_FROM_NUMBER = '+15037771234';
-    assert.equal(getAuthoritativeFromNumber(), '+15037771234');
+    process.env.TELNYX_MESSAGING_PROFILE_ID = 'override-profile';
+    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
+    assert.equal(getAuthoritativeMessagingProfileId(), CONSTS.MESSAGING_PROFILE_ID);
 
     process.env.TELNYX_FROM_NUMBER = '+14052853816';
-    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
+    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
 
     process.env.TELNYX_FROM_NUMBER = '+15035550199';
-    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
+    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
   } finally {
-    if (prev === undefined) delete process.env.TELNYX_FROM_NUMBER;
-    else process.env.TELNYX_FROM_NUMBER = prev;
+    if (prevFrom === undefined) delete process.env.TELNYX_FROM_NUMBER;
+    else process.env.TELNYX_FROM_NUMBER = prevFrom;
+    if (prevProf === undefined) delete process.env.TELNYX_MESSAGING_PROFILE_ID;
+    else process.env.TELNYX_MESSAGING_PROFILE_ID = prevProf;
   }
 });
 
@@ -495,7 +439,7 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
   }
 });
 
-test('Telnyx 422 error 10004 (Invalid source number) triggers auto-discovery across account numbers & caches working sender', async () => {
+test('Telnyx 422 error 10004 fails without auto-discovery or number-pool retry after normalizing formatted +18333130053', async () => {
   clearTelnyxSmsSenderCache();
 
   const calls: Array<{ url: string; body?: any }> = [];
@@ -505,97 +449,6 @@ test('Telnyx 422 error 10004 (Invalid source number) triggers auto-discovery acr
     calls.push({ url, body });
 
     if (url === 'https://api.telnyx.com/v2/messages') {
-      if (body?.from === '+18333130053' || body?.from === '+18330001111') {
-        return jsonResponse(422, {
-          errors: [
-            {
-              code: '10004',
-              title: 'Missing required parameter',
-              detail: 'Invalid source number.',
-            },
-          ],
-        });
-      }
-      if (body?.from === '+15037778888') {
-        return jsonResponse(200, { data: { id: 'msg_10004_recovered' } });
-      }
-      return jsonResponse(422, { errors: [{ code: '10004', detail: 'Invalid source number.' }] });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/phone_numbers')) {
-      return jsonResponse(200, {
-        data: [
-          {
-            phone_number: '+18330001111',
-            status: 'active',
-            messaging_profile_id: 'prof_broken',
-            features: [{ name: 'sms' }],
-          },
-          {
-            phone_number: '(503) 777-8888',
-            status: 'active',
-            messaging_profile_id: 'prof_valid',
-            features: [{ name: 'sms' }],
-          },
-        ],
-      });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles')) {
-      return jsonResponse(200, {
-        data: [
-          { id: 'prof_broken', enabled: true },
-          { id: 'prof_valid', enabled: true },
-        ],
-      });
-    }
-
-    return jsonResponse(404, { errors: [{ detail: 'Not found' }] });
-  }) as typeof fetch;
-
-  const first = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_10004_RECOVERY',
-    to: '(713) 641-6738',
-    text: 'Hi, checking in on your business profile.',
-    preferredFromNumber: '(833) 313-0053',
-    preferredMessagingProfileId: 'prof_default',
-    fetchImpl: mockFetch,
-  });
-
-  assert.equal(first.ok, true);
-  assert.equal(first.providerMessageId, 'msg_10004_recovered');
-  assert.equal(first.fromNumber, '+15037778888');
-  assert.equal(first.autoResolved, true);
-  // First attempt normalized formatted preferredFromNumber before sending
-  assert.equal(calls[0].body.from, '+18333130053');
-
-  // Bulk SMS follow-up uses cached resolved sender in a single request
-  const beforeCount = calls.length;
-  const second = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_10004_RECOVERY',
-    to: '+17136416739',
-    text: 'Bulk follow-up message',
-    preferredFromNumber: '(833) 313-0053',
-    fetchImpl: mockFetch,
-  });
-  assert.equal(second.ok, true);
-  assert.equal(second.fromNumber, '+15037778888');
-  assert.equal(calls.length - beforeCount, 1);
-});
-
-test('Telnyx 422 error 10004 recovers via messaging profile number pool when no single phone number works', async () => {
-  clearTelnyxSmsSenderCache();
-
-  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-
-    if (url === 'https://api.telnyx.com/v2/messages') {
-      if (!body?.from && body?.messaging_profile_id === 'prof_pool_123') {
-        return jsonResponse(200, {
-          data: { id: 'msg_pool_ok', from: { phone_number: '+15039991234' } },
-        });
-      }
       return jsonResponse(422, {
         errors: [
           {
@@ -607,51 +460,68 @@ test('Telnyx 422 error 10004 recovers via messaging profile number pool when no 
       });
     }
 
-    if (url.startsWith('https://api.telnyx.com/v2/phone_numbers')) {
-      return jsonResponse(200, { data: [] });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles/') && url.endsWith('/phone_numbers?page[size]=50')) {
-      return jsonResponse(200, { data: [] });
-    }
-
-    if (url.startsWith('https://api.telnyx.com/v2/messaging_profiles')) {
-      return jsonResponse(200, {
-        data: [{ id: 'prof_pool_123', name: 'Pool Profile', enabled: true }],
-      });
-    }
-
-    return jsonResponse(404, { errors: [{ detail: 'Not found' }] });
+    return jsonResponse(500, { errors: [{ detail: 'Unexpected discovery call' }] });
   }) as typeof fetch;
 
-  const res = await sendTelnyxSmsWithAutoDiscovery({
-    apiKey: 'KEY_TEST_NUMBER_POOL',
-    to: '+17136416738',
-    text: 'Testing profile number pool fallback',
-    preferredFromNumber: '+18333130053',
+  const res = await sendTelnyxSms({
+    apiKey: 'KEY_TEST_10004_NO_RETRY',
+    to: '(713) 641-6738',
+    text: 'Hi, checking in on your business profile.',
+    preferredFromNumber: '(833) 313-0053',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.outcome, 'FAILED');
+  assert.equal(res.httpStatus, 422);
+  assert.equal(res.telnyxErrorCode, '10004');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.from, '+18333130053');
+});
+
+test('sendTelnyxSms sanitizes smart quotes/dashes/ellipsis and always passes explicit from +18333130053', async () => {
+  clearTelnyxSmsSenderCache();
+
+  let capturedBody: any = null;
+  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+    return jsonResponse(200, {
+      data: { id: '550e8400-e29b-41d4-a716-446655440000' },
+    });
+  }) as typeof fetch;
+
+  const res = await sendTelnyxSms({
+    apiKey: 'KEY_TEST_SANITIZE',
+    to: '(713) 641-6738',
+    text: '“Hi” — it’s Sophia… checking in!',
     fetchImpl: mockFetch,
   });
 
   assert.equal(res.ok, true);
-  assert.equal(res.providerMessageId, 'msg_pool_ok');
-  assert.equal(res.fromNumber, '+15039991234');
-  assert.equal(res.messagingProfileId, 'prof_pool_123');
+  assert.equal(res.outcome, 'SENT');
+  assert.equal(res.providerMessageId, '550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(capturedBody.from, '+18333130053');
+  assert.equal(capturedBody.to, '+17136416738');
+  assert.equal(capturedBody.text, `"Hi" - it's Sophia... checking in!`);
 });
 
-test('getAuthoritativeFromNumber normalizes formatted env numbers and rejects deprecated/malformed strings', async () => {
-  const { getAuthoritativeFromNumber, TELNYX_CONSTANTS } = await import('../src/config/telnyxConfig.js');
-  const prev = process.env.TELNYX_FROM_NUMBER;
-  try {
-    process.env.TELNYX_FROM_NUMBER = '"(503) 777-1234"';
-    assert.equal(getAuthoritativeFromNumber(), '+15037771234');
+test('sendTelnyxSms rejects malformed or formatted invalid envFromNumber values', async () => {
+  clearTelnyxSmsSenderCache();
+  let called = false;
+  const mockFetch = (async () => {
+    called = true;
+    return jsonResponse(200, { data: { id: 'unexpected' } });
+  }) as typeof fetch;
 
-    process.env.TELNYX_FROM_NUMBER = '"(405) 285-3816"';
-    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
-
-    process.env.TELNYX_FROM_NUMBER = 'invalid-sender';
-    assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
-  } finally {
-    if (prev === undefined) delete process.env.TELNYX_FROM_NUMBER;
-    else process.env.TELNYX_FROM_NUMBER = prev;
-  }
+  const badQuoted = await sendTelnyxSms({
+    apiKey: 'KEY_TEST_BAD_ENV',
+    to: '+17136416738',
+    text: 'Hello',
+    envFromNumber: '"(503) 777-1234"',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(badQuoted.ok, false);
+  assert.equal(badQuoted.httpStatus, 400);
+  assert.equal(badQuoted.telnyxErrorCode, 'INVALID_SENDER');
+  assert.equal(called, false);
 });

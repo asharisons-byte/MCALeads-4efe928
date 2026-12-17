@@ -3,28 +3,30 @@ import { LeadsTable } from './LeadsTable';
 import { BulkActionsToolbar } from './BulkActionsToolbar';
 import { bulkUpdateStage, getLeads } from '../services/leadService';
 
-const BulkTagModal = React.lazy(() =>
-  import('./BulkTagModal').then((m) => ({ default: m.BulkTagModal }))
+import { lazyNamed } from '../utils/lazyRetry';
+const BulkTagModal = lazyNamed(() => import('./BulkTagModal'), 'BulkTagModal');
+const BulkMultiDialSetupModal = lazyNamed(
+  () => import('./BulkMultiDialSetupModal'),
+  'BulkMultiDialSetupModal'
 );
-const BulkMultiDialSetupModal = React.lazy(() =>
-  import('./BulkMultiDialSetupModal').then((m) => ({ default: m.BulkMultiDialSetupModal }))
+const AddLeadsToCampaignModal = lazyNamed(
+  () => import('./command-center/AddLeadsToCampaignModal'),
+  'AddLeadsToCampaignModal'
 );
-const AddLeadsToCampaignModal = React.lazy(() =>
-  import('./command-center/AddLeadsToCampaignModal').then((m) => ({ default: m.AddLeadsToCampaignModal }))
+const BulkChangeStageModal = lazyNamed(
+  () => import('./command-center/BulkChangeStageModal'),
+  'BulkChangeStageModal'
 );
-const BulkChangeStageModal = React.lazy(() =>
-  import('./command-center/BulkChangeStageModal').then((m) => ({ default: m.BulkChangeStageModal }))
+const BulkProgressOverlay = lazyNamed(
+  () => import('./BulkProgressOverlay'),
+  'BulkProgressOverlay'
 );
-const BulkProgressOverlay = React.lazy(() =>
-  import('./BulkProgressOverlay').then((m) => ({ default: m.BulkProgressOverlay }))
+const BulkManualMultiDialer = lazyNamed(
+  () => import('./BulkManualMultiDialer'),
+  'BulkManualMultiDialer'
 );
-const BulkManualMultiDialer = React.lazy(() =>
-  import('./BulkManualMultiDialer').then((m) => ({ default: m.BulkManualMultiDialer }))
-);
-const BulkAssignModal = React.lazy(() =>
-  import('./BulkAssignModal').then((m) => ({ default: m.BulkAssignModal }))
-);
-import { BulkQueueController, BulkProgress } from '../services/bulkQueueService';
+const BulkAssignModal = lazyNamed(() => import('./BulkAssignModal'), 'BulkAssignModal');
+import { BulkQueueController, BulkProgress, QueueItem } from '../services/bulkQueueService';
 import { Lead, ActivityEvent, PipelineStage, LeadSMSUnreadInfo } from '../types';
 import {
   generateSophiaSMS,
@@ -32,11 +34,15 @@ import {
   validateAndNormalizePhone,
   checkSMSEligibility,
   markLeadFailSmsAfterAttempt,
+  recordSmsSendAttemptClient,
+  getSMSMessages,
+  prepareBulkConfirmContactRecipients,
+  BulkSmsPreparationSummary,
 } from '../services/messagingService';
 import { generateSophiaEmail, markEmailPrepared, saveEmailDraft, buildGmailComposeUrl } from '../services/emailService';
 import { checkAIBackend, runAICall, INTER_CALL_PAUSE_MS, bulkSleep } from '../services/bulkAICallService';
 import { updateLead, addActivity } from '../services/leadService';
-import { CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, X, Play, RotateCcw, Send } from 'lucide-react';
 import {
   LeadPageQueryContext,
   BulkDeleteResult,
@@ -132,7 +138,14 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
   const [showAddCampaignModal, setShowAddCampaignModal] = useState(false);
   const [showChangeStageModal, setShowChangeStageModal] = useState(false);
   const [isUpdatingStage, setIsUpdatingStage] = useState(false);
+  const [bulkSmsConfirmSummary, setBulkSmsConfirmSummary] = useState<BulkSmsPreparationSummary | null>(null);
+  const [isPreparingBulkSms, setIsPreparingBulkSms] = useState(false);
   const stageUpdateLockRef = useRef(false);
+  const activeBulkProgressRef = useRef(activeBulkProgress);
+  activeBulkProgressRef.current = activeBulkProgress;
+  const hasActiveBulkSmsRun = Boolean(
+    activeBulkProgress?.opType === 'SMS' && !activeBulkProgress.isComplete
+  );
   const [pageState, setPageState] = useState<{
     sortedLeads: Lead[];
     pageLeads: Lead[];
@@ -518,16 +531,38 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
     controller.start();
   }, [onProgress, props.onTriggerAIEnrichment]);
 
-  // ── BULK SMS — BST queue, 5-min gap ──────────────────────────────────────
-  const handleBulkSMS = useCallback(async () => {
-    const selected = getSelectedLeads(leadsRef.current, selectedIdsRef.current);
-    if (!selected.length) return;
+  // ── BULK SMS — throttled 1/sec per sender, pause after 5 consecutive failures ──
+  const startBulkSmsBatch = useCallback(async (targetLeads: Lead[]) => {
+    if (!targetLeads.length) return;
+    if (
+      activeBulkProgressRef.current?.opType === 'SMS' &&
+      !activeBulkProgressRef.current.isComplete
+    ) {
+      return;
+    }
+
+    // Deduplicate targetLeads by normalized E.164 phone as a defensive guard
+    const dedupedLeads: Lead[] = [];
+    const seenPhones = new Set<string>();
+    for (const l of targetLeads) {
+      const pv = validateAndNormalizePhone(l.phone_e164 || l.phone);
+      if (pv.valid && pv.e164) {
+        if (seenPhones.has(pv.e164)) continue;
+        seenPhones.add(pv.e164);
+      }
+      dedupedLeads.push(l);
+    }
+    if (!dedupedLeads.length) return;
 
     activeControllerRef.current?.cancel();
 
+    const batchId = `sms_batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
     const controller = new BulkQueueController({
       opType: 'SMS',
-      gapMs: 0, // no gap, Telnyx handles SMS compliance
+      gapMs: 0, // per-sending-number 1/sec throttle & Retry-After backoff handled in sendOutboundSMS/server
+      batchId,
+      pauseAfterConsecutiveFailures: 5,
       onProgress,
       executor: async (item) => {
         const lead = leadsRef.current.find(
@@ -538,16 +573,29 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
         );
         if (!lead) return { success: false, error: 'Lead not found' };
         if (!lead.phone) {
+          const reason = 'No phone number — moved to Fail SMS';
           await markLeadFailSmsAfterAttempt(
             lead,
             'No phone number — SMS failed'
           ).catch(() => {});
-          return { success: false, error: 'No phone number — moved to Fail SMS' };
+          await recordSmsSendAttemptClient({
+            batchId,
+            leadId: lead.lead_id,
+            phone: '',
+            httpStatus: 422,
+            errorCode: 'NO_PHONE',
+            errorMessage: reason,
+          });
+          return { success: false, error: reason };
         }
 
         const phoneVal = validateAndNormalizePhone(lead.phone);
         const eligibility = checkSMSEligibility(lead, phoneVal);
         if (!eligibility.canSend) {
+          const reason = eligibility.reason || 'Not eligible';
+          if (eligibility.status === 'OPTED_OUT') {
+            return { success: false, skipped: true, error: reason };
+          }
           if (!phoneVal.valid || !phoneVal.e164 || eligibility.status === 'BLOCKED') {
             await markLeadFailSmsAfterAttempt(
               lead,
@@ -555,8 +603,19 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
               phoneVal.display || lead.phone
             ).catch(() => {});
           }
-          return { success: false, error: eligibility.reason || 'Not eligible' };
+          await recordSmsSendAttemptClient({
+            batchId,
+            leadId: lead.lead_id,
+            phone: phoneVal.e164 || phoneVal.display || lead.phone || '',
+            httpStatus: 422,
+            errorCode: eligibility.status || 'SMS_BLOCKED',
+            errorMessage: reason,
+          });
+          return { success: false, error: reason };
         }
+
+        const recipientE164 = phoneVal.e164 || phoneVal.display;
+        const idempotencyKey = `bulk:${batchId}:${phoneVal.e164 || lead.lead_id}`;
 
         try {
           const generated = await generateSophiaSMS(lead, {
@@ -568,10 +627,20 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
             content: generated.content,
             smsType: 'Confirm Contact',
             personalizationLevel: generated.personalization_level,
-            recipientPhone: phoneVal.e164 || phoneVal.display,
+            recipientPhone: recipientE164,
+            batchId,
+            idempotencyKey,
           });
           return { success: true };
         } catch (err: any) {
+          const isGuardSkip =
+            err?.httpStatus === 409 &&
+            (err?.errorCode === 'ALREADY_CONTACTED' ||
+              err?.errorCode === 'RECENT_SEND_BLOCKED' ||
+              err?.errorCode === 'OPTED_OUT');
+          if (isGuardSkip) {
+            return { success: false, skipped: true, error: err?.message || 'Skipped by recipient guard' };
+          }
           return { success: false, error: err?.message ?? 'SMS send failed' };
         }
       },
@@ -579,10 +648,47 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
 
     activeControllerRef.current = controller;
     controller.enqueue(
-      selected.map((l) => ({ leadId: l.lead_id, leadName: l.business_name || l.lead_id }))
+      dedupedLeads.map((l) => ({ leadId: l.lead_id, leadName: l.business_name || l.lead_id }))
     );
     controller.start();
   }, [onProgress]);
+
+  const handleBulkSMS = useCallback(async () => {
+    if (
+      isPreparingBulkSms ||
+      (activeBulkProgressRef.current?.opType === 'SMS' && !activeBulkProgressRef.current.isComplete)
+    ) {
+      return;
+    }
+    const selected = getSelectedLeads(leadsRef.current, selectedIdsRef.current);
+    if (!selected.length) return;
+
+    setIsPreparingBulkSms(true);
+    try {
+      const existingMessages = await getSMSMessages(undefined, false).catch(() => []);
+      const summary = prepareBulkConfirmContactRecipients(selected, { existingMessages });
+      setBulkSmsConfirmSummary(summary);
+    } finally {
+      setIsPreparingBulkSms(false);
+    }
+  }, [isPreparingBulkSms]);
+
+  const handleResumeBulk = useCallback(() => {
+    void activeControllerRef.current?.resume();
+  }, []);
+
+  const handleRetryFailedBulkSMS = useCallback(async (failedItems: QueueItem[]) => {
+    const failedIds = new Set(failedItems.map((i) => String(i.leadId)));
+    if (failedIds.size === 0) return;
+    const failedLeads = leadsRef.current.filter(
+      (l) =>
+        failedIds.has(String(l.lead_id)) ||
+        (l.id !== undefined && failedIds.has(String(l.id))) ||
+        ((l as any).leadId && failedIds.has(String((l as any).leadId)))
+    );
+    if (!failedLeads.length) return;
+    await startBulkSmsBatch(failedLeads);
+  }, [startBulkSmsBatch]);
 
   // ── BULK EMAIL — BST queue, 5-min gap ────────────────────────────────────
   const handleBulkEmail = useCallback(async () => {
@@ -708,11 +814,125 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
         </div>
       )}
 
+      {activeBulkProgress?.opType === 'SMS' && (activeBulkProgress.isPaused || (activeBulkProgress.pauseError && !activeBulkProgress.isComplete)) && (
+        <div
+          role="alert"
+          className="mb-3 rounded-lg border border-amber-500/50 bg-amber-950/50 px-4 py-3 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold text-amber-100">
+                Bulk SMS paused after 5 consecutive failures ({activeBulkProgress.successful} sent, {activeBulkProgress.failed} failed)
+              </div>
+              {activeBulkProgress.pauseError && (
+                <div className="text-[11px] text-amber-200/90 mt-0.5 break-words">
+                  {activeBulkProgress.pauseError}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleResumeBulk}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 hover:bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Resume
+            </button>
+            <button
+              type="button"
+              onClick={handleCancel}
+              className="rounded-md bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 transition"
+            >
+              End Run
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeBulkProgress?.opType === 'SMS' && activeBulkProgress.isComplete && (
+        <div
+          role="status"
+          className={`mb-3 rounded-lg border px-4 py-3 text-xs ${
+            activeBulkProgress.failed > 0
+              ? 'border-rose-500/40 bg-rose-950/35 text-rose-100'
+              : 'border-emerald-500/40 bg-emerald-950/35 text-emerald-100'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {activeBulkProgress.failed > 0 ? (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
+              <div>
+                <span className="font-semibold">Bulk SMS run finished:</span>{' '}
+                <span>{activeBulkProgress.successful} sent</span>
+                {activeBulkProgress.skipped > 0 && (
+                  <> · <span className="text-slate-300">{activeBulkProgress.skipped} skipped</span></>
+                )}
+                {' · '}
+                <span className={activeBulkProgress.failed > 0 ? 'text-rose-300 font-semibold' : ''}>
+                  {activeBulkProgress.failed} failed
+                </span>
+                {activeBulkProgress.pauseError && (
+                  <p className="text-[11px] text-amber-300 mt-0.5 break-words">
+                    Last error threshold hit: {activeBulkProgress.pauseError}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {activeBulkProgress.failed > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleRetryFailedBulkSMS(
+                      activeBulkProgress.items.filter((i) => i.status === 'FAILED')
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Retry failed only ({activeBulkProgress.failed})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClose}
+                className="text-slate-400 hover:text-white p-1"
+                aria-label="Dismiss bulk SMS summary"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          {activeBulkProgress.failed > 0 && (
+            <div className="mt-2.5 max-h-36 overflow-y-auto rounded border border-rose-500/25 bg-black/25 divide-y divide-rose-500/20">
+              {activeBulkProgress.items
+                .filter((i) => i.status === 'FAILED')
+                .map((item) => (
+                  <div key={item.id} className="px-3 py-1.5 flex items-baseline justify-between gap-3">
+                    <span className="font-medium text-rose-100 truncate">{item.leadName}</span>
+                    <span className="text-[11px] text-rose-300 break-words text-right">
+                      {item.error || 'SMS send failed'}
+                    </span>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {allSelectedIds.length > 0 && (
         <div className="flex items-center gap-4 mb-3">
           <BulkActionsToolbar
             selectedCount={allSelectedIds.length}
             isUpdatingStage={isUpdatingStage}
+            isBulkSmsRunning={hasActiveBulkSmsRun || isPreparingBulkSms}
             onBulkAssign={handleBulkAssign}
             onBulkMoveStage={handleBulkMoveStage}
             onBulkArchive={() => {
@@ -793,6 +1013,8 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
               progress={activeBulkProgress}
               onClose={handleClose}
               onCancel={handleCancel}
+              onResume={activeBulkProgress.opType === 'SMS' ? handleResumeBulk : undefined}
+              onRetryFailedOnly={activeBulkProgress.opType === 'SMS' ? handleRetryFailedBulkSMS : undefined}
             />
           )
         )}
@@ -806,6 +1028,100 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
           />
         )}
       </Suspense>
+
+      {bulkSmsConfirmSummary && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-sms-confirm-title"
+        >
+          <div className="bg-[var(--surface-container)] border border-[var(--hud-border-base)] rounded-xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-400 font-bold text-base">
+                <Send className="w-4 h-4" />
+                <h3 id="bulk-sms-confirm-title">Confirm Bulk SMS Batch</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkSmsConfirmSummary(null)}
+                className="text-slate-400 hover:text-white p-1"
+                aria-label="Close bulk SMS confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 text-xs space-y-2">
+              <div className="flex justify-between">
+                <span className="text-slate-400">Unique recipients ready to send:</span>
+                <span className="font-mono font-bold text-emerald-300">
+                  {bulkSmsConfirmSummary.recipients.length}
+                </span>
+              </div>
+              {bulkSmsConfirmSummary.skipped.length > 0 && (
+                <div className="flex justify-between text-slate-400">
+                  <span>Skipped before sending:</span>
+                  <span className="font-mono font-semibold text-amber-300">
+                    {bulkSmsConfirmSummary.skipped.length}
+                  </span>
+                </div>
+              )}
+              {bulkSmsConfirmSummary.duplicateCount > 0 && (
+                <div className="flex justify-between text-[11px] text-slate-400 pl-2">
+                  <span>• Duplicate phone numbers</span>
+                  <span className="font-mono">{bulkSmsConfirmSummary.duplicateCount}</span>
+                </div>
+              )}
+              {bulkSmsConfirmSummary.alreadyContactedCount > 0 && (
+                <div className="flex justify-between text-[11px] text-slate-400 pl-2">
+                  <span>• Already contacted via SMS</span>
+                  <span className="font-mono">{bulkSmsConfirmSummary.alreadyContactedCount}</span>
+                </div>
+              )}
+              {bulkSmsConfirmSummary.optedOutCount > 0 && (
+                <div className="flex justify-between text-[11px] text-rose-300 pl-2">
+                  <span>• Opted out of SMS</span>
+                  <span className="font-mono">{bulkSmsConfirmSummary.optedOutCount}</span>
+                </div>
+              )}
+              {bulkSmsConfirmSummary.invalidCount > 0 && (
+                <div className="flex justify-between text-[11px] text-slate-400 pl-2">
+                  <span>• Missing or invalid phone</span>
+                  <span className="font-mono">{bulkSmsConfirmSummary.invalidCount}</span>
+                </div>
+              )}
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Sends Step 1 ("Confirm Contact") from <span className="font-mono text-slate-200">+18333130053</span> at 1 message/sec with automatic duplicate-phone and opt-out protection.
+            </p>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setBulkSmsConfirmSummary(null)}
+                className="px-4 py-2 text-xs font-semibold text-[var(--outline)] hover:text-white bg-[var(--surface-dim)] rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkSmsConfirmSummary.recipients.length === 0 || hasActiveBulkSmsRun}
+                onClick={() => {
+                  const leadsToSend = bulkSmsConfirmSummary.recipients.map((r) => r.lead);
+                  setBulkSmsConfirmSummary(null);
+                  void startBulkSmsBatch(leadsToSend);
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg transition-colors shadow-lg shadow-emerald-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Send to {bulkSmsConfirmSummary.recipients.length}{' '}
+                {bulkSmsConfirmSummary.recipients.length === 1 ? 'Recipient' : 'Recipients'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showBulkDeleteModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">

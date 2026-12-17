@@ -25,6 +25,7 @@ export interface QueueItem {
 
 export interface BulkProgress {
   opType: BulkOpType;
+  batchId?: string;
   total: number;
   pending: number;
   running: number;
@@ -35,11 +36,14 @@ export interface BulkProgress {
   currentLeadName?: string;
   nextScheduledAt?: number;
   isComplete: boolean;
+  isPaused?: boolean;
+  pauseError?: string;
+  consecutiveFailures?: number;
   items: QueueItem[];
 }
 
 export type ProgressCallback = (progress: BulkProgress) => void;
-export type ExecutorFn = (item: QueueItem) => Promise<{ success: boolean; error?: string }>;
+export type ExecutorFn = (item: QueueItem) => Promise<{ success: boolean; skipped?: boolean; error?: string }>;
 
 // ── BST ───────────────────────────────────────────────────────────────────────
 
@@ -121,6 +125,8 @@ class BSTQueue {
 
 export class BulkQueueController {
   private opType: BulkOpType;
+  readonly batchId?: string;
+  readonly pauseAfterConsecutiveFailures: number;
   private bst = new BSTQueue();
   private allItems: Map<string, QueueItem> = new Map();
   private onProgress: ProgressCallback;
@@ -128,6 +134,9 @@ export class BulkQueueController {
   private dedupSet: Set<string> = new Set();
   private isCancelled = false;
   private isRunning = false;
+  private isPaused = false;
+  private pauseError: string | undefined;
+  private consecutiveFailures = 0;
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
 
   /** ms gap between SMS / Email sends */
@@ -138,11 +147,18 @@ export class BulkQueueController {
     executor: ExecutorFn;
     onProgress: ProgressCallback;
     gapMs?: number;
+    batchId?: string;
+    pauseAfterConsecutiveFailures?: number;
   }) {
     this.opType = opts.opType;
     this.executor = opts.executor;
     this.onProgress = opts.onProgress;
     this.gapMs = opts.gapMs ?? 5 * 60 * 1000;
+    this.batchId = opts.batchId;
+    this.pauseAfterConsecutiveFailures =
+      typeof opts.pauseAfterConsecutiveFailures === 'number' && opts.pauseAfterConsecutiveFailures > 0
+        ? Math.floor(opts.pauseAfterConsecutiveFailures)
+        : 0;
   }
 
   enqueue(leads: { leadId: string; leadName: string }[]): void {
@@ -172,8 +188,19 @@ export class BulkQueueController {
   }
 
   async start(): Promise<void> {
-    if (this.isRunning || this.isCancelled) return;
+    if (this.isRunning || this.isCancelled || this.isPaused) return;
     this.isRunning = true;
+    await this._next();
+  }
+
+  async resume(): Promise<void> {
+    if (this.isCancelled || this.isRunning) return;
+    if (!this.isPaused && this.bst.isEmpty()) return;
+    this.isPaused = false;
+    this.pauseError = undefined;
+    this.consecutiveFailures = 0;
+    this.isRunning = true;
+    this._emit();
     await this._next();
   }
 
@@ -195,6 +222,7 @@ export class BulkQueueController {
   cancel(): void {
     this.isCancelled = true;
     this.isRunning = false;
+    this.isPaused = false;
     this._stopCountdown();
     this.bst.drain().forEach((item) => {
       item.status = 'CANCELLED';
@@ -239,8 +267,13 @@ export class BulkQueueController {
     try {
       console.log(`[BulkQueueController] Starting execution of item ${item.id} for lead "${item.leadName}" (${item.leadId}) [opType: ${this.opType}]`);
       const result = await this.executor(item);
-      item.status = result.success ? 'SUCCESS' : 'FAILED';
-      if (!result.success) item.error = result.error || 'Unknown error';
+      if (result.skipped) {
+        item.status = 'SKIPPED';
+        if (result.error) item.error = result.error;
+      } else {
+        item.status = result.success ? 'SUCCESS' : 'FAILED';
+        if (!result.success) item.error = result.error || 'Unknown error';
+      }
       console.log(`[BulkQueueController] Executed item ${item.id} for lead "${item.leadName}": status = ${item.status}`, result.error ? `error: ${result.error}` : '');
     } catch (err: any) {
       item.status = 'FAILED';
@@ -249,10 +282,29 @@ export class BulkQueueController {
     }
     if (item.status === 'FAILED') {
       console.error(`[Bulk ${this.opType}] FAILED for "${item.leadName}" (${item.leadId}): ${item.error}`);
+      this.consecutiveFailures += 1;
+    } else if (item.status === 'SUCCESS') {
+      this.consecutiveFailures = 0;
     }
 
     item.completedAt = Date.now();
     this.allItems.set(item.id, item);
+
+    if (
+      item.status === 'FAILED' &&
+      this.pauseAfterConsecutiveFailures > 0 &&
+      this.consecutiveFailures >= this.pauseAfterConsecutiveFailures
+    ) {
+      this.pauseError = item.error || `Paused after ${this.consecutiveFailures} consecutive failures.`;
+      if (!this.bst.isEmpty()) {
+        this.isPaused = true;
+        this.isRunning = false;
+        this._stopCountdown();
+        this._emit();
+        return;
+      }
+    }
+
     this._emit();
 
     // MANUAL_CALL: pause and wait for advanceManualCall() signal
@@ -281,10 +333,11 @@ export class BulkQueueController {
     const items = Array.from(this.allItems.values());
     const runningItem = items.find((i) => i.status === 'RUNNING');
     const nextPending = this.bst.peekMin();
-    const done = !this.isRunning && this.bst.isEmpty();
+    const done = !this.isRunning && !this.isPaused && this.bst.isEmpty();
 
     this.onProgress({
       opType: this.opType,
+      batchId: this.batchId,
       total: items.length,
       pending: items.filter((i) => i.status === 'PENDING').length,
       running: items.filter((i) => i.status === 'RUNNING').length,
@@ -295,6 +348,9 @@ export class BulkQueueController {
       currentLeadName: runningItem?.leadName,
       nextScheduledAt: nextScheduledAt ?? nextPending?.scheduledAt,
       isComplete: done,
+      isPaused: this.isPaused,
+      pauseError: this.pauseError,
+      consecutiveFailures: this.consecutiveFailures,
       items,
     });
   }

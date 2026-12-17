@@ -36,6 +36,20 @@
       "when": 1789527884510,
       "tag": "0004_reconcile_schema_and_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1789614284510,
+      "tag": "0005_sms_indexes_and_send_attempts",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1789700684510,
+      "tag": "0006_outbound_sms_idempotency_and_opt_outs",
+      "breakpoints": true
     }
   ]
 }

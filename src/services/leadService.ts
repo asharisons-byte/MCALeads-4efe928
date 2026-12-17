@@ -1721,6 +1721,7 @@ export async function fetchLeadTimelineActivities(lead: Lead): Promise<ActivityE
         const stUpper = String(m.status || 'SENT').toUpperCase();
         const isFailed =
           stUpper === 'FAILED' ||
+          stUpper === 'TIMEOUT' ||
           stUpper === 'ERROR' ||
           stUpper === 'UNDELIVERED' ||
           stUpper === 'DELIVERY_FAILED' ||

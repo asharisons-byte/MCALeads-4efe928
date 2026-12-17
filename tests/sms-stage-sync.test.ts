@@ -181,11 +181,12 @@ test('SMS outreach advances New Lead -> Contacted, reconciles historical records
   const failedLeadAfter = allLeads.find((l: any) => l.leadId === failedSmsLead.leadId);
   assert.equal(failedLeadAfter?.leadStatus, 'Fail SMS');
 
-  // Failed SMS is still visible inside Lead's chronological SMS History with FAILED status
+  // Failed SMS attempt is recorded in sms_send_attempts (not sms_messages) and counted in counts.failed
   const failedHistory = await getDbLeadSmsHistory({ leadIdentifier: failedSmsLead.leadId });
   assert.equal(failedHistory.status, 'ok');
-  assert.equal(failedHistory.messages?.length, 1);
-  assert.equal(failedHistory.messages?.[0].status, 'FAILED');
+  assert.equal(failedHistory.messages?.length, 0);
+  assert.equal(failedHistory.attempts?.length, 1);
+  assert.equal(failedHistory.attempts?.[0].errorMessage, 'Should move to Fail SMS on failure');
   assert.equal(failedHistory.counts?.failed, 1);
 
   // Interurban Signs history contains its relinked message

@@ -95,17 +95,9 @@ function isPlaceholderOrDeprecatedPhone(raw: string, normalized: string | null):
 
 /**
  * Resolves the active Telnyx Caller ID / SMS From Number.
- * Normalizes formatted numbers to E.164 while discarding fake 555 placeholders, deprecated numbers, or invalid values.
+ * Authoritatively pinned to TELNYX_CONSTANTS.FROM_NUMBER (+18333130053) with no env overrides.
  */
 export function getAuthoritativeFromNumber(): string {
-  const envVal = getEnv('TELNYX_FROM_NUMBER') || getEnv('VITE_TELNYX_FROM_NUMBER');
-  if (envVal) {
-    const cleaned = stripWrappingQuotes(envVal);
-    const normalized = normalizeTelnyxPhoneE164(cleaned);
-    if (normalized && !isPlaceholderOrDeprecatedPhone(cleaned, normalized)) {
-      return normalized;
-    }
-  }
   return TELNYX_CONSTANTS.FROM_NUMBER;
 }
 
@@ -140,12 +132,10 @@ export function getAuthoritativeSipUsername(): string {
 }
 
 /**
- * Resolves the active Telnyx 10DLC Messaging Profile ID.
+ * Resolves the active Telnyx 10DLC Messaging Profile ID from config.
  */
 export function getAuthoritativeMessagingProfileId(): string {
-  const envVal = getEnv('TELNYX_MESSAGING_PROFILE_ID');
-  const cleaned = envVal ? stripWrappingQuotes(envVal) : '';
-  return cleaned || TELNYX_CONSTANTS.MESSAGING_PROFILE_ID;
+  return TELNYX_CONSTANTS.MESSAGING_PROFILE_ID;
 }
 
 /**

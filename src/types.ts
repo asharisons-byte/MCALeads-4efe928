@@ -243,6 +243,7 @@ export type SMSStatus =
   | 'SENT'
   | 'DELIVERED'
   | 'FAILED'
+  | 'TIMEOUT'
   | 'RECEIVED'
   | 'OPTED_OUT';
 
@@ -290,6 +291,7 @@ export interface SMSMessage {
   direction: CommunicationDirection;
   content: string;
   status: SMSStatus;
+  error_code?: string;
   provider_message_id?: string;
   sms_type?: SMSType;
   personalization_level?: PersonalizationLevel;

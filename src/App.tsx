@@ -12,12 +12,7 @@ import {
   getCurrentClientPortalSession,
 } from './services/clientPortalService';
 
-function lazyNamed<T extends Record<string, any>, K extends keyof T>(
-  loader: () => Promise<T>,
-  exportName: K
-) {
-  return React.lazy(() => loader().then((m) => ({ default: m[exportName] })));
-}
+import { lazyNamed, lazyDefault } from './utils/lazyRetry';
 
 const Dashboard = lazyNamed(() => import('./components/Dashboard'), 'Dashboard');
 const LeadsPage = lazyNamed(() => import('./components/LeadsPage'), 'LeadsPage');
@@ -29,7 +24,7 @@ const AddLeadModal = lazyNamed(() => import('./components/AddLeadModal'), 'AddLe
 const SophiaModal = lazyNamed(() => import('./components/SophiaModal'), 'SophiaModal');
 const AgencySettings = lazyNamed(() => import('./components/AgencySettings'), 'AgencySettings');
 const IntegrationsView = lazyNamed(() => import('./components/IntegrationsView'), 'IntegrationsView');
-const TeamPage = React.lazy(() => import('./components/TeamPage'));
+const TeamPage = lazyDefault(() => import('./components/TeamPage'));
 const LeadListsView = lazyNamed(() => import('./components/LeadListsView'), 'LeadListsView');
 const AnalyticsView = lazyNamed(() => import('./components/AnalyticsView'), 'AnalyticsView');
 const EmailOutreachView = lazyNamed(() => import('./components/EmailOutreachView'), 'EmailOutreachView');
@@ -64,7 +59,7 @@ const ClientLoginView = lazyNamed(
   () => import('./components/client-portal/ClientLoginView'),
   'ClientLoginView'
 );
-const AcceptInvitePage = React.lazy(() => import('./components/AcceptInvitePage.js'));
+const AcceptInvitePage = lazyDefault(() => import('./components/AcceptInvitePage.js'));
 
 const ViewLoadingFallback = () => (
   <div className="flex flex-1 items-center justify-center p-12 text-slate-400">
@@ -94,11 +89,10 @@ const ModalLoadingFallback = () => (
 import { getEmailDrafts } from './services/emailService';
 import {
   getSMSMessages,
-  fetchUnreadSMSSummary,
-  reconcileSmsStatusOnServer,
+  subscribeSharedSmsPoller,
+  runSharedSmsPoll,
   backfillLocalSmsToServer,
   normalizePhoneLast10,
-  getAuthToken,
   messageMatchesLead,
 } from './services/messagingService';
 import { getCommunications } from './services/communicationService';
@@ -764,33 +758,13 @@ export function App() {
       const loadedActivities = getActivities();
       setActivities(loadedActivities);
 
-      // Upload any historical browser-only SMS to Neon first (0 requests when local store is empty),
-      // then run server reconciliation if needed
+      // Upload any historical browser-only SMS to Neon (0 requests when local store is empty);
+      // stage reconciliation runs daily via server cron (/api/cron/reconcile-sms)
       await backfillLocalSmsToServer(loadedLeads).catch(() => null);
-      const reconcileRes = await reconcileSmsStatusOnServer().catch(() => null);
 
       const messages = await getSMSMessages(undefined, false);
       if (!active) return;
       setSmsCount(messages.length);
-
-      // Only re-fetch /api/leads if reconciliation actually corrected stage statuses on the server
-      if (reconcileRes && reconcileRes.correctedLeads > 0) {
-        const refreshed = await getLeads();
-        if (!active) return;
-        if (!getLastLeadsFetchError() && refreshed.length > 0) {
-          const merged = mergeOptimisticContacted(refreshed);
-          setLeads(merged);
-          setSelectedLead((prev) =>
-            prev
-              ? merged.find(
-                  (l) =>
-                    l.lead_id === prev.lead_id ||
-                    (prev.id !== undefined && l.id !== undefined && String(l.id) === String(prev.id))
-                ) || prev
-              : prev
-          );
-        }
-      }
       initSyncedRef.current = true;
 
       const activePortalSession = getCurrentClientPortalSession();
@@ -806,24 +780,9 @@ export function App() {
 
   const lastUnreadSigRef = useRef<string | null>(null);
 
-  const refreshUnreadSms = useCallback(async () => {
-    if (!firebaseUser || accessDenied.denied) {
-      lastUnreadSigRef.current = null;
-      setUnreadSmsByLead({});
-      return;
-    }
-    try {
-      const { unreadByLead, unreadMessages } = await fetchUnreadSMSSummary(true);
-      const safeMap = unreadByLead || {};
+  const handleUnreadSnapshot = useCallback(
+    async (safeMap: Record<string, LeadSMSUnreadInfo>) => {
       setUnreadSmsByLead(safeMap);
-
-      if (typeof window !== 'undefined' && Array.isArray(unreadMessages)) {
-        window.dispatchEvent(
-          new CustomEvent('mca-unread-sms-sync', {
-            detail: { unreadMessages },
-          })
-        );
-      }
 
       const nextSig = Object.keys(safeMap)
         .sort()
@@ -832,8 +791,8 @@ export function App() {
       const prevSig = lastUnreadSigRef.current;
       lastUnreadSigRef.current = nextSig;
 
-      // Whenever unread SMS state changes (e.g., new live inbound reply arrived), incrementally sync messages
-      // and only refresh leads if an unread lead is new or still shows New Lead locally
+      // Whenever unread SMS state changes (e.g., new live inbound reply arrived), refresh messages count
+      // and refresh leads only if an unread lead is new or still shows New Lead locally
       if (prevSig !== null && prevSig !== nextSig) {
         const syncedMsgs = await getSMSMessages(undefined, false);
         setSmsCount(syncedMsgs.length);
@@ -870,10 +829,13 @@ export function App() {
           }
         }
       }
-    } catch (e) {
-      console.warn('Unread SMS refresh skipped', e);
-    }
-  }, [firebaseUser, accessDenied.denied, mergeOptimisticContacted]);
+    },
+    [mergeOptimisticContacted]
+  );
+
+  const refreshUnreadSms = useCallback(() => {
+    void runSharedSmsPoll({ force: true });
+  }, []);
 
   useEffect(() => {
     if (!firebaseUser || accessDenied.denied) {
@@ -882,83 +844,18 @@ export function App() {
       return;
     }
 
-    refreshUnreadSms();
-
-    // SSE: instant push when inbound SMS arrives
-    let es: EventSource | null = null;
-    let reconnectTimer: number | null = null;
-    let disposed = false;
-    let sseConnected = false;
-    let lastFocusRefreshAt = 0;
-
-    const refreshWithCooldown = () => {
-      const now = Date.now();
-      if (now - lastFocusRefreshAt < 2500) return;
-      lastFocusRefreshAt = now;
-      refreshUnreadSms();
-    };
-
-    const connectSse = () => {
-      if (disposed) return;
-      getAuthToken().then((token) => {
-        if (!token || disposed) return;
-        es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
-        es.onopen = () => {
-          sseConnected = true;
-        };
-        es.onmessage = (e) => {
-          try {
-            const data = JSON.parse(e.data);
-            if (data.type === 'new-sms') {
-              refreshUnreadSms();
-              window.dispatchEvent(new CustomEvent('mca-new-sms'));
-            } else if (data.type === 'sms-failed') {
-              scheduleStageRefresh();
-            }
-          } catch {}
-        };
-        es.onerror = () => {
-          sseConnected = false;
-          es?.close();
-          es = null;
-          // Auto-reconnect after 5s — handles Vercel 30s function timeout drops
-          if (!disposed) {
-            if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = null;
-              if (!disposed && firebaseUser && !accessDenied.denied) connectSse();
-            }, 5000);
-          }
-        };
-      });
-    };
-    connectSse();
-
-    // Use a 25s fallback poll when SSE is active, or 10s when disconnected
-    let tickCount = 0;
-    const pollTimer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      tickCount += 1;
-      if (!sseConnected || tickCount % 2 === 0) {
-        refreshUnreadSms();
-      }
-    }, 12000);
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        refreshWithCooldown();
-      }
-    };
-
-    const onWindowFocus = () => {
-      refreshWithCooldown();
-    };
+    const unsubscribe = subscribeSharedSmsPoller(
+      (snapshot) => {
+        void handleUnreadSnapshot(snapshot.unreadByLead || {});
+      },
+      { immediate: true }
+    );
 
     const onUnreadChanged = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
       if (detail?.markAll === true) {
         setUnreadSmsByLead({});
-        refreshUnreadSms();
+        void runSharedSmsPoll({ force: true });
         return;
       }
       const targetLeadId = detail?.leadId ? String(detail.leadId) : undefined;
@@ -974,22 +871,21 @@ export function App() {
           return updated;
         });
       }
-      refreshUnreadSms();
+      void runSharedSmsPoll({ force: true });
     };
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('focus', onWindowFocus);
-    window.addEventListener('sms-unread-changed', onUnreadChanged);
-    return () => {
-      disposed = true;
-      window.clearInterval(pollTimer);
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      es?.close();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('focus', onWindowFocus);
-      window.removeEventListener('sms-unread-changed', onUnreadChanged);
+    const onMcaNewSmsNoop = () => {
+      // Kept as a compatibility no-op event hook after SSE removal
     };
-  }, [firebaseUser, accessDenied.denied, refreshUnreadSms]);
+
+    window.addEventListener('sms-unread-changed', onUnreadChanged);
+    window.addEventListener('mca-new-sms', onMcaNewSmsNoop);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('sms-unread-changed', onUnreadChanged);
+      window.removeEventListener('mca-new-sms', onMcaNewSmsNoop);
+    };
+  }, [firebaseUser, accessDenied.denied, handleUnreadSnapshot]);
 
   useLayoutEffect(() => {
     const container = document.querySelector('.hud-main-content');

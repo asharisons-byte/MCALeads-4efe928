@@ -71,39 +71,24 @@ import { SMSConversationView } from './SMSConversationView';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
 
-const AuditDetailModal = React.lazy(() =>
-  import('./AuditDetailModal').then((m) => ({ default: m.AuditDetailModal }))
+import { lazyNamed } from '../utils/lazyRetry';
+const AuditDetailModal = lazyNamed(() => import('./AuditDetailModal'), 'AuditDetailModal');
+const ProposalDetailModal = lazyNamed(() => import('./ProposalDetailModal'), 'ProposalDetailModal');
+const AuditGenerationModal = lazyNamed(
+  () => import('./AuditGenerationModal'),
+  'AuditGenerationModal'
 );
-const ProposalDetailModal = React.lazy(() =>
-  import('./ProposalDetailModal').then((m) => ({ default: m.ProposalDetailModal }))
+const ProposalCreationModal = lazyNamed(
+  () => import('./ProposalCreationModal'),
+  'ProposalCreationModal'
 );
-const AuditGenerationModal = React.lazy(() =>
-  import('./AuditGenerationModal').then((m) => ({ default: m.AuditGenerationModal }))
-);
-const ProposalCreationModal = React.lazy(() =>
-  import('./ProposalCreationModal').then((m) => ({ default: m.ProposalCreationModal }))
-);
-const FollowUpModal = React.lazy(() =>
-  import('./FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
-);
-const CommunicationModal = React.lazy(() =>
-  import('./CommunicationModal').then((m) => ({ default: m.CommunicationModal }))
-);
-const EmailComposerModal = React.lazy(() =>
-  import('./EmailComposerModal').then((m) => ({ default: m.EmailComposerModal }))
-);
-const SMSComposerModal = React.lazy(() =>
-  import('./SMSComposerModal').then((m) => ({ default: m.SMSComposerModal }))
-);
-const SMSHistoryModal = React.lazy(() =>
-  import('./SMSHistoryModal').then((m) => ({ default: m.SMSHistoryModal }))
-);
-const DialerModal = React.lazy(() =>
-  import('./DialerModal').then((m) => ({ default: m.DialerModal }))
-);
-const SophiaAICallModal = React.lazy(() =>
-  import('./SophiaAICallModal').then((m) => ({ default: m.SophiaAICallModal }))
-);
+const FollowUpModal = lazyNamed(() => import('./FollowUpModal'), 'FollowUpModal');
+const CommunicationModal = lazyNamed(() => import('./CommunicationModal'), 'CommunicationModal');
+const EmailComposerModal = lazyNamed(() => import('./EmailComposerModal'), 'EmailComposerModal');
+const SMSComposerModal = lazyNamed(() => import('./SMSComposerModal'), 'SMSComposerModal');
+const SMSHistoryModal = lazyNamed(() => import('./SMSHistoryModal'), 'SMSHistoryModal');
+const DialerModal = lazyNamed(() => import('./DialerModal'), 'DialerModal');
+const SophiaAICallModal = lazyNamed(() => import('./SophiaAICallModal'), 'SophiaAICallModal');
 import { logGmbStatus } from '../utils/gmbDiagnostic';
 import { validateYelpUrl, YELP_URL_PLACEHOLDER, toAccessibleYelpHref } from '../utils/yelpUrl';
 import {

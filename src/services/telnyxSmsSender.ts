@@ -1,8 +1,11 @@
-import { createHash } from 'crypto';
 import {
+  TELNYX_CONSTANTS,
   getAuthoritativeFromNumber,
   getAuthoritativeMessagingProfileId,
 } from '../config/telnyxConfig.js';
+
+export const ALLOWED_SMS_FROM_NUMBERS = new Set<string>([TELNYX_CONSTANTS.FROM_NUMBER]);
+export const DEFAULT_TELNYX_TIMEOUT_MS = 15_000;
 
 export interface SendTelnyxSmsParams {
   apiKey: string;
@@ -11,38 +14,93 @@ export interface SendTelnyxSmsParams {
   preferredFromNumber?: string;
   preferredMessagingProfileId?: string;
   envFromNumber?: string;
-  envMessagingProfileId?: string;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
 
+export type TelnyxSendOutcome = 'SENT' | 'FAILED' | 'UNKNOWN';
+
 export interface SendTelnyxSmsResult {
   ok: boolean;
+  outcome: TelnyxSendOutcome;
   httpStatus: number;
   providerMessageId?: string;
   fromNumber: string;
   messagingProfileId?: string;
-  autoResolved: boolean;
+  timedOut?: boolean;
+  retryAfterMs?: number;
   errorDetail?: string;
   telnyxErrorCode?: string;
-  accountId?: string;
+  sanitizedText?: string;
+  warnings?: string[];
   rawError?: any;
 }
 
-interface CachedSenderConfig {
-  fromNumber?: string;
-  messagingProfileId?: string;
-  expiresAt: number;
-}
-
-const CACHE_TTL_MS = 10 * 60 * 1000;
-const senderCacheByKeyHash = new Map<string, CachedSenderConfig>();
-
-function hashApiKey(apiKey: string): string {
-  return createHash('sha256').update(apiKey).digest('hex');
-}
+const MIN_SEND_INTERVAL_PER_NUMBER_MS = 1000;
+const MAX_SERVER_RETRY_AFTER_WAIT_MS = 20_000;
+const senderThrottleQueue = new Map<string, Promise<void>>();
+const senderNextAllowedAt = new Map<string, number>();
 
 export function clearTelnyxSmsSenderCache(): void {
-  senderCacheByKeyHash.clear();
+  senderThrottleQueue.clear();
+  senderNextAllowedAt.clear();
+}
+
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs: number = Date.now()
+): number | undefined {
+  if (!headerValue) return undefined;
+  const raw = String(headerValue).trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.round(seconds * 1000);
+    }
+  }
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) {
+    return Math.max(0, parsedDate - nowMs);
+  }
+  return undefined;
+}
+
+async function acquireSenderThrottleSlot(fromNumber?: string): Promise<void> {
+  const key = normalizeE164Phone(fromNumber) || TELNYX_CONSTANTS.FROM_NUMBER;
+  const prev = senderThrottleQueue.get(key) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  senderThrottleQueue.set(key, gate);
+
+  try {
+    await prev;
+    const now = Date.now();
+    const nextAllowed = senderNextAllowedAt.get(key) || 0;
+    const waitMs = Math.max(0, nextAllowed - now);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    senderNextAllowedAt.set(key, Date.now() + MIN_SEND_INTERVAL_PER_NUMBER_MS);
+  } finally {
+    release();
+  }
+}
+
+function recordSenderBackoff(fromNumber: string | undefined, status: number, retryAfterMs?: number): void {
+  if (status !== 429 && status < 500) return;
+  const key = normalizeE164Phone(fromNumber) || TELNYX_CONSTANTS.FROM_NUMBER;
+  const backoffMs =
+    retryAfterMs !== undefined && Number.isFinite(retryAfterMs)
+      ? Math.min(Math.max(retryAfterMs, MIN_SEND_INTERVAL_PER_NUMBER_MS), MAX_SERVER_RETRY_AFTER_WAIT_MS)
+      : MIN_SEND_INTERVAL_PER_NUMBER_MS;
+  const targetTs = Date.now() + backoffMs;
+  const current = senderNextAllowedAt.get(key) || 0;
+  if (targetTs > current) {
+    senderNextAllowedAt.set(key, targetTs);
+  }
 }
 
 export function normalizeE164Phone(phone?: string): string | null {
@@ -56,6 +114,96 @@ export function normalizeE164Phone(phone?: string): string | null {
   return null;
 }
 
+// Standard GSM-7 basic + extended character sets plus LF/CR
+const GSM7_ALLOWED_CHARS = new Set(
+  Array.from(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1BÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà" +
+      '^{}\\[~]|€'
+  )
+);
+
+export function sanitizeSmsBody(input: string): {
+  text: string;
+  warnings: string[];
+  hasNonGsm: boolean;
+  length: number;
+} {
+  const text = String(input || '')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    .trim();
+
+  const warnings: string[] = [];
+  let hasNonGsm = false;
+  for (const ch of text) {
+    if (!GSM7_ALLOWED_CHARS.has(ch)) {
+      hasNonGsm = true;
+      break;
+    }
+  }
+
+  if (hasNonGsm) {
+    warnings.push('Message contains non-GSM characters and may incur UCS-2 segmentation.');
+  }
+  if (text.length > 160) {
+    warnings.push(`Message length (${text.length} chars) exceeds 160 characters.`);
+  }
+
+  if (warnings.length > 0) {
+    console.warn(`[SMS Sanitize] ${warnings.join(' ')}`);
+  }
+
+  return {
+    text,
+    warnings,
+    hasNonGsm,
+    length: text.length,
+  };
+}
+
+export function resolveAndValidateSenderNumber(options?: {
+  requestedFromNumber?: string;
+  envFromNumber?: string;
+}): { ok: boolean; fromNumber: string; errorDetail?: string } {
+  const authoritative = getAuthoritativeFromNumber();
+
+  const rawEnvFrom =
+    options?.envFromNumber !== undefined
+      ? options.envFromNumber
+      : process.env.TELNYX_FROM_NUMBER || process.env.VITE_TELNYX_FROM_NUMBER;
+  const trimmedEnvFrom = rawEnvFrom ? String(rawEnvFrom).trim().replace(/^['"]+|['"]+$/g, '').trim() : '';
+  if (trimmedEnvFrom) {
+    const normalizedEnv = normalizeE164Phone(trimmedEnvFrom);
+    if (!normalizedEnv || !ALLOWED_SMS_FROM_NUMBERS.has(normalizedEnv)) {
+      return {
+        ok: false,
+        fromNumber: authoritative,
+        errorDetail: `Configured sender override "${trimmedEnvFrom}" is not in the authorized SMS sender allowlist (${authoritative}).`,
+      };
+    }
+  }
+
+  const trimmedRequested = options?.requestedFromNumber
+    ? String(options.requestedFromNumber).trim().replace(/^['"]+|['"]+$/g, '').trim()
+    : '';
+  if (trimmedRequested) {
+    const normalizedRequested = normalizeE164Phone(trimmedRequested);
+    if (!normalizedRequested || !ALLOWED_SMS_FROM_NUMBERS.has(normalizedRequested)) {
+      return {
+        ok: false,
+        fromNumber: authoritative,
+        errorDetail: `Sender number "${trimmedRequested}" is not in the authorized SMS sender allowlist (${authoritative}).`,
+      };
+    }
+    return { ok: true, fromNumber: normalizedRequested };
+  }
+
+  return { ok: true, fromNumber: authoritative };
+}
+
 async function safeParseTelnyxJson(res: Response): Promise<{ json: any; text: string }> {
   const text = await res.text().catch(() => '');
   if (!text) return { json: {}, text: '' };
@@ -66,468 +214,147 @@ async function safeParseTelnyxJson(res: Response): Promise<{ json: any; text: st
   }
 }
 
-function extractAccountIdFromDetail(detail: string): string | undefined {
-  const match = detail.match(/account\s+['"]([0-9a-f-]{8,})['"]/i);
-  return match?.[1];
-}
-
-function isRecoverableAccountMismatch(status: number, errCode: string, detail: string): boolean {
-  if (status !== 400 && status !== 403 && status !== 404 && status !== 422) {
-    return false;
-  }
-  const normalizedCode = String(errCode || '').trim();
-  if (
-    ['10004', '10010', '10009', '10011', '40300', '40310', '40001', '40002', '40003'].includes(
-      normalizedCode
-    )
-  ) {
-    return true;
-  }
-  return /not associated with the account|messaging.?profile|does not belong|invalid.*(from|source)|source\s*number|not authorized to send|sender.*invalid/i.test(
-    detail
-  );
-}
-
-interface TelnyxPhoneNumberRecord {
-  phone_number?: string;
-  status?: string;
-  messaging_profile_id?: string | null;
-  messaging_profile_name?: string | null;
-  features?: Array<{ name?: string } | string>;
-}
-
-interface TelnyxMessagingProfileRecord {
-  id?: string;
-  name?: string;
-  enabled?: boolean;
-  number_pool_settings?: any;
-}
-
-async function discoverTelnyxAccountSender(
-  apiKey: string,
-  fetchFn: typeof fetch,
-  envFromNumber?: string,
-  envMessagingProfileId?: string
-): Promise<{
-  fromNumber?: string;
-  messagingProfileId?: string;
-  ownedNumbers: string[];
-  candidates: Array<{ fromNumber: string; messagingProfileId?: string }>;
-  enabledProfileIds: string[];
-}> {
-  const headers = {
-    Authorization: `Bearer ${apiKey}`,
-    'Content-Type': 'application/json',
-  };
-
-  const [numbersRes, profilesRes] = await Promise.all([
-    fetchFn('https://api.telnyx.com/v2/phone_numbers?page[size]=50', { headers }).catch(() => null),
-    fetchFn('https://api.telnyx.com/v2/messaging_profiles?page[size]=20', { headers }).catch(() => null),
-  ]);
-
-  let numbers: TelnyxPhoneNumberRecord[] = [];
-  if (numbersRes && numbersRes.ok) {
-    const parsed = await safeParseTelnyxJson(numbersRes);
-    if (Array.isArray(parsed.json?.data)) {
-      numbers = parsed.json.data;
-    }
-  }
-
-  let profiles: TelnyxMessagingProfileRecord[] = [];
-  if (profilesRes && profilesRes.ok) {
-    const parsed = await safeParseTelnyxJson(profilesRes);
-    if (Array.isArray(parsed.json?.data)) {
-      profiles = parsed.json.data;
-    }
-  }
-
-  const enabledProfiles = profiles.filter((p) => p?.id && p.enabled !== false);
-  const enabledProfileIds = enabledProfiles.map((p) => String(p.id));
-  const validProfileIds = new Set(enabledProfileIds);
-
-  // If phone_numbers list was empty or unavailable, check numbers attached to enabled messaging profiles
-  if (numbers.length === 0 && enabledProfileIds.length > 0) {
-    const profileNumberLists = await Promise.all(
-      enabledProfileIds.slice(0, 5).map(async (pid) => {
-        const res = await fetchFn(
-          `https://api.telnyx.com/v2/messaging_profiles/${encodeURIComponent(pid)}/phone_numbers?page[size]=50`,
-          { headers }
-        ).catch(() => null);
-        if (!res || !res.ok) return [] as TelnyxPhoneNumberRecord[];
-        const parsed = await safeParseTelnyxJson(res);
-        const rows = Array.isArray(parsed.json?.data) ? parsed.json.data : [];
-        return rows.map((row: any) => ({
-          ...row,
-          messaging_profile_id: row?.messaging_profile_id || pid,
-        }));
-      })
-    );
-    numbers = profileNumberLists.flat();
-  }
-
-  const activeNumbers = numbers.filter(
-    (n) => n?.phone_number && (!n.status || String(n.status).toLowerCase() === 'active')
-  );
-  const candidatePool =
-    activeNumbers.length > 0 ? activeNumbers : numbers.filter((n) => Boolean(n?.phone_number));
-  const ownedNumbers = Array.from(
-    new Set(
-      candidatePool
-        .map((n) => normalizeE164Phone(n.phone_number) || String(n.phone_number || '').trim())
-        .filter(Boolean)
-    )
-  );
-
-  if (candidatePool.length === 0) {
-    return { ownedNumbers, candidates: [], enabledProfileIds };
-  }
-
-  const normalizedEnvFrom = normalizeE164Phone(envFromNumber);
-
-  const hasSmsFeature = (n: TelnyxPhoneNumberRecord): boolean => {
-    if (!Array.isArray(n.features)) return false;
-    return n.features.some((f) => {
-      const name = typeof f === 'string' ? f : f?.name || '';
-      return name.toLowerCase().includes('sms') || name.toLowerCase().includes('mms');
-    });
-  };
-
-  const scoreRecord = (n: TelnyxPhoneNumberRecord): number => {
-    const num = normalizeE164Phone(n.phone_number);
-    let score = 0;
-    if (normalizedEnvFrom && num === normalizedEnvFrom) score += 100;
-    if (n.messaging_profile_id) score += 20;
-    if (hasSmsFeature(n)) score += 10;
-    if (!n.status || String(n.status).toLowerCase() === 'active') score += 5;
-    return score;
-  };
-
-  const sortedPool = [...candidatePool].sort((a, b) => scoreRecord(b) - scoreRecord(a));
-  const resolveProfileForRecord = (record: TelnyxPhoneNumberRecord): string | undefined => {
-    if (
-      record.messaging_profile_id &&
-      (validProfileIds.size === 0 || validProfileIds.has(record.messaging_profile_id))
-    ) {
-      return record.messaging_profile_id;
-    }
-    if (envMessagingProfileId && validProfileIds.has(envMessagingProfileId.trim())) {
-      return envMessagingProfileId.trim();
-    }
-    if (enabledProfileIds.length > 0) {
-      return enabledProfileIds[0];
-    }
-    return undefined;
-  };
-
-  const candidates: Array<{ fromNumber: string; messagingProfileId?: string }> = sortedPool.flatMap(
-    (rec) => {
-      const fromNumber =
-        normalizeE164Phone(rec.phone_number) || String(rec.phone_number || '').trim();
-      if (!fromNumber) return [];
-      return [
-        {
-          fromNumber,
-          messagingProfileId: resolveProfileForRecord(rec),
-        },
-      ];
-    }
-  );
-
-  const chosen = candidates[0];
-
-  return {
-    fromNumber: chosen?.fromNumber,
-    messagingProfileId: chosen?.messagingProfileId,
-    ownedNumbers,
-    candidates,
-    enabledProfileIds,
-  };
-}
-
-async function postTelnyxMessage(
-  apiKey: string,
-  fetchFn: typeof fetch,
-  payload: { from?: string; to: string; text: string; messaging_profile_id?: string }
-) {
-  const body: Record<string, string> = {
-    to: payload.to,
-    text: payload.text,
-  };
-  if (payload.from) {
-    body.from = payload.from;
-  }
-  if (payload.messaging_profile_id) {
-    body.messaging_profile_id = payload.messaging_profile_id;
-  }
-
-  const res = await fetchFn('https://api.telnyx.com/v2/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
+export async function sendTelnyxSms(params: SendTelnyxSmsParams): Promise<SendTelnyxSmsResult> {
+  const fetchFn = params.fetchImpl || fetch;
+  const senderCheck = resolveAndValidateSenderNumber({
+    requestedFromNumber: params.preferredFromNumber,
+    envFromNumber: params.envFromNumber,
   });
 
-  const parsed = await safeParseTelnyxJson(res);
-  return { res, data: parsed.json, rawText: parsed.text };
-}
+  if (!senderCheck.ok) {
+    return {
+      ok: false,
+      outcome: 'FAILED',
+      httpStatus: 400,
+      fromNumber: senderCheck.fromNumber,
+      telnyxErrorCode: 'INVALID_SENDER',
+      errorDetail: senderCheck.errorDetail,
+    };
+  }
 
-export async function sendTelnyxSmsWithAutoDiscovery(
-  params: SendTelnyxSmsParams
-): Promise<SendTelnyxSmsResult> {
-  const fetchFn = params.fetchImpl || fetch;
+  const fromNumber = senderCheck.fromNumber;
+  const messagingProfileId =
+    params.preferredMessagingProfileId || getAuthoritativeMessagingProfileId();
+
   const normalizedTo = normalizeE164Phone(params.to);
   if (!normalizedTo) {
     return {
       ok: false,
+      outcome: 'FAILED',
       httpStatus: 400,
-      fromNumber:
-        normalizeE164Phone(params.preferredFromNumber) || getAuthoritativeFromNumber(),
-      autoResolved: false,
-      errorDetail: `Invalid recipient phone number: "${params.to}". Expected a valid 10+ digit phone number.`,
+      fromNumber,
+      messagingProfileId,
+      errorDetail: `Invalid recipient phone number: "${params.to}". Expected a valid E.164 phone number.`,
     };
   }
 
-  const keyHash = hashApiKey(params.apiKey);
-  const now = Date.now();
-  const cached = senderCacheByKeyHash.get(keyHash);
-  const activeCache = cached && cached.expiresAt > now ? cached : undefined;
-
-  const fallbackFrom = getAuthoritativeFromNumber();
-  const rawInitialFrom = activeCache
-    ? activeCache.fromNumber
-    : params.preferredFromNumber || fallbackFrom;
-  const initialFrom = activeCache
-    ? activeCache.fromNumber
-      ? normalizeE164Phone(activeCache.fromNumber) || activeCache.fromNumber
-      : undefined
-    : normalizeE164Phone(rawInitialFrom) || fallbackFrom;
-  const initialProfile =
-    activeCache !== undefined
-      ? activeCache.messagingProfileId
-      : params.preferredMessagingProfileId ?? getAuthoritativeMessagingProfileId();
-
-  const firstAttempt = await postTelnyxMessage(params.apiKey, fetchFn, {
-    from: initialFrom,
-    to: normalizedTo,
-    text: params.text,
-    messaging_profile_id: initialProfile,
-  });
-
-  if (firstAttempt.res.ok) {
-    const resolvedFrom =
-      firstAttempt.data?.data?.from?.phone_number || initialFrom || fallbackFrom;
-    return {
-      ok: true,
-      httpStatus: firstAttempt.res.status,
-      providerMessageId: firstAttempt.data?.data?.id,
-      fromNumber: resolvedFrom,
-      messagingProfileId: initialProfile,
-      autoResolved: Boolean(activeCache),
-    };
-  }
-
-  const firstErrObj = firstAttempt.data?.errors?.[0] || {};
-  const firstCode = String(firstErrObj?.code || '');
-  const firstDetail =
-    firstErrObj?.detail ||
-    firstErrObj?.title ||
-    (firstAttempt.rawText && !firstAttempt.rawText.trim().startsWith('<')
-      ? firstAttempt.rawText.slice(0, 300)
-      : `Telnyx HTTP ${firstAttempt.res.status}`);
-  const accountId = extractAccountIdFromDetail(firstDetail);
-  const effectiveInitialFrom = initialFrom || fallbackFrom;
-
-  // If cached config stopped working or default sender/profile is invalid or belongs to another account, try safe fallbacks
-  if (isRecoverableAccountMismatch(firstAttempt.res.status, firstCode, firstDetail)) {
-    senderCacheByKeyHash.delete(keyHash);
-
-    const envFromRaw =
-      params.envFromNumber ??
-      process.env.TELNYX_FROM_NUMBER ??
-      process.env.VITE_TELNYX_FROM_NUMBER;
-    const envFromNormalized = normalizeE164Phone(envFromRaw);
-    const envProfileRaw =
-      params.envMessagingProfileId ?? process.env.TELNYX_MESSAGING_PROFILE_ID;
-    const envProfile = envProfileRaw && envProfileRaw.trim() ? envProfileRaw.trim() : undefined;
-
-    const triedKeys = new Set<string>([`${initialFrom || ''}|${initialProfile || ''}`]);
-    const candidates: Array<{ fromNumber?: string; messagingProfileId?: string; source: string }> = [];
-    const enqueueCandidate = (
-      fromNumber: string | null | undefined,
-      messagingProfileId: string | undefined,
-      source: string
-    ) => {
-      const normalizedFrom = fromNumber ? normalizeE164Phone(fromNumber) || fromNumber : undefined;
-      if (!normalizedFrom && !messagingProfileId) return;
-      const key = `${normalizedFrom || ''}|${messagingProfileId || ''}`;
-      if (triedKeys.has(key)) return;
-      triedKeys.add(key);
-      candidates.push({ fromNumber: normalizedFrom, messagingProfileId, source });
-    };
-
-    const isProfileOnlyError =
-      /messaging.?profile/i.test(firstDetail) && !/not associated with the account/i.test(firstDetail);
-
-    // 1. If the error looks profile-specific, immediately try the same number without explicit messaging_profile_id
-    if (isProfileOnlyError && initialFrom && initialProfile) {
-      enqueueCandidate(initialFrom, undefined, 'number-default-profile');
-    }
-
-    // 2. Discover all owned numbers & profiles from Telnyx account API
-    const discovered = await discoverTelnyxAccountSender(
-      params.apiKey,
-      fetchFn,
-      envFromRaw,
-      envProfile
-    );
-
-    for (const disc of discovered.candidates) {
-      enqueueCandidate(disc.fromNumber, disc.messagingProfileId, 'discovered-account-sender');
-      if (disc.messagingProfileId) {
-        enqueueCandidate(disc.fromNumber, undefined, 'discovered-sender-number-profile');
-      }
-      for (const profileId of discovered.enabledProfileIds) {
-        enqueueCandidate(disc.fromNumber, profileId, 'discovered-sender-alt-profile');
-      }
-    }
-
-    // 3. Explicit envFromNumber fallback (covers API keys without phone_numbers:read scope)
-    if (envFromNormalized) {
-      if (envProfile) {
-        enqueueCandidate(envFromNormalized, envProfile, 'env-from-with-profile');
-      }
-      enqueueCandidate(envFromNormalized, undefined, 'env-from-number-profile');
-      for (const profileId of discovered.enabledProfileIds) {
-        enqueueCandidate(envFromNormalized, profileId, 'env-from-discovered-profile');
-      }
-    }
-
-    // 4. Retry initialFrom without explicit messaging_profile_id (or with discovered enabled profiles)
-    if (initialFrom) {
-      if (initialProfile) {
-        enqueueCandidate(initialFrom, undefined, 'initial-from-number-profile');
-      }
-      for (const profileId of discovered.enabledProfileIds) {
-        enqueueCandidate(initialFrom, profileId, 'initial-from-discovered-profile');
-      }
-    }
-
-    // 5. Messaging Profile Number Pool fallback (no explicit `from` when profile manages its own sender pool)
-    for (const profileId of discovered.enabledProfileIds) {
-      enqueueCandidate(undefined, profileId, 'discovered-profile-number-pool');
-    }
-    if (envProfile) {
-      enqueueCandidate(undefined, envProfile, 'env-profile-number-pool');
-    }
-
-    let lastFailure: {
-      status: number;
-      fromNumber: string;
-      messagingProfileId?: string;
-      errCode: string;
-      detail: string;
-      rawData: any;
-    } | null = null;
-
-    for (const candidate of candidates) {
-      const attempt = await postTelnyxMessage(params.apiKey, fetchFn, {
-        from: candidate.fromNumber,
-        to: normalizedTo,
-        text: params.text,
-        messaging_profile_id: candidate.messagingProfileId,
-      });
-
-      if (attempt.res.ok) {
-        const resolvedFrom =
-          candidate.fromNumber ||
-          attempt.data?.data?.from?.phone_number ||
-          effectiveInitialFrom;
-        senderCacheByKeyHash.set(keyHash, {
-          fromNumber: candidate.fromNumber,
-          messagingProfileId: candidate.messagingProfileId,
-          expiresAt: Date.now() + CACHE_TTL_MS,
-        });
-        console.log(
-          `[SMS Send] Auto-resolved Telnyx sender ${resolvedFrom} (${candidate.source}, profile ${candidate.messagingProfileId || 'number-default'}).`
-        );
-        return {
-          ok: true,
-          httpStatus: attempt.res.status,
-          providerMessageId: attempt.data?.data?.id,
-          fromNumber: resolvedFrom,
-          messagingProfileId: candidate.messagingProfileId,
-          autoResolved: true,
-        };
-      }
-
-      const attemptErrObj = attempt.data?.errors?.[0] || {};
-      lastFailure = {
-        status: attempt.res.status,
-        fromNumber: candidate.fromNumber || effectiveInitialFrom,
-        messagingProfileId: candidate.messagingProfileId,
-        errCode: String(attemptErrObj?.code || firstCode),
-        detail:
-          attemptErrObj?.detail ||
-          attemptErrObj?.title ||
-          `Telnyx HTTP ${attempt.res.status}`,
-        rawData: attempt.data,
-      };
-    }
-
-    if (lastFailure && discovered.fromNumber) {
-      return {
-        ok: false,
-        httpStatus:
-          lastFailure.status >= 400 && lastFailure.status < 500 ? 422 : 502,
-        fromNumber: lastFailure.fromNumber,
-        messagingProfileId: lastFailure.messagingProfileId,
-        autoResolved: false,
-        telnyxErrorCode: lastFailure.errCode,
-        accountId,
-        rawError: lastFailure.rawData,
-        errorDetail: `Telnyx rejected SMS for account${accountId ? ` ${accountId}` : ''}. Tried configured number ${effectiveInitialFrom} and account number ${discovered.fromNumber}: ${lastFailure.detail}`,
-      };
-    }
-
-    if (discovered.ownedNumbers.length === 0) {
-      return {
-        ok: false,
-        httpStatus: 422,
-        fromNumber: effectiveInitialFrom,
-        messagingProfileId: initialProfile,
-        autoResolved: false,
-        telnyxErrorCode: firstCode,
-        accountId,
-        rawError: firstAttempt.data,
-        errorDetail: `Telnyx authorization failed (${firstDetail}, code ${firstCode}): '${effectiveInitialFrom}' is not associated with account${accountId ? ` '${accountId}'` : ''} for the configured TELNYX_API_KEY, and no active numbers were found on that account. Update TELNYX_API_KEY or TELNYX_FROM_NUMBER in environment variables to match an active SMS-enabled Telnyx number.`,
-      };
-    }
-
+  const sanitized = sanitizeSmsBody(params.text);
+  if (!sanitized.text) {
     return {
       ok: false,
-      httpStatus: 422,
-      fromNumber: effectiveInitialFrom,
-      messagingProfileId: initialProfile,
-      autoResolved: false,
-      telnyxErrorCode: firstCode,
-      accountId,
-      rawError: firstAttempt.data,
-      errorDetail: `Telnyx rejected sender '${effectiveInitialFrom}' (code ${firstCode}${accountId ? `, account '${accountId}'` : ''}; account numbers: ${discovered.ownedNumbers.slice(0, 5).join(', ')}). ${firstDetail}`,
+      outcome: 'FAILED',
+      httpStatus: 400,
+      fromNumber,
+      messagingProfileId,
+      sanitizedText: sanitized.text,
+      warnings: sanitized.warnings,
+      errorDetail: 'SMS content cannot be empty.',
     };
   }
 
+  await acquireSenderThrottleSlot(fromNumber);
+
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' && params.timeoutMs > 0
+      ? params.timeoutMs
+      : DEFAULT_TELNYX_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetchFn('https://api.telnyx.com/v2/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        from: fromNumber,
+        to: normalizedTo,
+        text: sanitized.text,
+        ...(messagingProfileId ? { messaging_profile_id: messagingProfileId } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    clearTimeout(timeoutHandle);
+    const isAbort =
+      err?.name === 'AbortError' ||
+      /aborted|abort|timed?\s*out/i.test(String(err?.message || ''));
+    return {
+      ok: false,
+      outcome: 'UNKNOWN',
+      timedOut: isAbort,
+      httpStatus: isAbort ? 408 : 502,
+      fromNumber,
+      messagingProfileId,
+      sanitizedText: sanitized.text,
+      warnings: sanitized.warnings,
+      telnyxErrorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
+      errorDetail: isAbort
+        ? `Telnyx SMS request timed out after ${timeoutMs}ms`
+        : err?.message || 'Telnyx network failure',
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
+
+  const retryAfterMs =
+    res.status === 429 || res.status >= 500
+      ? parseRetryAfterMs(res.headers?.get?.('retry-after'))
+      : undefined;
+  recordSenderBackoff(fromNumber, res.status, retryAfterMs);
+
+  const parsed = await safeParseTelnyxJson(res);
+  const data = parsed.json;
+
+  if (res.ok) {
+    const providerMessageId = data?.data?.id ? String(data.data.id) : undefined;
+    return {
+      ok: true,
+      outcome: 'SENT',
+      httpStatus: res.status,
+      providerMessageId,
+      fromNumber: data?.data?.from?.phone_number || fromNumber,
+      messagingProfileId,
+      sanitizedText: sanitized.text,
+      warnings: sanitized.warnings,
+    };
+  }
+
+  const errObj = data?.errors?.[0] || {};
+  const errCode = errObj?.code !== undefined && errObj?.code !== null ? String(errObj.code) : '';
+  const detail =
+    errObj?.detail ||
+    errObj?.title ||
+    (parsed.text && !parsed.text.trim().startsWith('<')
+      ? parsed.text.slice(0, 300)
+      : `Telnyx HTTP ${res.status}`);
+
+  const isIndeterminate = res.status === 408 || res.status >= 500;
   return {
     ok: false,
-    httpStatus:
-      firstAttempt.res.status >= 400 && firstAttempt.res.status < 500 ? 422 : 502,
-    fromNumber: effectiveInitialFrom,
-    messagingProfileId: initialProfile,
-    autoResolved: false,
-    telnyxErrorCode: firstCode,
-    accountId,
-    rawError: firstAttempt.data,
-    errorDetail: firstDetail,
+    outcome: isIndeterminate ? 'UNKNOWN' : 'FAILED',
+    timedOut: res.status === 408,
+    httpStatus: res.status,
+    fromNumber,
+    messagingProfileId,
+    retryAfterMs,
+    telnyxErrorCode: errCode || (res.status === 408 ? 'TIMEOUT' : undefined),
+    sanitizedText: sanitized.text,
+    warnings: sanitized.warnings,
+    rawError: data,
+    errorDetail: detail,
   };
 }

@@ -9,6 +9,7 @@ import {
 import {
   getSMSMessages,
   getCachedSMSMessages,
+  subscribeSharedSmsPoller,
   getOptOutRegistry,
   messageMatchesLead,
   normalizePhoneLast10,
@@ -21,13 +22,15 @@ import {
   runNoReplySmsArchive,
   updateNoReplySmsArchiveSettings,
   NoReplySmsArchiveSummary,
+  isSmsFailureStatus,
 } from '../services/messagingService';
-const SMSComposerModal = React.lazy(() =>
-  import('./SMSComposerModal').then((m) => ({ default: m.SMSComposerModal }))
-);
+import { lazyNamed } from '../utils/lazyRetry';
+const SMSComposerModal = lazyNamed(() => import('./SMSComposerModal'), 'SMSComposerModal');
+const SMSExportModal = lazyNamed(() => import('./SMSExportModal'), 'SMSExportModal');
 import { SMSConversationView } from './SMSConversationView';
-const SophiaSmsAnalyzerPanel = React.lazy(() =>
-  import('./SophiaSmsAnalyzerPanel').then((m) => ({ default: m.SophiaSmsAnalyzerPanel }))
+const SophiaSmsAnalyzerPanel = lazyNamed(
+  () => import('./SophiaSmsAnalyzerPanel'),
+  'SophiaSmsAnalyzerPanel'
 );
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import { formatMmsPreviewText } from '../utils/smsMedia';
@@ -52,6 +55,7 @@ import {
   Archive,
   RefreshCw,
   AlertCircle,
+  Download,
 } from 'lucide-react';
 
 interface SMSOutreachViewProps {
@@ -135,6 +139,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [runningArchiveMode, setRunningArchiveMode] = useState<'all' | '3d' | 'toggle' | null>(null);
   const [confirmArchiveMode, setConfirmArchiveMode] = useState<'all' | '3d' | null>(null);
   const [archiveNotice, setArchiveNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const canManageAutoArchive = useMemo(() => {
     const roleUpper = String(currentUserRole || '').trim().toUpperCase().replace(/\s+/g, '_');
@@ -158,68 +163,38 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    let inFlight: Promise<void> | null = null;
-    let lastFetchAt = 0;
 
-    function fetchMessages(force = true) {
-      if (inFlight) return inFlight;
-      lastFetchAt = Date.now();
-      inFlight = getSMSMessages(undefined, force)
-        .then((msgs) => {
-          if (!cancelled) {
-            setMessages(msgs);
-          }
-        })
-        .finally(() => {
-          inFlight = null;
-        });
-      return inFlight;
-    }
-
-    const fetchWithCooldown = () => {
-      if (Date.now() - lastFetchAt < 2500) return;
-      void fetchMessages(true);
-    };
-
-    void fetchMessages(true);
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') {
-        void fetchMessages(true);
-      }
-    }, 20000); // fallback poll alongside SSE push
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        fetchWithCooldown();
+    const syncLocalMessages = () => {
+      if (!cancelled) {
+        setMessages(getCachedSMSMessages());
       }
     };
-    const onFocus = () => {
-      fetchWithCooldown();
-    };
-    const onSseNewSms = () => {
-      void fetchMessages(true);
+
+    const unsubscribe = subscribeSharedSmsPoller(
+      () => {
+        syncLocalMessages();
+      },
+      { syncMessages: true, immediate: true }
+    );
+
+    const onMcaNewSmsNoop = () => {
+      // Compatibility no-op listener after SSE removal
     };
     const onCacheUpdated = () => {
-      if (!cancelled) {
-        setMessages(getCachedSMSMessages());
-      }
+      syncLocalMessages();
     };
     const onUnreadChanged = () => {
-      if (!cancelled) {
-        setMessages(getCachedSMSMessages());
-      }
+      syncLocalMessages();
     };
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('focus', onFocus);
-    window.addEventListener('mca-new-sms', onSseNewSms);
+
+    window.addEventListener('mca-new-sms', onMcaNewSmsNoop);
     window.addEventListener('sms-messages-updated', onCacheUpdated);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
     loadArchiveSummary();
     return () => {
       cancelled = true;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('focus', onFocus);
-      window.removeEventListener('mca-new-sms', onSseNewSms);
+      unsubscribe();
+      window.removeEventListener('mca-new-sms', onMcaNewSmsNoop);
       window.removeEventListener('sms-messages-updated', onCacheUpdated);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);
     };
@@ -468,7 +443,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     const uniqueLeadIds = new Set<string>();
 
     for (const m of uniqueMessages) {
-      if (m.direction === 'OUTBOUND') outbound++;
+      if (m.direction === 'OUTBOUND' && !isSmsFailureStatus(m.status)) outbound++;
       else if (m.direction === 'INBOUND') inbound++;
       if (isUnlinkedSmsRecord(m, resolveLeadForMessage(m))) unlinked++;
       if (isMessageUnread(m)) unreadInbound++;
@@ -500,8 +475,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       const resolvedLead = resolveLeadForMessage(m);
       const isUnlinked = isUnlinkedSmsRecord(m, resolvedLead);
 
-      // Tab filter
-      if (filterTab === 'OUTBOUND' && m.direction !== 'OUTBOUND') return false;
+      // Tab filter (exclude failed/timeout attempts from Outbound)
+      if (filterTab === 'OUTBOUND' && (m.direction !== 'OUTBOUND' || isSmsFailureStatus(m.status))) return false;
       if (filterTab === 'INBOUND' && m.direction !== 'INBOUND') return false;
       if (filterTab === 'UNLINKED' && !isUnlinked) return false;
       if (filterTab === 'OPTED_OUT' && !m.opt_out_status && m.status !== 'OPTED_OUT') return false;
@@ -567,6 +542,14 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setIsExportModalOpen(true)}
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold shadow-md flex items-center gap-2 transition-all"
+          >
+            <Download className="w-4 h-4 text-sky-400" />
+            <span>Export SMS</span>
+          </button>
           {leads.length > 0 && (
             <button
               id="new-sms-btn"
@@ -942,7 +925,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   const lead = resolveLeadForMessage(msg);
                   const isUnlinked = isUnlinkedSmsRecord(msg, lead);
                   const isOutbound = msg.direction === 'OUTBOUND';
-                  const isFailed = msg.status === 'FAILED';
+                  const isFailed = isSmsFailureStatus(msg.status);
+                  const isTimeout = String(msg.status || '').toUpperCase() === 'TIMEOUT';
                   const unread = isMessageUnread(msg);
                   const displayMs = getLatestSMSMessageTimestampMs(msg);
                   const displayTimeLabel =
@@ -995,7 +979,12 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                             {isOutbound ? (
                               <>
                                 <ArrowUpRight className="w-3 h-3" />
-                                {isFailed ? 'Failed Outbound' : 'Outbound'}
+                                {isTimeout
+                                  ? 'Timeout Outbound'
+                                  : isFailed
+                                  ? 'Failed Outbound'
+                                  : 'Outbound'}
+                                {isFailed && msg.error_code ? ` (${msg.error_code})` : ''}
                               </>
                             ) : (
                               <>
@@ -1181,6 +1170,16 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             onSMSSent={() => {
               refreshData();
             }}
+          />
+        </Suspense>
+      )}
+
+      {/* SMS Export Modal */}
+      {isExportModalOpen && (
+        <Suspense fallback={null}>
+          <SMSExportModal
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
           />
         </Suspense>
       )}

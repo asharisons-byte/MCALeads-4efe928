@@ -71,4 +71,29 @@ test('Drizzle configuration, forward-only reconciliation migration, .env.example
       `${relPath} must not contain localhost:8000 fallback`
     );
   }
+
+  // 7. Migration 0006 is registered sequentially and manual 0007 is NOT registered in journal
+  assert.equal(journal.entries[6].idx, 6);
+  assert.equal(journal.entries[6].tag, '0006_outbound_sms_idempotency_and_opt_outs');
+  assert.equal(
+    journal.entries.some((e: any) => String(e.tag || '').includes('0007')),
+    false,
+    'Manual 0007 cleanup script must NOT be registered in drizzle/meta/_journal.json'
+  );
+  const mig0006 = fs.readFileSync(
+    path.join(ROOT, 'drizzle/0006_outbound_sms_idempotency_and_opt_outs.sql'),
+    'utf8'
+  );
+  assert.match(mig0006, /CREATE TABLE IF NOT EXISTS "sms_opt_outs"/);
+  assert.match(mig0006, /"sms_send_attempts_idempotency_key_uniq"/);
+  assert.match(mig0006, /UPDATE "sms_messages"\s+SET "status" = UPPER\("status"\)/);
+
+  const manual0007 = fs.readFileSync(
+    path.join(ROOT, 'drizzle/manual/0007_cleanup_local_failed_rows.sql'),
+    'utf8'
+  );
+  assert.match(manual0007, /sms_messages_bak_20261216/);
+  assert.match(manual0007, /BEGIN;/);
+  assert.match(manual0007, /COMMIT;/);
+  assert.equal(/needs_reanalysis\s*=\s*true/i.test(manual0007), false);
 });

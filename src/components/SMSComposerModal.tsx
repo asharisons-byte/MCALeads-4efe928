@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Lead,
   SMSType,
@@ -14,6 +14,8 @@ import {
   sendOutboundSMS,
   calculateSmsSegments,
   getLeadSMSHistory,
+  generateSmsIdempotencyKey,
+  isSmsFailureStatus,
 } from '../services/messagingService';
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import {
@@ -72,6 +74,11 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const idempotencyKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    idempotencyKeyRef.current = null;
+  }, [lead.lead_id, content, smsType, isOpen]);
 
   // Embedded SMS History state
   const [historyMessages, setHistoryMessages] = useState<SMSMessage[]>([]);
@@ -204,7 +211,7 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
     let incoming = 0;
     let failed = 0;
     for (const m of historyMessages) {
-      if (m.status === 'FAILED') {
+      if (isSmsFailureStatus(m.status)) {
         failed += 1;
       } else if (m.direction === 'INBOUND') {
         incoming += 1;
@@ -223,9 +230,10 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   const filteredHistoryMessages = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
     const list = historyMessages.filter((m) => {
-      if (historyFilter === 'OUTGOING' && (m.direction !== 'OUTBOUND' || m.status === 'FAILED')) return false;
+      const isFailure = isSmsFailureStatus(m.status);
+      if (historyFilter === 'OUTGOING' && (m.direction !== 'OUTBOUND' || isFailure)) return false;
       if (historyFilter === 'INCOMING' && m.direction !== 'INBOUND') return false;
-      if (historyFilter === 'FAILED' && m.status !== 'FAILED') return false;
+      if (historyFilter === 'FAILED' && !isFailure) return false;
       if (q) {
         const contentMatch = m.content.toLowerCase().includes(q);
         const statusMatch = m.status.toLowerCase().includes(q);
@@ -266,10 +274,13 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
   }
 
   async function handleConfirmSend() {
-    if (!eligibility.canSend || !content.trim()) return;
+    if (!eligibility.canSend || !content.trim() || isSending) return;
 
     setIsSending(true);
     setErrorMessage(null);
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = generateSmsIdempotencyKey(`composer_${lead.lead_id}`);
+    }
 
     try {
       const result = await sendOutboundSMS({
@@ -278,8 +289,11 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
         smsType,
         personalizationLevel,
         recipientPhone: phoneVal.e164 || phoneVal.display,
+        idempotencyKey: idempotencyKeyRef.current,
+        allowResend: true,
       });
 
+      idempotencyKeyRef.current = null;
       setShowConfirm(false);
       await loadSmsHistory();
       if (onSMSSent) {
@@ -288,6 +302,9 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
       onClose();
     } catch (err: any) {
       console.error('Send SMS error', err);
+      if (err?.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 429) {
+        idempotencyKeyRef.current = null;
+      }
       setErrorMessage(err.message || 'Failed to send SMS.');
       setShowConfirm(false);
       await loadSmsHistory();
@@ -468,7 +485,8 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
               ) : (
                 filteredHistoryMessages.map((msg) => {
                   const isInbound = msg.direction === 'INBOUND';
-                  const isFailed = msg.status === 'FAILED';
+                  const isFailed = isSmsFailureStatus(msg.status);
+                  const isTimeout = String(msg.status || '').toUpperCase() === 'TIMEOUT';
                   const isOptOut = msg.status === 'OPTED_OUT' || msg.opt_out_status;
                   const eventTimestamp = msg.sent_at || msg.received_at || msg.created_at;
 
@@ -524,7 +542,8 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
                             ) : (
                               <Check className="w-3 h-3" />
                             )}
-                            {msg.status}
+                            {isTimeout ? 'TIMEOUT' : msg.status}
+                            {msg.error_code ? ` (${msg.error_code})` : ''}
                           </span>
 
                           {msg.sms_type && (

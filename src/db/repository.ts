@@ -159,10 +159,38 @@ let inMemoryIntegrations: any[] = [
 ];
 let inMemoryUsers: Array<{ id: number; uid: string; email: string; displayName: string; role: string; status: string; organizationId?: number }> = [];
 let inMemorySmsReadStates: Array<{ id: number; smsMessageId: number; leadId: number; userId: number; isRead: boolean; readAt: Date | null; createdAt: Date }> = [];
+let inMemorySmsSendAttempts: Array<{
+  id: number;
+  idempotencyKey: string | null;
+  batchId: string | null;
+  leadId: number | null;
+  organizationId: number | null;
+  phone: string;
+  phoneE164: string | null;
+  fromNumber: string | null;
+  status: 'RESERVED' | 'SENT' | 'FAILED' | 'UNKNOWN';
+  httpStatus: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  externalMessageId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}> = [];
+let inMemorySmsOptOuts: Array<{
+  id: number;
+  phoneE164: string;
+  source: string;
+  createdAt: Date;
+}> = [];
 const inFlightSmsByExternalId = new Map<string, Promise<any>>();
 const inFlightWebhookEventsByExternalId = new Map<string, Promise<any>>();
+const inFlightRecipientLocks = new Map<string, Promise<any>>();
 let nextInMemorySmsId = 100001;
 let nextInMemorySmsReadStateId = 1;
+let nextInMemorySmsAttemptId = 1;
+let nextInMemorySmsOptOutId = 1;
+let smsSendAttemptsInitPromise: Promise<void> | null = null;
+let smsOptOutsInitPromise: Promise<void> | null = null;
 let smsReadInitPromise: Promise<void> | null = null;
 let cachedTrackingStartedAt: Date | null = null;
 let leadsYelpColumnInitPromise: Promise<void> | null = null;
@@ -408,6 +436,7 @@ export function isFailedSmsStatus(status?: string | null): boolean {
   const norm = String(status || '').trim().toUpperCase();
   return (
     norm === 'FAILED' ||
+    norm === 'TIMEOUT' ||
     norm === 'ERROR' ||
     norm === 'UNDELIVERED' ||
     norm === 'DELIVERY_FAILED' ||
@@ -749,16 +778,16 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
             active_lead_id,
             MIN(msg_ts) FILTER (
               WHERE (
-                (dir IN ('outbound', '') AND st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
-                OR (dir = 'inbound' AND st NOT IN ('OPTED_OUT','FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
+                (dir IN ('outbound', '') AND st NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
+                OR (dir = 'inbound' AND st NOT IN ('OPTED_OUT','FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED'))
               )
             ) AS earliest_qualified_ts,
             MAX(msg_ts) FILTER (
               WHERE dir IN ('outbound', '')
-                AND st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+                AND st NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
             ) AS latest_outbound_ts,
             MAX(msg_ts) FILTER (
-              WHERE st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+              WHERE st NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
             ) AS latest_activity_ts
           FROM sms_matched
           GROUP BY active_lead_id
@@ -771,7 +800,7 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
           FROM activities a
           JOIN leads l ON l.id = a.lead_id AND l.deleted_at IS NULL
           WHERE a.activity_type IN ('sms_sent', 'sms_delivered')
-            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
           GROUP BY a.lead_id
         ),
         qualified_leads AS (
@@ -897,13 +926,13 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
             CASE
               WHEN c.dir = 'inbound' AND c.st = 'OPTED_OUT' THEN 'contact_opted_out'
               WHEN c.dir = 'inbound' THEN 'sms_received'
-              WHEN c.st IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'sms_failed'
+              WHEN c.st IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'sms_failed'
               ELSE 'sms_sent'
             END,
             CASE
               WHEN c.dir = 'inbound' AND c.st = 'OPTED_OUT' THEN 'Contact Opted Out via SMS (' || COALESCE(c.phone, '') || ')'
               WHEN c.dir = 'inbound' THEN 'Inbound SMS Received from ' || COALESCE(c.phone, '')
-              WHEN c.st IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'SMS Failed to ' || COALESCE(c.phone, '')
+              WHEN c.st IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED') THEN 'SMS Failed to ' || COALESCE(c.phone, '')
               ELSE 'SMS Sent to ' || COALESCE(c.phone, '')
             END,
             LEFT(COALESCE(c.message, ''), 120),
@@ -998,14 +1027,14 @@ export async function getDbSmsDiagnostics() {
   const res: any = await db.execute(sql.raw(`
     SELECT
       (SELECT count(*)::int FROM sms_messages) AS total_sms_messages,
-      (SELECT count(*)::int FROM sms_messages WHERE LOWER(COALESCE(direction, 'outbound')) = 'outbound' AND UPPER(COALESCE(status, 'SENT')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS outbound_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE LOWER(COALESCE(direction, 'outbound')) = 'outbound' AND UPPER(COALESCE(status, 'SENT')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS outbound_sms_messages,
       (SELECT count(*)::int FROM sms_messages WHERE LOWER(COALESCE(direction, '')) = 'inbound') AS inbound_sms_messages,
-      (SELECT count(*)::int FROM sms_messages WHERE UPPER(COALESCE(status, '')) IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS failed_sms_messages,
+      (SELECT count(*)::int FROM sms_messages WHERE UPPER(COALESCE(status, '')) IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')) AS failed_sms_messages,
       (SELECT count(*)::int FROM sms_messages WHERE lead_id IS NULL) AS orphan_sms_messages,
       (SELECT count(*)::int FROM leads WHERE deleted_at IS NULL AND (lead_status IS NULL OR LOWER(REGEXP_REPLACE(TRIM(lead_status), '[-_\\s]+', ' ', 'g')) IN ('', 'new', 'new lead', 'new leads')) AND (
         EXISTS (
           SELECT 1 FROM sms_messages m
-          WHERE UPPER(COALESCE(m.status, 'SENT')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+          WHERE UPPER(COALESCE(m.status, 'SENT')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
             AND (
               m.lead_id = leads.id
               OR (
@@ -1059,7 +1088,10 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
       try {
         await db.execute(sql.raw(`
           ALTER TABLE sms_messages ADD COLUMN IF NOT EXISTS media_urls JSONB;
+          ALTER TABLE sms_messages ADD COLUMN IF NOT EXISTS error_code TEXT;
           ALTER TABLE sms_messages ALTER COLUMN lead_id DROP NOT NULL;
+        `));
+        await db.execute(sql.raw(`
           CREATE TABLE IF NOT EXISTS sms_read_states (
             id SERIAL PRIMARY KEY,
             sms_message_id INTEGER NOT NULL REFERENCES sms_messages(id) ON DELETE CASCADE,
@@ -1263,17 +1295,24 @@ export function __resetInMemorySmsTestState() {
   inMemoryClients = [];
   inMemoryAiContent = [];
   inMemoryOrphanSms = [];
+  inMemorySmsSendAttempts = [];
+  inMemorySmsOptOuts = [];
   inMemoryWebhookEvents = [];
   inMemoryDedupBackups = [];
   inMemoryDedupDismissals = new Set<string>();
   inFlightSmsByExternalId.clear();
   inFlightWebhookEventsByExternalId.clear();
+  inFlightRecipientLocks.clear();
   leadDedupProtectionInitPromise = null;
   leadsYelpColumnInitPromise = null;
   leadDedupBackupsInitPromise = null;
   leadDedupDismissalsInitPromise = null;
+  smsSendAttemptsInitPromise = null;
+  smsOptOutsInitPromise = null;
   nextInMemorySmsId = 100001;
   nextInMemorySmsReadStateId = 1;
+  nextInMemorySmsAttemptId = 1;
+  nextInMemorySmsOptOutId = 1;
   inMemoryAutoArchiveSettings = {
     enabled: true,
     afterDays: 3,
@@ -1315,6 +1354,9 @@ export async function initDatabaseDefaults() {
 
   try {
     await ensureLeadDeduplicationProtection();
+    await ensureSmsReadStatesInitialized();
+    await ensureSmsSendAttemptsTable();
+    await ensureSmsOptOutsTable();
     await reconcileDbContactedFromSms(true);
     runAutoArchiveNoReplySmsIfDue({ force: true }).catch((err: any) => {
       console.warn('[Auto-Archive SMS] Startup sweep warning:', err?.message);
@@ -3942,7 +3984,900 @@ export async function addDbLeadEmail(leadId: string | number, emailData: any) {
   return emailMsg;
 }
 
+export function normalizePhoneToE164(phone?: string | null): string | null {
+  const raw = String(phone || '').trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!raw) return null;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  if (raw.startsWith('+') && digits.length >= 8 && digits.length <= 15) return `+${digits}`;
+  if (digits.length >= 8 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+export async function withSmsRecipientLock<T>(
+  phoneE164: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = normalizePhoneToE164(phoneE164) || String(phoneE164 || '').trim() || '__default__';
+  const prev = inFlightRecipientLocks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  inFlightRecipientLocks.set(key, chained);
+
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    release();
+    if (inFlightRecipientLocks.get(key) === chained) {
+      inFlightRecipientLocks.delete(key);
+    }
+  }
+}
+
+async function ensureSmsSendAttemptsTable(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!smsSendAttemptsInitPromise) {
+    smsSendAttemptsInitPromise = (async () => {
+      try {
+        await db.execute(
+          sql.raw(`
+            CREATE TABLE IF NOT EXISTS "sms_send_attempts" (
+              "id" serial PRIMARY KEY NOT NULL,
+              "idempotency_key" text,
+              "batch_id" text,
+              "lead_id" integer REFERENCES "leads"("id") ON DELETE SET NULL,
+              "organization_id" integer DEFAULT 1,
+              "phone" text NOT NULL,
+              "phone_e164" text,
+              "from_number" text,
+              "status" text DEFAULT 'FAILED' NOT NULL,
+              "http_status" integer,
+              "error_code" text,
+              "error_message" text,
+              "external_message_id" text,
+              "created_at" timestamp DEFAULT now() NOT NULL,
+              "updated_at" timestamp DEFAULT now() NOT NULL
+            );
+            ALTER TABLE "sms_send_attempts" ADD COLUMN IF NOT EXISTS "idempotency_key" text;
+            ALTER TABLE "sms_send_attempts" ADD COLUMN IF NOT EXISTS "phone_e164" text;
+            ALTER TABLE "sms_send_attempts" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'FAILED' NOT NULL;
+            ALTER TABLE "sms_send_attempts" ADD COLUMN IF NOT EXISTS "external_message_id" text;
+            ALTER TABLE "sms_send_attempts" ADD COLUMN IF NOT EXISTS "updated_at" timestamp DEFAULT now() NOT NULL;
+            ALTER TABLE "sms_send_attempts" ALTER COLUMN "error_message" DROP NOT NULL;
+            CREATE INDEX IF NOT EXISTS "sms_send_attempts_batch_id_idx" ON "sms_send_attempts" ("batch_id");
+            CREATE INDEX IF NOT EXISTS "sms_send_attempts_phone_idx" ON "sms_send_attempts" ("phone");
+            CREATE INDEX IF NOT EXISTS "sms_send_attempts_phone_e164_idx" ON "sms_send_attempts" ("phone_e164");
+            CREATE INDEX IF NOT EXISTS "sms_send_attempts_created_at_idx" ON "sms_send_attempts" ("created_at");
+            CREATE UNIQUE INDEX IF NOT EXISTS "sms_send_attempts_idempotency_key_uniq" ON "sms_send_attempts" ("idempotency_key") WHERE "idempotency_key" IS NOT NULL;
+          `)
+        );
+      } catch (err: any) {
+        console.warn('[SMS Send Attempts] ensure table warning:', err?.message);
+        smsSendAttemptsInitPromise = null;
+      }
+    })();
+  }
+  await smsSendAttemptsInitPromise;
+}
+
+async function ensureSmsOptOutsTable(): Promise<void> {
+  if (!isDbConfigured || !db) return;
+  if (!smsOptOutsInitPromise) {
+    smsOptOutsInitPromise = (async () => {
+      try {
+        await db.execute(
+          sql.raw(`
+            CREATE TABLE IF NOT EXISTS "sms_opt_outs" (
+              "id" serial PRIMARY KEY NOT NULL,
+              "phone_e164" text NOT NULL,
+              "source" text DEFAULT 'inbound_stop' NOT NULL,
+              "created_at" timestamp DEFAULT now() NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS "sms_opt_outs_phone_e164_uniq" ON "sms_opt_outs" ("phone_e164");
+          `)
+        );
+      } catch (err: any) {
+        console.warn('[SMS Opt Outs] ensure table warning:', err?.message);
+        smsOptOutsInitPromise = null;
+      }
+    })();
+  }
+  await smsOptOutsInitPromise;
+}
+
+export async function addPhoneToSmsOptOuts(
+  phone: string,
+  source: string = 'inbound_stop'
+): Promise<boolean> {
+  const phoneE164 = normalizePhoneToE164(phone);
+  if (!phoneE164) return false;
+
+  await ensureSmsOptOutsTable();
+  const cleanSource = String(source || 'inbound_stop').trim().slice(0, 80) || 'inbound_stop';
+  const now = new Date();
+
+  if (!inMemorySmsOptOuts.some((row) => row.phoneE164 === phoneE164)) {
+    inMemorySmsOptOuts.push({
+      id: nextInMemorySmsOptOutId++,
+      phoneE164,
+      source: cleanSource,
+      createdAt: now,
+    });
+  }
+
+  if (isDbConfigured && db) {
+    try {
+      await db.execute(sql`
+        INSERT INTO sms_opt_outs (phone_e164, source, created_at)
+        VALUES (${phoneE164}, ${cleanSource}, ${now})
+        ON CONFLICT (phone_e164) DO NOTHING
+      `);
+    } catch (err: any) {
+      console.warn('[SMS Opt Outs] DB insert warning:', err?.message);
+    }
+  }
+
+  return true;
+}
+
+export async function isPhoneInSmsOptOuts(
+  phone: string,
+  organizationId?: number | null
+): Promise<{ optedOut: boolean; source?: string }> {
+  const phoneE164 = normalizePhoneToE164(phone);
+  const last10 = getPhoneLast10(phoneE164 || phone);
+  if (!phoneE164 && !last10) return { optedOut: false };
+
+  await ensureSmsOptOutsTable();
+
+  const memOptOut = inMemorySmsOptOuts.find(
+    (row) => row.phoneE164 === phoneE164 || (last10 && getPhoneLast10(row.phoneE164) === last10)
+  );
+  if (memOptOut) {
+    return { optedOut: true, source: memOptOut.source };
+  }
+
+  for (const memLead of inMemoryLeads) {
+    if (!memLead || memLead.deletedAt) continue;
+    if (
+      organizationId !== undefined &&
+      organizationId !== null &&
+      Number(memLead.organizationId ?? 1) !== Number(organizationId)
+    ) {
+      continue;
+    }
+    const leadLast10 = getPhoneLast10(memLead.phoneE164 || memLead.phone);
+    if (!last10 || leadLast10 !== last10) continue;
+    const opted =
+      memLead.doNotContact === true ||
+      memLead.rawPayload?.sms_opt_out === true ||
+      String(memLead.rawPayload?.sms_opt_out || '').toLowerCase() === 'true';
+    if (opted) {
+      return { optedOut: true, source: 'lead_do_not_contact' };
+    }
+  }
+
+  if (isDbConfigured && db) {
+    try {
+      if (phoneE164) {
+        const optRows = await db
+          .select({ source: schema.smsOptOuts.source })
+          .from(schema.smsOptOuts)
+          .where(eq(schema.smsOptOuts.phoneE164, phoneE164))
+          .limit(1);
+        if (optRows[0]) {
+          return { optedOut: true, source: optRows[0].source || 'sms_opt_outs' };
+        }
+      }
+
+      if (last10) {
+        const leadRes: any = await db.execute(sql`
+          SELECT 1 AS hit
+          FROM leads
+          WHERE deleted_at IS NULL
+            AND (
+              do_not_contact = true
+              OR LOWER(COALESCE(raw_payload->>'sms_opt_out', '')) = 'true'
+            )
+            AND (
+              right(regexp_replace(coalesce(phone_e164, ''), '[^0-9]', '', 'g'), 10) = ${last10}
+              OR right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 10) = ${last10}
+            )
+          LIMIT 1
+        `);
+        if (leadRes?.rows?.[0]) {
+          if (phoneE164) {
+            await addPhoneToSmsOptOuts(phoneE164, 'lead_do_not_contact').catch(() => {});
+          }
+          return { optedOut: true, source: 'lead_do_not_contact' };
+        }
+      }
+    } catch (err: any) {
+      console.warn('[SMS Opt Outs] DB check warning:', err?.message);
+    }
+  }
+
+  return { optedOut: false };
+}
+
+export interface ReserveSmsSendAttemptResult {
+  duplicate: boolean;
+  attempt: {
+    id: number;
+    idempotencyKey: string | null;
+    batchId: string | null;
+    leadId: number | null;
+    organizationId: number | null;
+    phone: string;
+    phoneE164: string | null;
+    fromNumber: string | null;
+    status: 'RESERVED' | 'SENT' | 'FAILED' | 'UNKNOWN';
+    httpStatus: number | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    externalMessageId: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+  };
+}
+
+export async function reserveDbSmsSendAttempt(params: {
+  idempotencyKey: string;
+  batchId?: string | null;
+  leadId?: number | null;
+  organizationId?: number | null;
+  phone: string;
+  phoneE164: string;
+  fromNumber: string;
+}): Promise<ReserveSmsSendAttemptResult> {
+  await ensureSmsSendAttemptsTable();
+
+  const cleanKey = String(params.idempotencyKey).trim().slice(0, 200);
+  const cleanBatchId = params.batchId ? String(params.batchId).trim().slice(0, 120) : null;
+  const orgId = Number(params.organizationId ?? 1);
+  const resolvedLeadDbId =
+    params.leadId !== undefined && params.leadId !== null && Number.isFinite(Number(params.leadId))
+      ? Number(params.leadId)
+      : null;
+  const now = new Date();
+
+  if (isDbConfigured && db) {
+    const insertedRes: any = await db.execute(sql`
+      INSERT INTO sms_send_attempts (
+        idempotency_key,
+        batch_id,
+        lead_id,
+        organization_id,
+        phone,
+        phone_e164,
+        from_number,
+        status,
+        created_at,
+        updated_at
+      )
+      VALUES (
+        ${cleanKey},
+        ${cleanBatchId},
+        ${resolvedLeadDbId},
+        ${orgId},
+        ${params.phone},
+        ${params.phoneE164},
+        ${params.fromNumber},
+        'RESERVED',
+        ${now},
+        ${now}
+      )
+      ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+      RETURNING *
+    `);
+
+    const row = insertedRes?.rows?.[0];
+    if (row) {
+      const normalized = {
+        id: Number(row.id),
+        idempotencyKey: row.idempotency_key ?? cleanKey,
+        batchId: row.batch_id ?? cleanBatchId,
+        leadId: row.lead_id ?? resolvedLeadDbId,
+        organizationId: row.organization_id ?? orgId,
+        phone: row.phone ?? params.phone,
+        phoneE164: row.phone_e164 ?? params.phoneE164,
+        fromNumber: row.from_number ?? params.fromNumber,
+        status: (String(row.status || 'RESERVED').toUpperCase() as any),
+        httpStatus: row.http_status ?? null,
+        errorCode: row.error_code ?? null,
+        errorMessage: row.error_message ?? null,
+        externalMessageId: row.external_message_id ?? null,
+        createdAt: row.created_at ? new Date(row.created_at) : now,
+        updatedAt: row.updated_at ? new Date(row.updated_at) : now,
+      };
+      inMemorySmsSendAttempts.unshift(normalized);
+      return { duplicate: false, attempt: normalized };
+    }
+
+    const existingRows = await db
+      .select()
+      .from(schema.smsSendAttempts)
+      .where(eq(schema.smsSendAttempts.idempotencyKey, cleanKey))
+      .limit(1);
+    if (existingRows[0]) {
+      const existing = existingRows[0];
+      return {
+        duplicate: true,
+        attempt: {
+          id: existing.id,
+          idempotencyKey: existing.idempotencyKey ?? cleanKey,
+          batchId: existing.batchId ?? null,
+          leadId: existing.leadId ?? null,
+          organizationId: existing.organizationId ?? orgId,
+          phone: existing.phone,
+          phoneE164: existing.phoneE164 ?? null,
+          fromNumber: existing.fromNumber ?? null,
+          status: (String(existing.status || 'FAILED').toUpperCase() as any),
+          httpStatus: existing.httpStatus ?? null,
+          errorCode: existing.errorCode ?? null,
+          errorMessage: existing.errorMessage ?? null,
+          externalMessageId: existing.externalMessageId ?? null,
+          createdAt: existing.createdAt,
+          updatedAt: existing.updatedAt,
+        },
+      };
+    }
+  }
+
+  const existingMem = inMemorySmsSendAttempts.find((a) => a.idempotencyKey === cleanKey);
+  if (existingMem) {
+    return { duplicate: true, attempt: existingMem };
+  }
+
+  const memAttempt = {
+    id: nextInMemorySmsAttemptId++,
+    idempotencyKey: cleanKey,
+    batchId: cleanBatchId,
+    leadId: resolvedLeadDbId,
+    organizationId: orgId,
+    phone: params.phone,
+    phoneE164: params.phoneE164,
+    fromNumber: params.fromNumber,
+    status: 'RESERVED' as const,
+    httpStatus: null,
+    errorCode: null,
+    errorMessage: null,
+    externalMessageId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  inMemorySmsSendAttempts.unshift(memAttempt);
+  return { duplicate: false, attempt: memAttempt };
+}
+
+export async function finalizeDbSmsSendAttempt(
+  attemptId: number,
+  update: {
+    status: 'SENT' | 'FAILED' | 'UNKNOWN';
+    httpStatus?: number | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    externalMessageId?: string | null;
+    leadId?: number | null;
+  }
+) {
+  await ensureSmsSendAttemptsTable();
+  const now = new Date();
+  const cleanHttpStatus =
+    update.httpStatus !== undefined && update.httpStatus !== null && Number.isFinite(Number(update.httpStatus))
+      ? Number(update.httpStatus)
+      : null;
+  const cleanErrorCode =
+    update.errorCode !== undefined && update.errorCode !== null && String(update.errorCode).trim() !== ''
+      ? String(update.errorCode).trim().slice(0, 64)
+      : null;
+  const cleanErrorMsg =
+    update.errorMessage !== undefined && update.errorMessage !== null && String(update.errorMessage).trim() !== ''
+      ? String(update.errorMessage).trim().slice(0, 1000)
+      : null;
+  const cleanExtId =
+    update.externalMessageId !== undefined && update.externalMessageId !== null && String(update.externalMessageId).trim() !== ''
+      ? String(update.externalMessageId).trim().slice(0, 200)
+      : null;
+
+  const mem = inMemorySmsSendAttempts.find((a) => a.id === attemptId);
+  if (mem) {
+    mem.status = update.status;
+    mem.httpStatus = cleanHttpStatus;
+    mem.errorCode = cleanErrorCode;
+    mem.errorMessage = cleanErrorMsg;
+    mem.externalMessageId = cleanExtId;
+    mem.updatedAt = now;
+    if (update.leadId !== undefined && update.leadId !== null) {
+      mem.leadId = update.leadId;
+    }
+  }
+
+  if (isDbConfigured && db) {
+    try {
+      await db
+        .update(schema.smsSendAttempts)
+        .set({
+          status: update.status,
+          httpStatus: cleanHttpStatus,
+          errorCode: cleanErrorCode,
+          errorMessage: cleanErrorMsg,
+          externalMessageId: cleanExtId,
+          updatedAt: now,
+          ...(update.leadId !== undefined ? { leadId: update.leadId } : {}),
+        })
+        .where(eq(schema.smsSendAttempts.id, attemptId));
+    } catch (err: any) {
+      console.warn('[SMS Send Attempts] DB finalize warning:', err?.message);
+    }
+  }
+
+  return mem || null;
+}
+
+export async function getDbSmsSendAttemptById(attemptId: number) {
+  await ensureSmsSendAttemptsTable();
+  if (isDbConfigured && db) {
+    try {
+      const rows = await db
+        .select()
+        .from(schema.smsSendAttempts)
+        .where(eq(schema.smsSendAttempts.id, attemptId))
+        .limit(1);
+      if (rows[0]) {
+        return rows[0];
+      }
+    } catch {}
+  }
+  return inMemorySmsSendAttempts.find((a) => a.id === attemptId) || null;
+}
+
+export async function checkOutboundRecipientGuard(params: {
+  phoneE164: string;
+  smsType?: string | null;
+  allowResend?: boolean;
+  excludeAttemptId?: number;
+}): Promise<{ allowed: boolean; httpStatus?: 409; code?: string; reason?: string }> {
+  await ensureSmsSendAttemptsTable();
+  const phoneE164 = normalizePhoneToE164(params.phoneE164);
+  const last10 = getPhoneLast10(phoneE164 || params.phoneE164);
+  const isConfirmContact =
+    String(params.smsType || '').trim().toLowerCase() === 'confirm contact';
+  const allowResend = Boolean(params.allowResend);
+  const tenMinutesAgoMs = Date.now() - 10 * 60 * 1000;
+  const activeReserveCutoffMs = Date.now() - 30 * 1000;
+
+  // Check if another active reservation is currently in-flight for the same E.164 recipient
+  const memInFlight = inMemorySmsSendAttempts.find(
+    (a) =>
+      a.id !== params.excludeAttemptId &&
+      a.status === 'RESERVED' &&
+      (a.phoneE164 === phoneE164 || (last10 && getPhoneLast10(a.phone) === last10)) &&
+      a.createdAt.getTime() >= activeReserveCutoffMs
+  );
+  if (memInFlight) {
+    return {
+      allowed: false,
+      httpStatus: 409,
+      code: isConfirmContact ? 'ALREADY_CONTACTED' : 'RECENT_SEND_BLOCKED',
+      reason: 'An outbound SMS to this recipient is already in progress.',
+    };
+  }
+
+  if (isDbConfigured && db && (phoneE164 || last10)) {
+    try {
+      const activeReserveRes: any = await db.execute(sql`
+        SELECT id
+        FROM sms_send_attempts
+        WHERE status = 'RESERVED'
+          AND id <> ${params.excludeAttemptId ?? -1}
+          AND created_at >= ${new Date(activeReserveCutoffMs)}
+          AND (
+            (${phoneE164}::text IS NOT NULL AND phone_e164 = ${phoneE164})
+            OR (
+              ${last10 || ''} <> ''
+              AND length(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g')) >= 10
+              AND right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 10) = ${last10}
+            )
+          )
+        LIMIT 1
+      `);
+      if (activeReserveRes?.rows?.[0]) {
+        return {
+          allowed: false,
+          httpStatus: 409,
+          code: isConfirmContact ? 'ALREADY_CONTACTED' : 'RECENT_SEND_BLOCKED',
+          reason: 'An outbound SMS to this recipient is already in progress.',
+        };
+      }
+
+      const dbRes: any = await db.execute(sql`
+        SELECT id, COALESCE(sent_at, created_at) AS msg_ts
+        FROM sms_messages
+        WHERE LOWER(COALESCE(direction, 'outbound')) IN ('outbound', '')
+          AND UPPER(COALESCE(status, 'SENT')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+          AND (
+            (${phoneE164}::text IS NOT NULL AND phone = ${phoneE164})
+            OR (
+              ${last10 || ''} <> ''
+              AND length(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g')) >= 10
+              AND right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 10) = ${last10}
+            )
+          )
+          ${isConfirmContact ? sql`` : sql`AND COALESCE(sent_at, created_at) >= ${new Date(tenMinutesAgoMs)}`}
+        LIMIT 1
+      `);
+
+      if (dbRes?.rows?.[0]) {
+        if (isConfirmContact) {
+          return {
+            allowed: false,
+            httpStatus: 409,
+            code: 'ALREADY_CONTACTED',
+            reason: 'Recipient already has a non-failed Confirm Contact / outbound SMS on record.',
+          };
+        }
+        if (!allowResend) {
+          return {
+            allowed: false,
+            httpStatus: 409,
+            code: 'RECENT_SEND_BLOCKED',
+            reason: 'Recipient was already texted within the last 10 minutes. Enable allowResend to override.',
+          };
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Recipient Guard] DB check warning:', err?.message);
+    }
+  }
+
+  // In-memory parity
+  const checkMemMsg = (m: any): boolean => {
+    if (!m) return false;
+    const dir = String(m.direction || 'outbound').trim().toLowerCase();
+    if (dir === 'inbound') return false;
+    if (isFailedSmsStatus(m.status)) return false;
+    const mE164 = normalizePhoneToE164(m.phone);
+    const mLast10 = getPhoneLast10(m.phone);
+    const phoneMatch = (phoneE164 && mE164 === phoneE164) || (last10 && mLast10 === last10);
+    if (!phoneMatch) return false;
+    if (isConfirmContact) return true;
+    const ts = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
+    return ts >= tenMinutesAgoMs;
+  };
+
+  for (const memLead of inMemoryLeads) {
+    if (!memLead || memLead.deletedAt) continue;
+    if ((memLead.sms || []).some(checkMemMsg)) {
+      if (isConfirmContact) {
+        return {
+          allowed: false,
+          httpStatus: 409,
+          code: 'ALREADY_CONTACTED',
+          reason: 'Recipient already has a non-failed Confirm Contact / outbound SMS on record.',
+        };
+      }
+      if (!allowResend) {
+        return {
+          allowed: false,
+          httpStatus: 409,
+          code: 'RECENT_SEND_BLOCKED',
+          reason: 'Recipient was already texted within the last 10 minutes. Enable allowResend to override.',
+        };
+      }
+    }
+  }
+
+  if (inMemoryOrphanSms.some(checkMemMsg)) {
+    if (isConfirmContact) {
+      return {
+        allowed: false,
+        httpStatus: 409,
+        code: 'ALREADY_CONTACTED',
+        reason: 'Recipient already has a non-failed Confirm Contact / outbound SMS on record.',
+      };
+    }
+    if (!allowResend) {
+      return {
+        allowed: false,
+        httpStatus: 409,
+        code: 'RECENT_SEND_BLOCKED',
+        reason: 'Recipient was already texted within the last 10 minutes. Enable allowResend to override.',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+export async function recordDbSmsSendAttempt(params: {
+  idempotencyKey?: string | null;
+  batchId?: string | null;
+  leadId?: string | number | null;
+  organizationId?: number | null;
+  phone: string;
+  fromNumber?: string | null;
+  status?: 'RESERVED' | 'SENT' | 'FAILED' | 'UNKNOWN';
+  httpStatus?: number | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  externalMessageId?: string | null;
+  createdAt?: Date | string;
+  markFailSms?: boolean;
+}) {
+  await ensureSmsSendAttemptsTable();
+
+  let lead =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim() !== ''
+      ? await getDbLeadById(params.leadId)
+      : null;
+  if (lead && lead.deletedAt) lead = null;
+  if (!lead && params.phone) {
+    lead = await findLeadByPhone(String(params.phone), params.organizationId ?? undefined);
+  }
+
+  const resolvedLeadDbId = lead ? lead.id : isSafePgInt(params.leadId) ? Number(params.leadId) : null;
+  const now = parseDateSafe(params.createdAt) || new Date();
+  const cleanIdempotencyKey = params.idempotencyKey ? String(params.idempotencyKey).trim().slice(0, 200) : null;
+  const cleanBatchId = params.batchId ? String(params.batchId).trim().slice(0, 120) : null;
+  const cleanPhone = String(params.phone || (lead ? lead.phone : '') || '').trim();
+  const cleanPhoneE164 = normalizePhoneToE164(cleanPhone);
+  const cleanFrom = params.fromNumber ? String(params.fromNumber).trim().slice(0, 40) : null;
+  const cleanStatus: 'RESERVED' | 'SENT' | 'FAILED' | 'UNKNOWN' = params.status || 'FAILED';
+  const cleanHttpStatus =
+    params.httpStatus !== undefined && params.httpStatus !== null && Number.isFinite(Number(params.httpStatus))
+      ? Number(params.httpStatus)
+      : null;
+  const cleanErrorCode =
+    params.errorCode !== undefined && params.errorCode !== null && String(params.errorCode).trim() !== ''
+      ? String(params.errorCode).trim().slice(0, 64)
+      : null;
+  const cleanErrorMsg = params.errorMessage
+    ? String(params.errorMessage).trim().slice(0, 1000)
+    : cleanStatus === 'FAILED'
+    ? 'SMS send failed'
+    : null;
+  const cleanExternalMessageId = params.externalMessageId
+    ? String(params.externalMessageId).trim().slice(0, 200)
+    : null;
+  const orgId = Number(params.organizationId ?? lead?.organizationId ?? 1);
+
+  const attemptRecord: any = {
+    id: nextInMemorySmsAttemptId++,
+    idempotencyKey: cleanIdempotencyKey,
+    batchId: cleanBatchId,
+    leadId: resolvedLeadDbId,
+    organizationId: orgId,
+    phone: cleanPhone,
+    phoneE164: cleanPhoneE164,
+    fromNumber: cleanFrom,
+    status: cleanStatus,
+    httpStatus: cleanHttpStatus,
+    errorCode: cleanErrorCode,
+    errorMessage: cleanErrorMsg,
+    externalMessageId: cleanExternalMessageId,
+    createdAt: now,
+    updatedAt: now,
+    isSendAttempt: true,
+  };
+
+  if (isDbConfigured && db) {
+    try {
+      const [inserted] = await db
+        .insert(schema.smsSendAttempts)
+        .values({
+          idempotencyKey: cleanIdempotencyKey,
+          batchId: cleanBatchId,
+          leadId: resolvedLeadDbId,
+          organizationId: orgId,
+          phone: cleanPhone,
+          phoneE164: cleanPhoneE164,
+          fromNumber: cleanFrom,
+          status: cleanStatus,
+          httpStatus: cleanHttpStatus,
+          errorCode: cleanErrorCode,
+          errorMessage: cleanErrorMsg,
+          externalMessageId: cleanExternalMessageId,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      if (inserted) {
+        Object.assign(attemptRecord, inserted, { status: cleanStatus, isSendAttempt: true });
+      }
+    } catch (err: any) {
+      console.warn('[SMS Send Attempts] DB insert warning:', err?.message);
+    }
+  }
+
+  inMemorySmsSendAttempts.unshift(attemptRecord);
+
+  if (cleanStatus === 'FAILED' || cleanStatus === 'UNKNOWN') {
+    const activityTitle =
+      cleanStatus === 'UNKNOWN'
+        ? `SMS Send Indeterminate (${cleanPhone || 'Unknown'})`
+        : `SMS Failed to ${cleanPhone || 'Unknown'}`;
+    const activityDesc = (cleanErrorMsg || 'SMS send did not complete').slice(0, 160);
+    const activityMeta = {
+      attemptId: attemptRecord.id,
+      batchId: cleanBatchId,
+      publicLeadId: lead?.leadId,
+      phone: cleanPhone,
+      status: cleanStatus,
+      httpStatus: cleanHttpStatus,
+      errorCode: cleanErrorCode,
+      direction: 'OUTBOUND',
+      method: 'SMS',
+    };
+
+    inMemoryActivities.unshift({
+      id: inMemoryActivities.length + 1,
+      organizationId: orgId,
+      leadId: resolvedLeadDbId,
+      activityType: 'sms_failed',
+      title: activityTitle,
+      description: activityDesc,
+      metadata: activityMeta,
+      createdAt: now,
+    });
+
+    if (isDbConfigured && db) {
+      try {
+        await db.execute(sql`
+          INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+          VALUES (
+            ${orgId},
+            ${resolvedLeadDbId},
+            'sms_failed',
+            ${activityTitle},
+            ${activityDesc},
+            ${JSON.stringify(activityMeta)}::jsonb,
+            ${now}
+          )
+        `);
+      } catch (actErr: any) {
+        console.warn('[SMS Send Attempts] activity insert warning:', actErr?.message);
+      }
+    }
+
+    if (params.markFailSms !== false && cleanStatus === 'FAILED' && resolvedLeadDbId !== null) {
+      await markDbLeadFailSms(resolvedLeadDbId, {
+        reason: cleanErrorMsg || 'Automatic: outbound SMS failed to send',
+        externalMessageId: cleanExternalMessageId || undefined,
+        timestamp: now,
+      }).catch((err: any) => {
+        console.warn('[SMS Send Attempts] markDbLeadFailSms warning:', err?.message);
+      });
+    }
+  }
+
+  return attemptRecord;
+}
+
+export async function getDbSmsSendAttempts(options?: {
+  user?: { id: number; role: string; organizationId?: number | null };
+  batchId?: string;
+  leadIdentifier?: string | number;
+  phone?: string;
+  limit?: number;
+}) {
+  await ensureSmsSendAttemptsTable();
+  const limit = Math.min(Math.max(Number(options?.limit || 200), 1), 1000);
+  const user = options?.user;
+  const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
+  const phoneLast10 = getPhoneLast10(options?.phone);
+
+  let targetLead: any = null;
+  if (options?.leadIdentifier !== undefined && options.leadIdentifier !== '' && !isUnlinkedLeadRef(options.leadIdentifier)) {
+    targetLead = await getDbLeadById(options.leadIdentifier);
+    if (!targetLead || targetLead.deletedAt) return [];
+    if (user && !canUserAccessLead(user, targetLead)) return [];
+  }
+
+  const effectiveLast10 = phoneLast10 || (targetLead ? getPhoneLast10(targetLead.phoneE164 || targetLead.phone) : '');
+
+  if (isDbConfigured && db) {
+    try {
+      const conditions: any[] = [
+        sql`UPPER(COALESCE(${schema.smsSendAttempts.status}, 'FAILED')) IN ('FAILED', 'UNKNOWN')`,
+      ];
+      if (options?.batchId) {
+        conditions.push(eq(schema.smsSendAttempts.batchId, options.batchId));
+      }
+      if (targetLead && effectiveLast10) {
+        conditions.push(
+          or(
+            eq(schema.smsSendAttempts.leadId, targetLead.id),
+            sql`(length(regexp_replace(coalesce(${schema.smsSendAttempts.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsSendAttempts.phone}, ''), '[^0-9]', '', 'g'), 10) = ${effectiveLast10})`
+          )
+        );
+      } else if (targetLead) {
+        conditions.push(eq(schema.smsSendAttempts.leadId, targetLead.id));
+      } else if (effectiveLast10) {
+        conditions.push(
+          sql`(length(regexp_replace(coalesce(${schema.smsSendAttempts.phone}, ''), '[^0-9]', '', 'g')) >= 10 AND right(regexp_replace(coalesce(${schema.smsSendAttempts.phone}, ''), '[^0-9]', '', 'g'), 10) = ${effectiveLast10})`
+        );
+      }
+      if (userOrgId !== undefined) {
+        conditions.push(sql`COALESCE(${schema.smsSendAttempts.organizationId}, 1) = ${userOrgId}`);
+      }
+
+      const rows = await db
+        .select({
+          id: schema.smsSendAttempts.id,
+          idempotencyKey: schema.smsSendAttempts.idempotencyKey,
+          batchId: schema.smsSendAttempts.batchId,
+          leadId: schema.smsSendAttempts.leadId,
+          phone: schema.smsSendAttempts.phone,
+          phoneE164: schema.smsSendAttempts.phoneE164,
+          fromNumber: schema.smsSendAttempts.fromNumber,
+          status: schema.smsSendAttempts.status,
+          httpStatus: schema.smsSendAttempts.httpStatus,
+          errorCode: schema.smsSendAttempts.errorCode,
+          errorMessage: schema.smsSendAttempts.errorMessage,
+          externalMessageId: schema.smsSendAttempts.externalMessageId,
+          createdAt: schema.smsSendAttempts.createdAt,
+        })
+        .from(schema.smsSendAttempts)
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(schema.smsSendAttempts.createdAt), desc(schema.smsSendAttempts.id))
+        .limit(limit);
+      return rows;
+    } catch (err: any) {
+      console.warn('[SMS Send Attempts] DB query warning:', err?.message);
+    }
+  }
+
+  return inMemorySmsSendAttempts
+    .filter((a) => {
+      if (a.status !== 'FAILED' && a.status !== 'UNKNOWN') return false;
+      if (options?.batchId && a.batchId !== options.batchId) return false;
+      if (targetLead) {
+        const matchLead = a.leadId === targetLead.id;
+        const matchPhone = effectiveLast10 && getPhoneLast10(a.phone) === effectiveLast10;
+        if (!matchLead && !matchPhone) return false;
+      } else if (effectiveLast10 && getPhoneLast10(a.phone) !== effectiveLast10) {
+        return false;
+      }
+      if (userOrgId !== undefined && Number(a.organizationId ?? 1) !== userOrgId) return false;
+      return true;
+    })
+    .slice(0, limit);
+}
+
 export async function addDbLeadSms(leadId: string | number | null | undefined, smsData: any) {
+  const normalizedStatus = String(smsData?.status || 'SENT').trim().toUpperCase();
+  const isFailed = isFailedSmsStatus(normalizedStatus);
+
+  // Failures are not messages: record failed send attempts in sms_send_attempts instead of sms_messages
+  if (isFailed) {
+    return await recordDbSmsSendAttempt({
+      idempotencyKey: smsData?.idempotencyKey || null,
+      batchId: smsData?.batchId || null,
+      leadId,
+      organizationId: smsData?.organizationId ?? smsData?.user?.organizationId ?? null,
+      phone: String(smsData?.phone || ''),
+      fromNumber: smsData?.fromNumber || null,
+      status: normalizedStatus === 'TIMEOUT' ? 'UNKNOWN' : 'FAILED',
+      httpStatus: smsData?.httpStatus ?? null,
+      errorCode: smsData?.errorCode ?? null,
+      errorMessage:
+        smsData?.failureReason ||
+        smsData?.error ||
+        smsData?.message ||
+        'Automatic: outbound SMS failed to send',
+      externalMessageId:
+        smsData?.external_message_id || smsData?.externalMessageId || undefined,
+      createdAt: smsData?.sentAt || smsData?.sent_at || smsData?.createdAt,
+      markFailSms: normalizedStatus !== 'TIMEOUT',
+    });
+  }
+
   const explicitExternalMsgId = String(
     smsData?.external_message_id || smsData?.externalMessageId || ''
   ).trim();
@@ -3970,8 +4905,6 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
 
     const resolvedLeadDbId = lead ? lead.id : (isSafePgInt(leadId) ? Number(leadId) : null);
     const now = parseDateSafe(smsData?.sentAt || smsData?.sent_at || smsData?.createdAt) || new Date();
-    const normalizedStatus = String(smsData.status || 'Sent').trim();
-    const isFailed = isFailedSmsStatus(normalizedStatus);
     const direction = smsData.direction || 'Outbound';
     const normalizedDirection = String(direction).toLowerCase() === 'inbound' ? 'inbound' : 'outbound';
     const trimmedMessage = String(smsData.message || '').trim();
@@ -4076,6 +5009,10 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     }
 
     const memId = nextInMemorySmsId++;
+    const cleanErrorCode =
+      smsData?.errorCode !== undefined && smsData?.errorCode !== null && String(smsData.errorCode).trim() !== ''
+        ? String(smsData.errorCode).trim().slice(0, 64)
+        : null;
     const smsMsg = {
       id: memId,
       leadId: resolvedLeadDbId,
@@ -4084,10 +5021,11 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       mediaUrls: mediaUrlsValue,
       direction,
       status: normalizedStatus,
+      errorCode: cleanErrorCode,
       provider: smsData.provider || 'Telnyx',
       externalMessageId: externalMsgId,
       sentAt: now,
-      deliveredAt: normalizedStatus.toUpperCase() === 'DELIVERED' ? now : null,
+      deliveredAt: normalizedStatus === 'DELIVERED' ? now : null,
       createdAt: now,
     };
 
@@ -4101,7 +5039,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
         const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
         const insertRes: any = await tx.execute(sql`
           INSERT INTO sms_messages (
-            lead_id, phone, message, media_urls, direction, status, provider, external_message_id, sent_at, delivered_at, created_at
+            lead_id, phone, message, media_urls, direction, status, error_code, provider, external_message_id, sent_at, delivered_at, created_at
           )
           VALUES (
             ${dbLeadId},
@@ -4110,6 +5048,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
             ${mediaJson}::jsonb,
             ${smsMsg.direction},
             ${smsMsg.status},
+            ${smsMsg.errorCode},
             ${smsMsg.provider},
             ${smsMsg.externalMessageId},
             ${smsMsg.sentAt},
@@ -6070,6 +7009,7 @@ export async function findLeadByEmail(email: string) {
 function isInboundOptOutText(text: string): boolean {
   const trimmed = String(text || '').trim().toUpperCase();
   if (!trimmed) return false;
+  if (trimmed.includes('STOP TEXTING')) return true;
   const keywords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT'];
   return keywords.some(
     (kw) =>
@@ -6082,7 +7022,7 @@ function isInboundOptOutText(text: string): boolean {
   );
 }
 
-export async function recordDbInboundSms(params: {
+export async function recordDbInboundSmsFast(params: {
   phone: string;
   message: string;
   mediaUrls?: SmsMediaAttachment[];
@@ -6090,16 +7030,13 @@ export async function recordDbInboundSms(params: {
   aiClassification?: any;
   leadId?: string | number;
   receivedAt?: string | Date;
-}) {
+}): Promise<{
+  persistedSms: any;
+  runFollowUp: () => Promise<void>;
+}> {
   const explicitExternalId = params.externalMessageId ? String(params.externalMessageId).trim() : '';
-  if (explicitExternalId) {
-    const inFlight = inFlightSmsByExternalId.get(explicitExternalId);
-    if (inFlight) {
-      return await inFlight;
-    }
-  }
 
-  const run = async () => {
+  const insertOnly = async () => {
     await ensureSmsReadStatesInitialized();
 
     const normalizedMedia = normalizeSmsMediaList(params.mediaUrls);
@@ -6113,7 +7050,7 @@ export async function recordDbInboundSms(params: {
           .where(eq(schema.smsMessages.externalMessageId, explicitExternalId))
           .limit(1);
         if (existing[0]) {
-          return existing[0];
+          return { persistedSms: existing[0], runFollowUp: async () => {} };
         }
       } catch (err: any) {
         console.warn('[Inbound SMS] Idempotency check warning:', err?.message);
@@ -6125,12 +7062,12 @@ export async function recordDbInboundSms(params: {
         const dup = (memLead.sms || []).find(
           (m: any) => m.externalMessageId && m.externalMessageId === explicitExternalId
         );
-        if (dup) return dup;
+        if (dup) return { persistedSms: dup, runFollowUp: async () => {} };
       }
       const orphanDup = inMemoryOrphanSms.find(
         (m: any) => m.externalMessageId && m.externalMessageId === explicitExternalId
       );
-      if (orphanDup) return orphanDup;
+      if (orphanDup) return { persistedSms: orphanDup, runFollowUp: async () => {} };
     }
 
     let lead = params.leadId ? await getDbLeadById(params.leadId) : null;
@@ -6221,7 +7158,11 @@ export async function recordDbInboundSms(params: {
     }
 
     if (wasConflictExisting) {
-      return persistedSms;
+      return { persistedSms, runFollowUp: async () => {} };
+    }
+
+    if (isOptOut) {
+      await addPhoneToSmsOptOuts(params.phone, 'inbound_stop').catch(() => {});
     }
 
     if (lead) {
@@ -6245,23 +7186,6 @@ export async function recordDbInboundSms(params: {
       inMemoryOrphanSms.unshift(persistedSms);
     }
 
-    if (isDbConfigured && db && persistedSms?.id && typeof persistedSms.id === 'number') {
-      if (!leadId) {
-        console.log(`[Inbound SMS] Stored unlinked message id=${persistedSms.id} from ${params.phone}`);
-      }
-      try {
-        await db.execute(sql`
-          INSERT INTO sms_read_states (sms_message_id, lead_id, user_id, is_read, read_at, created_at)
-          SELECT ${persistedSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
-          FROM users u
-          WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
-          ON CONFLICT (sms_message_id, user_id) DO NOTHING
-        `);
-      } catch (readStateErr: any) {
-        console.warn('[Inbound SMS] Explicit unread row seed warning:', readStateErr?.message);
-      }
-    }
-
     const hasMedia = normalizedMedia.length > 0;
     const previewText = formatMmsPreviewText(params.message, normalizedMedia);
     const activityType = isOptOut ? 'contact_opted_out' : 'sms_received';
@@ -6281,6 +7205,7 @@ export async function recordDbInboundSms(params: {
       ...(hasMedia ? { mediaCount: normalizedMedia.length, mediaUrls: normalizedMedia } : {}),
     };
 
+    // Record synchronous in-memory activity immediately for idempotent concurrent webhook consistency
     inMemoryActivities.unshift({
       id: inMemoryActivities.length + 1,
       organizationId: Number(lead?.organizationId ?? 1),
@@ -6292,108 +7217,177 @@ export async function recordDbInboundSms(params: {
       createdAt: now,
     });
 
-    if (isDbConfigured && db) {
-      try {
-        await db.execute(sql`
-          INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
-          SELECT
-            ${lead?.organizationId || null},
-            ${leadId ?? null},
-            ${activityType},
-            ${activityTitle},
-            ${activityDesc},
-            ${JSON.stringify(activityMeta)}::jsonb,
-            ${now}
-          WHERE NOT EXISTS (
-            SELECT 1 FROM activities a
-            WHERE a.lead_id IS NOT DISTINCT FROM ${leadId ?? null}
-              AND a.activity_type = ${activityType}
-              AND (
-                (a.metadata->>'smsId') = ${String(persistedSms.id)}
-                OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
-              )
-          )
-        `);
-      } catch (actErr: any) {
-        console.warn('[Inbound SMS] Activity DB insert warning:', actErr?.message);
-      }
-    }
-
-    if (leadId) {
-      if (isOptOut && isDbConfigured && db) {
-        try {
-          const existingPayload = (lead?.rawPayload as Record<string, any>) || {};
-          await db
-            .update(schema.leads)
-            .set({
-              doNotContact: true,
-              rawPayload: {
-                ...existingPayload,
-                sms_opt_out: true,
-                sms_opt_out_timestamp: now.toISOString(),
-                sms_opt_out_reason: 'Contact opted out via inbound SMS',
-                last_activity_at: now.toISOString(),
-              },
-              updatedAt: now,
-            })
-            .where(eq(schema.leads.id, leadId));
-        } catch (optErr: any) {
-          console.warn('[Inbound SMS] Opt-out persistence warning:', optErr?.message);
+    const runFollowUp = async () => {
+      if (isDbConfigured && db && persistedSms?.id && typeof persistedSms.id === 'number') {
+        if (!leadId) {
+          console.log(`[Inbound SMS] Stored unlinked message id=${persistedSms.id} from ${params.phone}`);
         }
-      } else if (!isOptOut) {
-        await markDbLeadContacted(leadId, {
-          channel: hasMedia ? 'MMS reply' : 'SMS reply',
-          reason: `Automatic: lead replied by ${hasMedia ? 'MMS' : 'SMS'}`,
-          timestamp: now,
-        }).catch(() => {});
+        try {
+          await db.execute(sql`
+            INSERT INTO sms_read_states (sms_message_id, lead_id, user_id, is_read, read_at, created_at)
+            SELECT ${persistedSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
+            FROM users u
+            WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
+            ON CONFLICT (sms_message_id, user_id) DO NOTHING
+          `);
+        } catch (readStateErr: any) {
+          console.warn('[Inbound SMS] Explicit unread row seed warning:', readStateErr?.message);
+        }
       }
-    }
 
-    await markSmsConversationNeedsAnalysis({
-      leadId,
-      publicLeadId: lead?.leadId || null,
-      phone: params.phone,
-      businessName: lead?.businessName || null,
-      contactName: lead?.contactName || null,
-      messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
-      direction: 'INBOUND',
-      content: params.message || previewText,
-      status: smsMsg.status,
-      messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
-      isOptOut,
-    }).catch((err: any) => {
-      console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
-    });
+      if (isDbConfigured && db) {
+        try {
+          await db.execute(sql`
+            INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
+            SELECT
+              ${lead?.organizationId || null},
+              ${leadId ?? null},
+              ${activityType},
+              ${activityTitle},
+              ${activityDesc},
+              ${JSON.stringify(activityMeta)}::jsonb,
+              ${now}
+            WHERE NOT EXISTS (
+              SELECT 1 FROM activities a
+              WHERE a.lead_id IS NOT DISTINCT FROM ${leadId ?? null}
+                AND a.activity_type = ${activityType}
+                AND (
+                  (a.metadata->>'smsId') = ${String(persistedSms.id)}
+                  OR (${String(persistedSms.externalMessageId || '')} <> '' AND (a.metadata->>'externalMessageId') = ${String(persistedSms.externalMessageId || '')})
+                )
+            )
+          `);
+        } catch (actErr: any) {
+          console.warn('[Inbound SMS] Activity DB insert warning:', actErr?.message);
+        }
+      }
 
-    return persistedSms;
+      if (leadId) {
+        if (isOptOut && isDbConfigured && db) {
+          try {
+            const existingPayload = (lead?.rawPayload as Record<string, any>) || {};
+            await db
+              .update(schema.leads)
+              .set({
+                doNotContact: true,
+                rawPayload: {
+                  ...existingPayload,
+                  sms_opt_out: true,
+                  sms_opt_out_timestamp: now.toISOString(),
+                  sms_opt_out_reason: 'Contact opted out via inbound SMS',
+                  last_activity_at: now.toISOString(),
+                },
+                updatedAt: now,
+              })
+              .where(eq(schema.leads.id, leadId));
+          } catch (optErr: any) {
+            console.warn('[Inbound SMS] Opt-out persistence warning:', optErr?.message);
+          }
+        } else if (!isOptOut) {
+          await markDbLeadContacted(leadId, {
+            channel: hasMedia ? 'MMS reply' : 'SMS reply',
+            reason: `Automatic: lead replied by ${hasMedia ? 'MMS' : 'SMS'}`,
+            timestamp: now,
+          }).catch(() => {});
+        }
+      }
+
+      await markSmsConversationNeedsAnalysis({
+        leadId,
+        publicLeadId: lead?.leadId || null,
+        phone: params.phone,
+        businessName: lead?.businessName || null,
+        contactName: lead?.contactName || null,
+        messageId: typeof persistedSms?.id === 'number' ? persistedSms.id : null,
+        direction: 'INBOUND',
+        content: params.message || previewText,
+        status: smsMsg.status,
+        messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
+        isOptOut,
+      }).catch((err: any) => {
+        console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
+      });
+    };
+
+    return { persistedSms, runFollowUp };
   };
 
   if (!explicitExternalId) {
-    return await run();
+    return await insertOnly();
   }
-  const promise = run();
-  inFlightSmsByExternalId.set(explicitExternalId, promise);
+  const existingInFlight = inFlightSmsByExternalId.get(explicitExternalId);
+  if (existingInFlight) {
+    const existingSms = await existingInFlight;
+    return { persistedSms: existingSms, runFollowUp: async () => {} };
+  }
+  let resolveShared!: (val: any) => void;
+  let rejectShared!: (err: any) => void;
+  const sharedPromise = new Promise<any>((res, rej) => {
+    resolveShared = res;
+    rejectShared = rej;
+  });
+  inFlightSmsByExternalId.set(explicitExternalId, sharedPromise);
   try {
-    return await promise;
+    const result = await insertOnly();
+    resolveShared(result.persistedSms);
+    return result;
+  } catch (err) {
+    rejectShared(err);
+    throw err;
   } finally {
     inFlightSmsByExternalId.delete(explicitExternalId);
   }
 }
 
-export async function updateDbSmsDeliveryStatus(params: {
+export async function recordDbInboundSms(params: {
+  phone: string;
+  message: string;
+  mediaUrls?: SmsMediaAttachment[];
+  externalMessageId?: string;
+  aiClassification?: any;
+  leadId?: string | number;
+  receivedAt?: string | Date;
+}) {
+  const { persistedSms, runFollowUp } = await recordDbInboundSmsFast(params);
+  await runFollowUp();
+  return persistedSms;
+}
+
+export async function updateDbSmsDeliveryStatusFast(params: {
   externalMessageId: string;
   providerStatus: string;
   phone?: string;
-}) {
-  if (!params.externalMessageId) return null;
+  errorCode?: string | null;
+  eventType?: string | null;
+}): Promise<{ updatedSms: any; runFollowUp: () => Promise<void> }> {
+  if (!params.externalMessageId) {
+    return { updatedSms: null, runFollowUp: async () => {} };
+  }
   await ensureSmsReadStatesInitialized();
   const raw = String(params.providerStatus || '').trim().toLowerCase();
-  const mappedStatus =
-    raw === 'delivered' || raw === 'received'
-      ? 'DELIVERED'
-      : raw.includes('fail') || raw === 'undelivered' || raw === 'rejected' || raw === 'error'
-      ? 'FAILED'
-      : 'SENT';
+  const eventTypeLower = String(params.eventType || '').trim().toLowerCase();
+  const cleanErrorCode =
+    params.errorCode !== undefined && params.errorCode !== null && String(params.errorCode).trim() !== ''
+      ? String(params.errorCode).trim().slice(0, 64)
+      : null;
+
+  const isTimeout =
+    raw.includes('timeout') ||
+    raw.includes('timed_out') ||
+    raw === 'expired' ||
+    cleanErrorCode === '40008' ||
+    cleanErrorCode?.toUpperCase() === 'TIMEOUT';
+  const mappedStatus = isTimeout
+    ? 'TIMEOUT'
+    : raw === 'delivered' || raw === 'received' || eventTypeLower === 'message.delivered'
+    ? 'DELIVERED'
+    : raw.includes('fail') ||
+      raw === 'undelivered' ||
+      raw === 'rejected' ||
+      raw === 'error' ||
+      eventTypeLower === 'message.failed'
+    ? 'FAILED'
+    : 'SENT';
   const now = new Date();
 
   let updatedMem: any = null;
@@ -6403,55 +7397,111 @@ export async function updateDbSmsDeliveryStatus(params: {
       (m: any) => m.externalMessageId === params.externalMessageId
     );
     if (match) {
-      match.status = mappedStatus;
+      const existingUpper = String(match.status || '').trim().toUpperCase();
+      if (!(existingUpper === 'DELIVERED' && mappedStatus === 'SENT')) {
+        match.status = mappedStatus;
+      }
+      if (cleanErrorCode) {
+        match.errorCode = cleanErrorCode;
+      }
       if (mappedStatus === 'DELIVERED') {
-        match.deliveredAt = now;
+        match.deliveredAt = match.deliveredAt || now;
       }
       updatedMem = match;
       matchedMemLeadId = memLead.id;
       break;
     }
   }
-
-  if (mappedStatus === 'FAILED' && matchedMemLeadId !== null) {
-    await markDbLeadFailSms(matchedMemLeadId, {
-      reason: `Automatic: SMS delivery failed (${params.providerStatus})`,
-      externalMessageId: params.externalMessageId,
-      timestamp: now,
-    }).catch(() => {});
+  if (!updatedMem) {
+    const orphanMatch = inMemoryOrphanSms.find(
+      (m: any) => m.externalMessageId === params.externalMessageId
+    );
+    if (orphanMatch) {
+      const existingUpper = String(orphanMatch.status || '').trim().toUpperCase();
+      if (!(existingUpper === 'DELIVERED' && mappedStatus === 'SENT')) {
+        orphanMatch.status = mappedStatus;
+      }
+      if (cleanErrorCode) {
+        orphanMatch.errorCode = cleanErrorCode;
+      }
+      if (mappedStatus === 'DELIVERED') {
+        orphanMatch.deliveredAt = orphanMatch.deliveredAt || now;
+      }
+      updatedMem = orphanMatch;
+    }
   }
 
+  let dbUpdated: any = null;
   if (isDbConfigured && db) {
     try {
+      const existingRows = await db
+        .select()
+        .from(schema.smsMessages)
+        .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
+        .limit(1);
+      const existing = existingRows[0];
+      const existingUpper = String(existing?.status || '').trim().toUpperCase();
+      const effectiveStatus =
+        existingUpper === 'DELIVERED' && mappedStatus === 'SENT' ? 'DELIVERED' : mappedStatus;
+
       const [updated] = await db
         .update(schema.smsMessages)
         .set({
-          status: mappedStatus,
-          ...(mappedStatus === 'DELIVERED' ? { deliveredAt: now } : {}),
+          status: effectiveStatus,
+          ...(cleanErrorCode ? { errorCode: cleanErrorCode } : {}),
+          ...(effectiveStatus === 'DELIVERED' ? { deliveredAt: existing?.deliveredAt || now } : {}),
         })
         .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
         .returning();
-      if (updated) {
-        if (mappedStatus === 'DELIVERED' && updated.leadId) {
-          await markDbLeadContacted(updated.leadId, {
-            channel: 'SMS',
-            timestamp: now,
-          }).catch(() => {});
-        } else if (mappedStatus === 'FAILED' && updated.leadId) {
-          await markDbLeadFailSms(updated.leadId, {
-            reason: `Automatic: SMS delivery failed (${params.providerStatus})`,
-            externalMessageId: params.externalMessageId,
-            timestamp: now,
-          }).catch(() => {});
-        }
-        return updated;
-      }
+      dbUpdated = updated || null;
     } catch (err: any) {
       console.warn('[SMS Delivery Webhook] DB update warning:', err?.message);
     }
   }
 
-  return updatedMem;
+  const runFollowUp = async () => {
+    const isTerminalFailure = mappedStatus === 'FAILED' || mappedStatus === 'TIMEOUT';
+    const failureLabel =
+      mappedStatus === 'TIMEOUT'
+        ? `Automatic: SMS delivery timed out (${params.providerStatus}${cleanErrorCode ? `, code ${cleanErrorCode}` : ''})`
+        : `Automatic: SMS delivery failed (${params.providerStatus}${cleanErrorCode ? `, code ${cleanErrorCode}` : ''})`;
+
+    if (isTerminalFailure && matchedMemLeadId !== null) {
+      await markDbLeadFailSms(matchedMemLeadId, {
+        reason: failureLabel,
+        externalMessageId: params.externalMessageId,
+        timestamp: now,
+      }).catch(() => {});
+    }
+    if (dbUpdated && dbUpdated.leadId) {
+      if (mappedStatus === 'DELIVERED') {
+        await markDbLeadContacted(dbUpdated.leadId, {
+          channel: 'SMS',
+          timestamp: now,
+        }).catch(() => {});
+      } else if (isTerminalFailure) {
+        await markDbLeadFailSms(dbUpdated.leadId, {
+          reason: failureLabel,
+          externalMessageId: params.externalMessageId,
+          timestamp: now,
+        }).catch(() => {});
+      }
+    }
+  };
+
+  return { updatedSms: dbUpdated || updatedMem, runFollowUp };
+}
+
+export async function updateDbSmsDeliveryStatus(params: {
+  externalMessageId: string;
+  providerStatus: string;
+  phone?: string;
+  errorCode?: string | null;
+  eventType?: string | null;
+}) {
+  const { updatedSms, runFollowUp } = await updateDbSmsDeliveryStatusFast(params);
+  await runFollowUp();
+  return updatedSms;
 }
 
 export interface LeadUnreadSmsSummary {
@@ -6466,7 +7516,7 @@ export interface LeadUnreadSmsSummary {
 
 export async function getDbUnreadSmsSummary(
   user: { id: number; role: string; organizationId?: number | null },
-  options?: { includeMessages?: boolean; maxMessages?: number }
+  options?: { includeMessages?: boolean; maxMessages?: number; countsOnly?: boolean }
 ): Promise<{
   unreadByLead: Record<string, LeadUnreadSmsSummary>;
   totalUnread: number;
@@ -6476,6 +7526,7 @@ export async function getDbUnreadSmsSummary(
   const restricted = isRestrictedSalesRole(user.role);
   const userOrgId = user.organizationId != null ? Number(user.organizationId) : 1;
   const includeMessages = Boolean(options?.includeMessages);
+  const countsOnly = Boolean(options?.countsOnly);
   const maxMessages = Math.min(Math.max(Number(options?.maxMessages || 100), 1), 500);
 
   if (isDbConfigured && db) {
@@ -6504,6 +7555,90 @@ export async function getDbUnreadSmsSummary(
         );
       }
 
+      const whereClause = and(...conditions);
+
+      if (!includeMessages && countsOnly) {
+        const [countRow] = await db
+          .select({ totalUnread: sql<number>`COUNT(*)::int` })
+          .from(schema.smsMessages)
+          .leftJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+          .leftJoin(
+            schema.smsReadStates,
+            and(
+              eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+              eq(schema.smsReadStates.userId, user.id)
+            )
+          )
+          .where(whereClause);
+
+        return {
+          unreadByLead: {},
+          totalUnread: Number(countRow?.totalUnread || 0),
+        };
+      }
+
+      if (!includeMessages) {
+        // Single COUNT(*) query grouped per lead/unlinked phone, utilizing sms_messages_unread_inbound_idx
+        const groupedRows = await db
+          .select({
+            leadDbId: schema.leads.id,
+            leadId: schema.leads.leadId,
+            unlinkedPhone: sql<string | null>`CASE WHEN ${schema.leads.id} IS NULL THEN ${schema.smsMessages.phone} ELSE NULL END`,
+            unreadCount: sql<number>`COUNT(*)::int`,
+            totalUnread: sql<number>`SUM(COUNT(*)) OVER()::int`,
+            latestMessageId: sql<number>`MAX(${schema.smsMessages.id})::int`,
+            latestAt: sql<Date | null>`MAX(COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}))`,
+            latestMessage: sql<string | null>`(ARRAY_AGG(${schema.smsMessages.message} ORDER BY COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}) DESC NULLS LAST, ${schema.smsMessages.id} DESC))[1]`,
+            latestMediaUrls: sql<any>`(ARRAY_AGG(${schema.smsMessages.mediaUrls} ORDER BY COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}) DESC NULLS LAST, ${schema.smsMessages.id} DESC))[1]`,
+          })
+          .from(schema.smsMessages)
+          .leftJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+          .leftJoin(
+            schema.smsReadStates,
+            and(
+              eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+              eq(schema.smsReadStates.userId, user.id)
+            )
+          )
+          .where(whereClause)
+          .groupBy(
+            schema.leads.id,
+            schema.leads.leadId,
+            sql`CASE WHEN ${schema.leads.id} IS NULL THEN ${schema.smsMessages.phone} ELSE NULL END`
+          )
+          .orderBy(sql`MAX(COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt})) DESC NULLS LAST`);
+
+        const unreadByLead: Record<string, LeadUnreadSmsSummary> = {};
+        let totalUnread = 0;
+
+        for (const r of groupedRows) {
+          if (totalUnread === 0 && r.totalUnread) {
+            totalUnread = Number(r.totalUnread || 0);
+          }
+          const isUnlinked = !r.leadDbId;
+          const syntheticLeadId = resolveSmsSyntheticLeadId(r.leadId, r.unlinkedPhone);
+          const mediaUrls = normalizeSmsMediaList(r.latestMediaUrls);
+          const displaySnippet = r.latestMessage || formatMmsPreviewText('', mediaUrls);
+          const ts = r.latestAt ? new Date(r.latestAt).toISOString() : new Date().toISOString();
+          const existing = unreadByLead[syntheticLeadId];
+          if (!existing) {
+            unreadByLead[syntheticLeadId] = {
+              leadDbId: r.leadDbId ?? null,
+              leadId: syntheticLeadId,
+              unreadCount: Number(r.unreadCount || 0),
+              latestMessage: displaySnippet,
+              latestMessageId: Number(r.latestMessageId || 0),
+              latestAt: ts,
+              ...(isUnlinked ? { isUnlinked: true } : {}),
+            };
+          } else {
+            existing.unreadCount += Number(r.unreadCount || 0);
+          }
+        }
+
+        return { unreadByLead, totalUnread };
+      }
+
       const rows = await db
         .select({
           smsId: schema.smsMessages.id,
@@ -6516,7 +7651,6 @@ export async function getDbUnreadSmsSummary(
           mediaUrls: schema.smsMessages.mediaUrls,
           direction: schema.smsMessages.direction,
           status: schema.smsMessages.status,
-          provider: schema.smsMessages.provider,
           externalMessageId: schema.smsMessages.externalMessageId,
           sentAt: schema.smsMessages.sentAt,
           createdAt: schema.smsMessages.createdAt,
@@ -6530,7 +7664,7 @@ export async function getDbUnreadSmsSummary(
             eq(schema.smsReadStates.userId, user.id)
           )
         )
-        .where(and(...conditions))
+        .where(whereClause)
         .orderBy(
           sql`COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}) DESC NULLS LAST`,
           desc(schema.smsMessages.id)
@@ -6561,7 +7695,7 @@ export async function getDbUnreadSmsSummary(
         } else {
           existing.unreadCount += 1;
         }
-        if (includeMessages && unreadMessages.length < maxMessages) {
+        if (unreadMessages.length < maxMessages) {
           unreadMessages.push({
             id: r.smsId,
             leadDbId: r.leadDbId ?? null,
@@ -6574,7 +7708,6 @@ export async function getDbUnreadSmsSummary(
             ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
             direction: r.direction || 'Inbound',
             status: r.status || 'RECEIVED',
-            provider: r.provider || 'Telnyx Inbound Webhook',
             externalMessageId: r.externalMessageId || undefined,
             sentAt: r.sentAt ? new Date(r.sentAt).toISOString() : ts,
             createdAt: ts,
@@ -6584,9 +7717,7 @@ export async function getDbUnreadSmsSummary(
         }
       }
 
-      return includeMessages
-        ? { unreadByLead, totalUnread, unreadMessages }
-        : { unreadByLead, totalUnread };
+      return { unreadByLead, totalUnread, unreadMessages };
     } catch (error: any) {
       console.error('[Unread SMS] Summary query failed:', error?.message);
       throw error;
@@ -7819,15 +8950,18 @@ export async function getDbAllSmsMessages(options?: {
   user?: { id: number; role: string; organizationId?: number | null };
   leadIdentifier?: string | number;
   since?: string;
+  before?: string;
   limit?: number;
 }) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const sinceDate = options?.since ? new Date(options.since) : null;
   const validSince = sinceDate && !isNaN(sinceDate.getTime()) ? sinceDate : null;
+  const beforeDate = options?.before ? new Date(options.before) : null;
+  const validBefore = beforeDate && !isNaN(beforeDate.getTime()) ? beforeDate : null;
   const user = options?.user;
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
   const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
-  const limit = Math.min(Math.max(Number(options?.limit || 1000), 1), 5000);
+  const limit = Math.min(Math.max(Number(options?.limit || 200), 1), 2000);
 
   let targetLead: any = null;
   let targetUnlinkedLast10: string | null = null;
@@ -7847,9 +8981,14 @@ export async function getDbAllSmsMessages(options?: {
 
   if (isDbConfigured && db) {
     try {
-      const conditions: any[] = [];
+      const conditions: any[] = [
+        sql`NOT (UPPER(COALESCE(${schema.smsMessages.status}, '')) IN ('FAILED', 'SENDING_FAILED') AND LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) <> 'inbound' AND COALESCE(${schema.smsMessages.externalMessageId}, '') LIKE 'msg_telnyx%')`,
+      ];
       if (validSince) {
         conditions.push(sql`${schema.smsMessages.createdAt} > ${validSince}`);
+      }
+      if (validBefore) {
+        conditions.push(sql`${schema.smsMessages.createdAt} < ${validBefore}`);
       }
       if (restricted && user) {
         conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
@@ -7898,7 +9037,7 @@ export async function getDbAllSmsMessages(options?: {
               mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
-              provider: schema.smsMessages.provider,
+              errorCode: schema.smsMessages.errorCode,
               externalMessageId: schema.smsMessages.externalMessageId,
               sentAt: schema.smsMessages.sentAt,
               deliveredAt: schema.smsMessages.deliveredAt,
@@ -7916,10 +9055,7 @@ export async function getDbAllSmsMessages(options?: {
               )
             )
             .where(and(...conditions))
-            .orderBy(
-              sql`COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}) DESC NULLS LAST`,
-              desc(schema.smsMessages.id)
-            )
+            .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
             .limit(limit)
         : await db
             .select({
@@ -7933,7 +9069,7 @@ export async function getDbAllSmsMessages(options?: {
               mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
-              provider: schema.smsMessages.provider,
+              errorCode: schema.smsMessages.errorCode,
               externalMessageId: schema.smsMessages.externalMessageId,
               sentAt: schema.smsMessages.sentAt,
               deliveredAt: schema.smsMessages.deliveredAt,
@@ -7942,10 +9078,7 @@ export async function getDbAllSmsMessages(options?: {
             .from(schema.smsMessages)
             .leftJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
             .where(and(...conditions))
-            .orderBy(
-              sql`COALESCE(${schema.smsMessages.createdAt}, ${schema.smsMessages.sentAt}) DESC NULLS LAST`,
-              desc(schema.smsMessages.id)
-            )
+            .orderBy(desc(schema.smsMessages.createdAt), desc(schema.smsMessages.id))
             .limit(limit);
 
       return rows.map((r: any) => {
@@ -7972,7 +9105,7 @@ export async function getDbAllSmsMessages(options?: {
           ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: r.direction,
           status: r.status,
-          provider: r.provider,
+          ...(r.errorCode ? { errorCode: r.errorCode } : {}),
           externalMessageId: r.externalMessageId,
           sentAt: r.sentAt,
           deliveredAt: r.deliveredAt,
@@ -8003,6 +9136,7 @@ export async function getDbAllSmsMessages(options?: {
           (targetLast10 && getPhoneLast10(m.phone) === targetLast10);
         if (!matchesTarget) continue;
         if (validSince && new Date(m.createdAt) <= validSince) continue;
+        if (validBefore && new Date(m.createdAt) >= validBefore) continue;
         const isInbound = String(m.direction).toLowerCase() === 'inbound';
         const rs =
           isInbound && user
@@ -8021,7 +9155,7 @@ export async function getDbAllSmsMessages(options?: {
           ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: m.direction,
           status: m.status,
-          provider: m.provider,
+          ...(m.errorCode ? { errorCode: m.errorCode } : {}),
           externalMessageId: m.externalMessageId,
           sentAt: m.sentAt || m.createdAt,
           deliveredAt: m.deliveredAt || null,
@@ -8043,6 +9177,7 @@ export async function getDbAllSmsMessages(options?: {
     for (const m of inMemoryOrphanSms) {
       if (targetLast10 && getPhoneLast10(m.phone) !== targetLast10) continue;
       if (validSince && new Date(m.createdAt) <= validSince) continue;
+      if (validBefore && new Date(m.createdAt) >= validBefore) continue;
       const o10 = getPhoneLast10(m.phone);
       const matched = o10 ? memLeadByLast10.get(o10) : undefined;
       if (matched && user && !canUserAccessLead(user, matched)) continue;
@@ -8064,7 +9199,7 @@ export async function getDbAllSmsMessages(options?: {
         ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
         direction: m.direction,
         status: m.status,
-        provider: m.provider,
+        ...(m.errorCode ? { errorCode: m.errorCode } : {}),
         externalMessageId: m.externalMessageId,
         sentAt: m.sentAt || m.createdAt,
         deliveredAt: m.deliveredAt || null,
@@ -8122,6 +9257,7 @@ export async function getDbLeadSmsHistory(options: {
                 mediaUrls: schema.smsMessages.mediaUrls,
                 direction: schema.smsMessages.direction,
                 status: schema.smsMessages.status,
+                errorCode: schema.smsMessages.errorCode,
                 provider: schema.smsMessages.provider,
                 externalMessageId: schema.smsMessages.externalMessageId,
                 sentAt: schema.smsMessages.sentAt,
@@ -8149,6 +9285,7 @@ export async function getDbLeadSmsHistory(options: {
                 mediaUrls: schema.smsMessages.mediaUrls,
                 direction: schema.smsMessages.direction,
                 status: schema.smsMessages.status,
+                errorCode: schema.smsMessages.errorCode,
                 provider: schema.smsMessages.provider,
                 externalMessageId: schema.smsMessages.externalMessageId,
                 sentAt: schema.smsMessages.sentAt,
@@ -8191,6 +9328,7 @@ export async function getDbLeadSmsHistory(options: {
             ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
             direction: r.direction,
             status: r.status,
+            ...(r.errorCode ? { errorCode: r.errorCode } : {}),
             provider: r.provider,
             externalMessageId: r.externalMessageId,
             sentAt: r.sentAt,
@@ -8201,7 +9339,13 @@ export async function getDbLeadSmsHistory(options: {
           });
         }
 
-        const dbMessages = Array.from(dedup.values());
+        const dbMessages = Array.from(dedup.values()).filter(
+          (m) => !(isFailedSmsStatus(m.status) && String(m.externalMessageId || '').startsWith('msg_telnyx'))
+        );
+        const attempts = await getDbSmsSendAttempts({
+          user: options.user,
+          phone: options.phone || last10,
+        }).catch(() => []);
         const resolvedPhone = dbMessages[0]?.phone || displayPhone;
         return {
           status: 'ok' as const,
@@ -8216,11 +9360,12 @@ export async function getDbLeadSmsHistory(options: {
             isUnlinked: true,
           },
           messages: dbMessages,
+          attempts,
           counts: {
             total: dbMessages.length,
             outgoing: dbMessages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
             incoming: dbMessages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
-            failed: dbMessages.filter((m) => isFailedSmsStatus(m.status)).length,
+            failed: attempts.length + dbMessages.filter((m) => isFailedSmsStatus(m.status)).length,
           },
         };
       } catch (error: any) {
@@ -8253,6 +9398,7 @@ export async function getDbLeadSmsHistory(options: {
           ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: m.direction,
           status: m.status,
+          ...(m.errorCode ? { errorCode: m.errorCode } : {}),
           provider: m.provider,
           externalMessageId: m.externalMessageId,
           sentAt: m.sentAt || m.createdAt,
@@ -8263,6 +9409,10 @@ export async function getDbLeadSmsHistory(options: {
         };
       });
 
+    const unlinkedAttempts = await getDbSmsSendAttempts({
+      user: options.user,
+      phone: options.phone || last10,
+    }).catch(() => []);
     const resolvedPhone = memMessages[0]?.phone || displayPhone;
     return {
       status: 'ok' as const,
@@ -8277,11 +9427,12 @@ export async function getDbLeadSmsHistory(options: {
         isUnlinked: true,
       },
       messages: memMessages,
+      attempts: unlinkedAttempts,
       counts: {
         total: memMessages.length,
         outgoing: memMessages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
         incoming: memMessages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
-        failed: memMessages.filter((m) => isFailedSmsStatus(m.status)).length,
+        failed: unlinkedAttempts.length + memMessages.filter((m) => isFailedSmsStatus(m.status)).length,
       },
     };
   }
@@ -8311,6 +9462,7 @@ export async function getDbLeadSmsHistory(options: {
               mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
+              errorCode: schema.smsMessages.errorCode,
               provider: schema.smsMessages.provider,
               externalMessageId: schema.smsMessages.externalMessageId,
               sentAt: schema.smsMessages.sentAt,
@@ -8338,6 +9490,7 @@ export async function getDbLeadSmsHistory(options: {
               mediaUrls: schema.smsMessages.mediaUrls,
               direction: schema.smsMessages.direction,
               status: schema.smsMessages.status,
+              errorCode: schema.smsMessages.errorCode,
               provider: schema.smsMessages.provider,
               externalMessageId: schema.smsMessages.externalMessageId,
               sentAt: schema.smsMessages.sentAt,
@@ -8379,6 +9532,7 @@ export async function getDbLeadSmsHistory(options: {
           ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
           direction: r.direction,
           status: r.status,
+          ...(r.errorCode ? { errorCode: r.errorCode } : {}),
           provider: r.provider,
           externalMessageId: r.externalMessageId,
           sentAt: r.sentAt,
@@ -8389,7 +9543,14 @@ export async function getDbLeadSmsHistory(options: {
         });
       }
 
-      const dbMessages = Array.from(dedup.values());
+      const dbMessages = Array.from(dedup.values()).filter(
+        (m) => !(isFailedSmsStatus(m.status) && String(m.externalMessageId || '').startsWith('msg_telnyx'))
+      );
+      const dbAttempts = await getDbSmsSendAttempts({
+        user: options.user,
+        leadIdentifier: lead.id,
+        phone: options.phone || lead.phoneE164 || lead.phone,
+      }).catch(() => []);
       return {
         status: 'ok' as const,
         lead: {
@@ -8402,11 +9563,12 @@ export async function getDbLeadSmsHistory(options: {
           leadStatus: lead.leadStatus,
         },
         messages: dbMessages,
+        attempts: dbAttempts,
         counts: {
           total: dbMessages.length,
           outgoing: dbMessages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
           incoming: dbMessages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
-          failed: dbMessages.filter((m) => isFailedSmsStatus(m.status)).length,
+          failed: dbAttempts.length + dbMessages.filter((m) => isFailedSmsStatus(m.status)).length,
         },
       };
     } catch (error: any) {
@@ -8441,6 +9603,7 @@ export async function getDbLeadSmsHistory(options: {
       ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
       direction: m.direction,
       status: m.status,
+      ...(m.errorCode ? { errorCode: m.errorCode } : {}),
       provider: m.provider,
       externalMessageId: m.externalMessageId,
       sentAt: m.sentAt || m.createdAt,
@@ -8465,11 +9628,19 @@ export async function getDbLeadSmsHistory(options: {
     }
   }
 
-  const messages = Array.from(dedup.values()).sort((a, b) => {
-    const diff =
-      new Date(a.sentAt || a.createdAt).getTime() - new Date(b.sentAt || b.createdAt).getTime();
-    return diff !== 0 ? diff : Number(a.id) - Number(b.id);
-  });
+  const messages = Array.from(dedup.values())
+    .filter((m) => !(isFailedSmsStatus(m.status) && String(m.externalMessageId || '').startsWith('msg_telnyx')))
+    .sort((a, b) => {
+      const diff =
+        new Date(a.sentAt || a.createdAt).getTime() - new Date(b.sentAt || b.createdAt).getTime();
+      return diff !== 0 ? diff : Number(a.id) - Number(b.id);
+    });
+
+  const memAttempts = await getDbSmsSendAttempts({
+    user: options.user,
+    leadIdentifier: lead.id,
+    phone: options.phone || lead.phoneE164 || lead.phone,
+  }).catch(() => []);
 
   return {
     status: 'ok' as const,
@@ -8483,11 +9654,12 @@ export async function getDbLeadSmsHistory(options: {
       leadStatus: lead.leadStatus,
     },
     messages,
+    attempts: memAttempts,
     counts: {
       total: messages.length,
       outgoing: messages.filter((m) => String(m.direction || '').toLowerCase() !== 'inbound' && !isFailedSmsStatus(m.status)).length,
       incoming: messages.filter((m) => String(m.direction || '').toLowerCase() === 'inbound').length,
-      failed: messages.filter((m) => isFailedSmsStatus(m.status)).length,
+      failed: memAttempts.length + messages.filter((m) => isFailedSmsStatus(m.status)).length,
     },
   };
 }
@@ -10070,7 +11242,7 @@ export async function archiveNoReplySmsLeads(params: {
             MIN(msg_ts) AS first_outbound_at
           FROM lead_sms_matches
           WHERE dir IN ('outbound', '')
-            AND st NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            AND st NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
           GROUP BY lead_pk
         ),
         lead_outbound_from_act AS (
@@ -10080,7 +11252,7 @@ export async function archiveNoReplySmsLeads(params: {
           FROM activities a
           JOIN active_outreach_leads l ON l.id = a.lead_id
           WHERE a.activity_type IN ('sms_sent', 'sms_delivered')
-            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
+            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
           GROUP BY a.lead_id
         ),
         lead_first_outbound AS (

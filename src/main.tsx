@@ -12,6 +12,7 @@ import '@fontsource/jetbrains-mono/700.css';
 import '@fortawesome/fontawesome-free/css/all.min.css';
 import App from './App.tsx';
 import './index.css';
+import { isDynamicImportError, triggerSafeChunkReload } from './utils/lazyRetry';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -29,6 +30,9 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
+    if (isDynamicImportError(error) && triggerSafeChunkReload()) {
+      return;
+    }
     console.error('[AppErrorBoundary] Uncaught UI error:', error, info?.componentStack);
   }
 

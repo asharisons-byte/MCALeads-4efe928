@@ -181,8 +181,8 @@ export class TelnyxVoiceProvider implements VoiceProvider {
     const fromNumber = params.from || this.defaultFromNumber;
     if (this.apiKey) {
       try {
-        const { sendTelnyxSmsWithAutoDiscovery } = await import('./src/services/telnyxSmsSender.js');
-        const result = await sendTelnyxSmsWithAutoDiscovery({
+        const { sendTelnyxSms } = await import('./src/services/telnyxSmsSender.js');
+        const result = await sendTelnyxSms({
           apiKey: this.apiKey,
           to: params.to,
           text: params.text,

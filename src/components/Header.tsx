@@ -104,11 +104,11 @@ export const Header: React.FC<HeaderProps> = ({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [showSmsDropdown]);
 
-  // Load lightweight unread SMS initially and sync via App.tsx's single unread poll + SSE pushes
+  // Sync unread SMS badges via the single shared poller in messagingService.ts without duplicate network polling
   useEffect(() => {
     let cancelled = false;
 
-    async function loadUnread() {
+    async function loadUnreadOnDemand() {
       try {
         const unread = await fetchUnreadSMSMessages();
         if (!cancelled) {
@@ -119,39 +119,72 @@ export const Header: React.FC<HeaderProps> = ({
       }
     }
 
-    loadUnread();
-
-    const handleSseSms = () => {
-      loadUnread();
+    const handleNewSmsNoop = () => {
+      // Kept as a compatibility no-op event hook after SSE removal
     };
+
     const handleUnreadSync = (e: Event) => {
       if (cancelled) return;
       const detail = (e as CustomEvent)?.detail;
       if (Array.isArray(detail?.unreadMessages)) {
         setUnreadSms(filterUnreadInboundSms(detail.unreadMessages));
-      } else {
-        loadUnread();
+        return;
       }
-    };
-    const handleCacheSync = () => {
-      if (!cancelled) {
-        const cached = getCachedSMSMessages();
-        if (cached.length > 0) {
-          setUnreadSms(filterUnreadInboundSms(cached));
-        } else {
-          loadUnread();
+      if (detail?.unreadByLead && typeof detail.unreadByLead === 'object') {
+        const summaryValues = Object.values(detail.unreadByLead as Record<string, any>);
+        if (summaryValues.length === 0 || Number(detail?.totalUnread || 0) === 0) {
+          setUnreadSms([]);
+          return;
         }
+        const cachedUnread = filterUnreadInboundSms(getCachedSMSMessages());
+        if (cachedUnread.length > 0) {
+          setUnreadSms(cachedUnread);
+          return;
+        }
+        const syntheticPreviews: SMSMessage[] = summaryValues.map((entry: any) => ({
+          sms_id: `unread-${entry.leadId}-${entry.latestMessageId || 0}`,
+          db_id: typeof entry.latestMessageId === 'number' && entry.latestMessageId > 0 ? entry.latestMessageId : undefined,
+          lead_id: String(entry.leadId || ''),
+          phone_number: '',
+          phone_e164: '',
+          direction: 'INBOUND',
+          content: String(entry.latestMessage || ''),
+          status: 'RECEIVED',
+          segments_count: 1,
+          character_count: String(entry.latestMessage || '').length,
+          created_at: entry.latestAt || new Date().toISOString(),
+          updated_at: entry.latestAt || new Date().toISOString(),
+          is_read: false,
+          read_at: null,
+          is_unlinked: Boolean(entry.isUnlinked),
+          metadata: entry.leadDbId !== undefined && entry.leadDbId !== null ? { leadDbId: entry.leadDbId } : undefined,
+        }));
+        setUnreadSms(filterUnreadInboundSms(syntheticPreviews));
       }
     };
 
-    window.addEventListener('mca-new-sms', handleSseSms);
+    const handleCacheSync = () => {
+      if (!cancelled) {
+        const cached = getCachedSMSMessages();
+        setUnreadSms(filterUnreadInboundSms(cached));
+      }
+    };
+
+    const cachedInitial = getCachedSMSMessages();
+    if (cachedInitial.length > 0) {
+      setUnreadSms(filterUnreadInboundSms(cachedInitial));
+    } else if (showSmsDropdown) {
+      void loadUnreadOnDemand();
+    }
+
+    window.addEventListener('mca-new-sms', handleNewSmsNoop);
     window.addEventListener('mca-unread-sms-sync', handleUnreadSync);
     window.addEventListener('sms-messages-updated', handleCacheSync);
     window.addEventListener('sms-unread-changed', handleCacheSync);
 
     return () => {
       cancelled = true;
-      window.removeEventListener('mca-new-sms', handleSseSms);
+      window.removeEventListener('mca-new-sms', handleNewSmsNoop);
       window.removeEventListener('mca-unread-sms-sync', handleUnreadSync);
       window.removeEventListener('sms-messages-updated', handleCacheSync);
       window.removeEventListener('sms-unread-changed', handleCacheSync);

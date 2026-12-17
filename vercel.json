@@ -11,5 +11,9 @@
     { "source": "/api/(.*)", "destination": "/api/index.ts" },
     { "source": "/webhooks/(.*)", "destination": "/api/index.ts" },
     { "source": "/(.*)", "destination": "/index.html" }
+  ],
+  "crons": [
+    { "path": "/api/cron/reconcile-sms", "schedule": "0 6 * * *" },
+    { "path": "/api/cron/auto-archive-sms", "schedule": "0 7 * * *" }
   ]
 }

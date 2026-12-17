@@ -391,7 +391,8 @@ export const smsMessages = pgTable(
       }> | null
     >(),
     direction: text('direction').notNull().default('Outbound'), // Outbound, Inbound
-    status: text('status').notNull().default('Sent'), // Draft, Sent, Delivered, Failed, Replied
+    status: text('status').notNull().default('SENT'), // QUEUED, SENT, DELIVERED, FAILED, TIMEOUT, RECEIVED, OPTED_OUT
+    errorCode: text('error_code'),
     provider: text('provider').default('Telnyx'),
     externalMessageId: text('external_message_id'),
     sentAt: timestamp('sent_at').defaultNow(),
@@ -403,6 +404,11 @@ export const smsMessages = pgTable(
       .on(table.externalMessageId)
       .where(sql`${table.externalMessageId} IS NOT NULL`),
     leadIdIdx: index('sms_messages_lead_id_idx').on(table.leadId),
+    createdAtIdx: index('sms_messages_created_at_idx').on(table.createdAt),
+    phoneIdx: index('sms_messages_phone_idx').on(table.phone),
+    unreadInboundIdx: index('sms_messages_unread_inbound_idx')
+      .on(table.createdAt, table.leadId, table.id)
+      .where(sql`LOWER(${table.direction}) = 'inbound'`),
   })
 );
 
@@ -431,6 +437,52 @@ export const smsReadStates = pgTable(
       table.userId,
       table.leadId
     ),
+    unreadStateIdx: index('sms_read_states_unread_idx')
+      .on(table.userId, table.smsMessageId)
+      .where(sql`${table.isRead} = false`),
+  })
+);
+
+export const smsSendAttempts = pgTable(
+  'sms_send_attempts',
+  {
+    id: serial('id').primaryKey(),
+    idempotencyKey: text('idempotency_key'),
+    batchId: text('batch_id'),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
+    organizationId: integer('organization_id').default(1),
+    phone: text('phone').notNull(),
+    phoneE164: text('phone_e164'),
+    fromNumber: text('from_number'),
+    status: text('status').notNull().default('FAILED'), // RESERVED, SENT, FAILED, UNKNOWN
+    httpStatus: integer('http_status'),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    externalMessageId: text('external_message_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    idempotencyKeyUniqueIdx: uniqueIndex('sms_send_attempts_idempotency_key_uniq')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    batchIdIdx: index('sms_send_attempts_batch_id_idx').on(table.batchId),
+    phoneIdx: index('sms_send_attempts_phone_idx').on(table.phone),
+    phoneE164Idx: index('sms_send_attempts_phone_e164_idx').on(table.phoneE164),
+    createdAtIdx: index('sms_send_attempts_created_at_idx').on(table.createdAt),
+  })
+);
+
+export const smsOptOuts = pgTable(
+  'sms_opt_outs',
+  {
+    id: serial('id').primaryKey(),
+    phoneE164: text('phone_e164').notNull(),
+    source: text('source').notNull().default('manual'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    phoneE164UniqueIdx: uniqueIndex('sms_opt_outs_phone_e164_uniq').on(table.phoneE164),
   })
 );
 

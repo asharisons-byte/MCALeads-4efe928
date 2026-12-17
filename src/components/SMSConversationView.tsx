@@ -8,6 +8,9 @@ import {
   markLeadSMSAsRead,
   checkSMSEligibility,
   validateAndNormalizePhone,
+  subscribeSharedSmsPoller,
+  generateSmsIdempotencyKey,
+  isSmsFailureStatus,
 } from '../services/messagingService';
 import { generateSMSReply } from '../services/geminiService';
 import { SMSHistoryModal } from './SMSHistoryModal';
@@ -115,27 +118,19 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       }
     }
     fetchMessagesAndClearUnread();
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') {
-        fetchMessagesAndClearUnread();
-      }
-    }, 10000); // pick up inbound replies from the webhook
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        fetchMessagesAndClearUnread();
-      }
-    };
+    const unsubscribe = subscribeSharedSmsPoller(
+      () => {
+        void fetchMessagesAndClearUnread();
+      },
+      { syncMessages: true, immediate: false }
+    );
     const onExternalUpdate = () => {
-      fetchMessagesAndClearUnread();
+      void fetchMessagesAndClearUnread();
     };
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('focus', onExternalUpdate);
     window.addEventListener('sms-messages-updated', onExternalUpdate);
     return () => {
       cancelled = true;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('focus', onExternalUpdate);
+      unsubscribe();
       window.removeEventListener('sms-messages-updated', onExternalUpdate);
     };
   }, [lead.lead_id, lead.phone_e164, lead.phone]);
@@ -159,9 +154,11 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   const [aiReplyError, setAiReplyError] = useState<string | null>(null);
   const [aiReplyCopied, setAiReplyCopied] = useState(false);
   const aiReplyRequestIdRef = useRef(0);
+  const inlineIdempotencyKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     aiReplyRequestIdRef.current += 1;
+    inlineIdempotencyKeyRef.current = null;
     setAiReplyTarget(null);
     setAiReplyContent('');
     setAiReplyError(null);
@@ -170,6 +167,10 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
     setShowHistoryModal(false);
     setSendError(null);
   }, [lead.lead_id]);
+
+  useEffect(() => {
+    inlineIdempotencyKeyRef.current = null;
+  }, [replyInput]);
 
   const phoneVal = validateAndNormalizePhone(lead.phone);
   const eligibility = checkSMSEligibility(lead, phoneVal);
@@ -259,7 +260,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       };
 
       const structuredHistory = threadUpToTarget
-        .filter((m) => !(m.direction === 'OUTBOUND' && m.status === 'FAILED'))
+        .filter((m) => !(m.direction === 'OUTBOUND' && isSmsFailureStatus(m.status)))
         .map((m) => ({
           direction: m.direction,
           content: formatMessageForPrompt(m),
@@ -306,21 +307,30 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   }
 
   async function handleSendInline() {
-    if (!replyInput.trim() || !eligibility.canSend) return;
+    if (!replyInput.trim() || !eligibility.canSend || isSending) return;
 
     setIsSending(true);
     setSendError(null);
+    if (!inlineIdempotencyKeyRef.current) {
+      inlineIdempotencyKeyRef.current = generateSmsIdempotencyKey(`thread_${lead.lead_id}`);
+    }
     try {
       await sendOutboundSMS({
         lead,
         content: replyInput.trim(),
         smsType: 'Follow-Up',
         personalizationLevel: 'High',
+        idempotencyKey: inlineIdempotencyKeyRef.current,
+        allowResend: true,
       });
+      inlineIdempotencyKeyRef.current = null;
       setReplyInput('');
       await refresh();
     } catch (e: any) {
       console.error('Inline SMS send error', e);
+      if (e?.httpStatus && e.httpStatus >= 400 && e.httpStatus < 500 && e.httpStatus !== 429) {
+        inlineIdempotencyKeyRef.current = null;
+      }
       setSendError(e?.message || 'Failed to send SMS');
       await refresh().catch(() => {});
     } finally {
@@ -329,7 +339,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   }
 
   async function handleSendSuggested(suggestedText: string) {
-    if (!eligibility.canSend) return;
+    if (!eligibility.canSend || isSending) return;
     setIsSending(true);
     setSendError(null);
     try {
@@ -338,6 +348,8 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         content: suggestedText,
         smsType: 'Follow-Up',
         personalizationLevel: 'High',
+        idempotencyKey: generateSmsIdempotencyKey(`suggest_${lead.lead_id}`),
+        allowResend: true,
       });
       await refresh();
     } catch (e: any) {
@@ -597,7 +609,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 <div
                   className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-md ${
                     isOutbound
-                      ? msg.status === 'FAILED'
+                      ? isSmsFailureStatus(msg.status)
                         ? 'bg-rose-950/70 border border-rose-500/50 text-rose-100 rounded-tr-none'
                         : 'bg-sky-600 text-white rounded-tr-none'
                       : msg.opt_out_status
@@ -631,12 +643,15 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                     ) : null}
                     {isOutbound && (
                       <span className="flex items-center gap-1">
-                        {msg.status === 'FAILED' ? (
+                        {isSmsFailureStatus(msg.status) ? (
                           <>
                             <AlertCircle className="w-3 h-3 text-rose-300" />
-                            <span className="text-rose-300 font-semibold">Failed</span>
+                            <span className="text-rose-300 font-semibold">
+                              {String(msg.status || '').toUpperCase() === 'TIMEOUT' ? 'Timed Out' : 'Failed'}
+                              {msg.error_code ? ` (${msg.error_code})` : ''}
+                            </span>
                           </>
-                        ) : msg.status === 'DELIVERED' ? (
+                        ) : String(msg.status || '').toUpperCase() === 'DELIVERED' ? (
                           <>
                             <CheckCheck className="w-3 h-3 text-sky-200" />
                             <span>Delivered</span>

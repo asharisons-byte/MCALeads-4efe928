@@ -11,7 +11,6 @@ import { databaseRoutes } from './src/routes/databaseRoutes.js';
 import { integrationRoutes } from './src/routes/integrationRoutes.js';
 import {
   resolveOptionalAuthUser,
-  verifyFirebaseToken,
   requireActiveUser,
   requireRoles,
   AuthRequest,
@@ -24,11 +23,18 @@ import {
   saveDbAiContent,
   addDbLeadSms,
   markDbLeadContacted,
-  recordDbInboundSms,
-  updateDbSmsDeliveryStatus,
+  markDbLeadFailSms,
+  recordDbInboundSmsFast,
+  updateDbSmsDeliveryStatusFast,
+  reserveDbSmsSendAttempt,
+  finalizeDbSmsSendAttempt,
+  getDbSmsSendAttemptById,
+  isPhoneInSmsOptOuts,
+  checkOutboundRecipientGuard,
+  withSmsRecipientLock,
+  normalizePhoneToE164,
   findLeadByPhone,
   getDbLeadById,
-  resolveDbUserByAuth,
   canUserAccessLead,
   recordDbWebhookEvent,
   isRestrictedSalesRole,
@@ -45,7 +51,11 @@ import {
   getAuthoritativeOutboundVoiceProfile,
   TELNYX_CONSTANTS,
 } from './src/config/telnyxConfig.js';
-import { sendTelnyxSmsWithAutoDiscovery } from './src/services/telnyxSmsSender.js';
+import {
+  sendTelnyxSms,
+  resolveAndValidateSenderNumber,
+  sanitizeSmsBody,
+} from './src/services/telnyxSmsSender.js';
 import { resolveTelnyxWebRtcCredentials } from './src/services/telnyxWebRtcCredentials.js';
 import { extractInboundMmsMediaFromWebhook } from './src/utils/smsMedia.js';
 
@@ -186,7 +196,45 @@ export const app = express();
 const PORT = 3000;
 
 app.use((req, res, next) => {
-  if (req.path === '/api/events') return next();
+  const rawUrl = String(req.originalUrl || req.url || '');
+  const isApiReq = rawUrl === '/api' || rawUrl.startsWith('/api/') || rawUrl.startsWith('/api?');
+  if (!isApiReq) return next();
+
+  const startNs = process.hrtime.bigint();
+  let responseBytes = 0;
+
+  const origWrite = res.write.bind(res);
+  res.write = ((chunk: any, ...args: any[]) => {
+    if (chunk !== undefined && chunk !== null) {
+      responseBytes += Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(String(chunk), typeof args[0] === 'string' ? (args[0] as BufferEncoding) : 'utf8');
+    }
+    return origWrite(chunk, ...args);
+  }) as any;
+
+  const origEnd = res.end.bind(res);
+  res.end = ((chunk?: any, ...args: any[]) => {
+    if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+      responseBytes += Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(String(chunk), typeof args[0] === 'string' ? (args[0] as BufferEncoding) : 'utf8');
+    }
+    return origEnd(chunk, ...args);
+  }) as any;
+
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+    const headerLen = Number(res.getHeader('content-length'));
+    const bytes = responseBytes > 0 ? responseBytes : Number.isFinite(headerLen) && headerLen >= 0 ? headerLen : 0;
+    const route = rawUrl.split('?')[0] || req.path || '/api';
+    console.log(`[API] ${req.method} ${route} ${res.statusCode} ${durationMs.toFixed(1)}ms ${bytes}B`);
+  });
+
+  next();
+});
+
+app.use((req, res, next) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip')) return next();
 
@@ -232,13 +280,6 @@ app.use(
   })
 );
 
-app.use((req, res, next) => {
-  if (req.path.includes('/sms/webhook') || req.path.includes('/webhooks/telnyx')) {
-    console.log('[SMS Webhook] Incoming request:', req.method, req.path, 'content-type:', req.headers['content-type'] || 'none');
-  }
-  next();
-});
-
 // Mount Cloud SQL Database & Persistent State REST Endpoints
 app.use('/api', databaseRoutes);
 
@@ -269,75 +310,7 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-interface SseClientEntry {
-  res: import('express').Response;
-  organizationId: number;
-  userId: number;
-  role: string;
-}
 
-// SSE client registry for real-time push (scoped by tenant organization & RBAC)
-const sseClients = new Set<SseClientEntry>();
-
-function broadcastSseEvent(
-  eventPayload: Record<string, any>,
-  scope?: { organizationId?: number; assignedUserId?: number | null }
-) {
-  const payload = JSON.stringify(eventPayload);
-  const targetOrg = scope?.organizationId ?? 1;
-  for (const client of sseClients) {
-    if (Number(client.organizationId ?? 1) !== Number(targetOrg)) continue;
-    if (isRestrictedSalesRole(client.role)) {
-      if (scope?.assignedUserId && Number(scope.assignedUserId) !== Number(client.userId)) {
-        continue;
-      }
-      if (!scope?.assignedUserId && !eventPayload.leadId) {
-        continue;
-      }
-    }
-    try {
-      client.res.write(`data: ${payload}\n\n`);
-    } catch {
-      sseClients.delete(client);
-    }
-  }
-}
-
-function notifySseClientsNewSms(
-  leadId?: string | number,
-  organizationId: number = 1,
-  assignedUserId?: number | null
-) {
-  broadcastSseEvent(
-    { type: 'new-sms', leadId: leadId ? String(leadId) : null },
-    { organizationId, assignedUserId }
-  );
-}
-
-app.get('/api/events', async (req: any, res: any) => {
-  const token = String(req.headers.authorization?.replace('Bearer ', '') || req.query.token || '').trim();
-  const verifiedUser = await verifyFirebaseToken(token);
-  if (!verifiedUser?.uid) return res.status(401).end();
-  const dbUser = await resolveDbUserByAuth(verifiedUser);
-  if (!dbUser || dbUser.status !== 'active') return res.status(403).end();
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-  res.write('data: {"type":"connected"}\n\n');
-  const entry: SseClientEntry = {
-    res,
-    organizationId: dbUser.organizationId ?? 1,
-    userId: dbUser.id,
-    role: dbUser.role,
-  };
-  sseClients.add(entry);
-  const heartbeat = setInterval(() => {
-    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); sseClients.delete(entry); }
-  }, 20000); // ping every 20s, before Vercel's 30s timeout
-  req.on('close', () => { clearInterval(heartbeat); sseClients.delete(entry); });
-});
 
 function extractTelnyxPhone(value: any): string | undefined {
   if (!value) return undefined;
@@ -372,6 +345,21 @@ function extractTelnyxRecipientStatus(message: any, eventType: string): string {
   if (eventType === 'message.delivered') return 'delivered';
   if (eventType === 'message.failed') return 'delivery_failed';
   return '';
+}
+
+function extractTelnyxErrorCode(message: any, dataObj?: any, payload?: any): string | undefined {
+  const candidates = [
+    message?.errors?.[0]?.code,
+    Array.isArray(message?.to) ? message.to[0]?.errors?.[0]?.code : message?.to?.errors?.[0]?.code,
+    dataObj?.errors?.[0]?.code,
+    payload?.errors?.[0]?.code,
+  ];
+  for (const cand of candidates) {
+    if (cand !== undefined && cand !== null && String(cand).trim() !== '') {
+      return String(cand).trim();
+    }
+  }
+  return undefined;
 }
 
 async function handleTelnyxSmsWebhook(req: express.Request, res: express.Response) {
@@ -443,14 +431,17 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
     }
 
     if (!message) {
-      await recordDbWebhookEvent({
-        provider: 'telnyx_sms',
-        eventType: eventType || 'empty_payload',
-        externalEventId: eventId || undefined,
-        payloadReference: { path: req.path, ignored: true },
-        processingStatus: 'IGNORED',
-      }).catch(() => {});
-      return res.status(200).json({ success: true, received: true, ignored: true, reason: 'empty_payload' });
+      res.status(200).json({ success: true, received: true, ignored: true, reason: 'empty_payload' });
+      setImmediate(() => {
+        void recordDbWebhookEvent({
+          provider: 'telnyx_sms',
+          eventType: eventType || 'empty_payload',
+          externalEventId: eventId || undefined,
+          payloadReference: { path: req.path, ignored: true },
+          processingStatus: 'IGNORED',
+        }).catch(() => {});
+      });
+      return;
     }
 
     const direction = String(message.direction || '').toLowerCase();
@@ -465,7 +456,6 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
       const senderPhone = extractTelnyxPhone(message.from);
       const destinationPhone = extractTelnyxPhone(message.to);
       if (!senderPhone) {
-        console.warn('[SMS Webhook] Inbound event without sender, ignoring');
         return res.status(200).json({ success: true, received: true, ignored: true, reason: 'no_sender' });
       }
       const rawText = typeof message.text === 'string' ? message.text : String(message.text || '');
@@ -479,11 +469,7 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
       const mediaUrls = extractInboundMmsMediaFromWebhook(message, payload);
       const messageId = message.id ? String(message.id) : undefined;
 
-      console.log(
-        `[SMS Webhook] Inbound ${mediaUrls.length > 0 ? 'MMS' : 'SMS'} path=${req.path} sender=${senderPhone} destination=${destinationPhone || 'n/a'} msgId=${messageId || 'n/a'} mediaCount=${mediaUrls.length}`
-      );
-
-      const stored = await recordDbInboundSms({
+      const { persistedSms, runFollowUp } = await recordDbInboundSmsFast({
         phone: senderPhone,
         message: text,
         mediaUrls,
@@ -491,37 +477,41 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
         receivedAt,
       });
 
-      notifySseClientsNewSms(
-        stored?.leadId ?? stored?.lead_id ?? resolveSmsSyntheticLeadId(null, senderPhone),
-        stored?.organizationId ?? 1,
-        stored?.assignedUserId ?? null
-      );
-
-      await recordDbWebhookEvent({
-        provider: 'telnyx_sms',
-        eventType: eventType || 'message.received',
-        externalEventId: eventId || messageId,
-        payloadReference: {
-          path: req.path,
-          direction: 'inbound',
-          from: senderPhone,
-          to: destinationPhone,
-          messageId,
-          mediaCount: mediaUrls.length,
-          matchedLeadId: stored?.leadId ?? null,
-          smsId: stored?.id ?? null,
-        },
-        processingStatus: stored?.leadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
-      }).catch(() => {});
-
-      return res.status(200).json({
+      res.status(200).json({
         success: true,
         received: true,
         eventType: eventType || 'message.received',
-        matchedLeadId: stored?.leadId ?? null,
-        smsId: stored?.id ?? null,
+        matchedLeadId: persistedSms?.leadId ?? null,
+        smsId: persistedSms?.id ?? null,
         mediaCount: mediaUrls.length,
       });
+
+      setImmediate(() => {
+        void (async () => {
+          try {
+            await runFollowUp();
+          } catch {}
+          try {
+            await recordDbWebhookEvent({
+              provider: 'telnyx_sms',
+              eventType: eventType || 'message.received',
+              externalEventId: eventId || messageId,
+              payloadReference: {
+                path: req.path,
+                direction: 'inbound',
+                from: senderPhone,
+                to: destinationPhone,
+                messageId,
+                mediaCount: mediaUrls.length,
+                matchedLeadId: persistedSms?.leadId ?? null,
+                smsId: persistedSms?.id ?? null,
+              },
+              processingStatus: persistedSms?.leadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
+            });
+          } catch {}
+        })();
+      });
+      return;
     }
 
     if (
@@ -534,46 +524,56 @@ async function handleTelnyxSmsWebhook(req: express.Request, res: express.Respons
       const messageId = message.id ? String(message.id) : undefined;
       const recipientPhone = extractTelnyxPhone(message.to);
       const providerStatus = extractTelnyxRecipientStatus(message, eventType);
+      const errorCode = extractTelnyxErrorCode(message, dataObj, payload);
 
-      if (messageId && providerStatus) {
-        const updatedSms = await updateDbSmsDeliveryStatus({
+      let followUpFn: (() => Promise<void>) | null = null;
+      if (messageId && (providerStatus || errorCode)) {
+        const result = await updateDbSmsDeliveryStatusFast({
           externalMessageId: messageId,
-          providerStatus,
+          providerStatus: providerStatus || (eventType === 'message.failed' ? 'delivery_failed' : ''),
           phone: recipientPhone,
+          errorCode: errorCode || null,
+          eventType,
         });
-        const normProv = String(providerStatus || '').trim().toLowerCase();
-        if (normProv.includes('fail') || normProv === 'undelivered' || normProv === 'rejected' || normProv === 'error') {
-          const leadRef = updatedSms?.leadId;
-          broadcastSseEvent(
-            { type: 'sms-failed', leadId: leadRef ? String(leadRef) : null },
-            { organizationId: updatedSms?.organizationId ?? 1, assignedUserId: updatedSms?.assignedUserId ?? null }
-          );
-        }
+        followUpFn = result.runFollowUp;
       }
 
-      await recordDbWebhookEvent({
-        provider: 'telnyx_sms',
-        eventType: eventType || 'message.status',
-        externalEventId: eventId || messageId,
-        payloadReference: {
-          path: req.path,
-          direction: 'outbound',
-          to: recipientPhone,
-          messageId,
-          providerStatus,
-        },
-        processingStatus: 'PROCESSED',
-      }).catch(() => {});
-
-      return res.status(200).json({
+      res.status(200).json({
         success: true,
         received: true,
         eventType: eventType || 'message.status',
         providerStatus: providerStatus || null,
+        ...(errorCode ? { errorCode } : {}),
       });
+
+      setImmediate(() => {
+        void (async () => {
+          if (followUpFn) {
+            try {
+              await followUpFn();
+            } catch {}
+          }
+          try {
+            await recordDbWebhookEvent({
+              provider: 'telnyx_sms',
+              eventType: eventType || 'message.status',
+              externalEventId: eventId || messageId,
+              payloadReference: {
+                path: req.path,
+                direction: 'outbound',
+                to: recipientPhone,
+                messageId,
+                providerStatus,
+                ...(errorCode ? { errorCode } : {}),
+              },
+              processingStatus: 'PROCESSED',
+            });
+          } catch {}
+        })();
+      });
+      return;
     }
 
-    console.warn('[SMS Webhook] Ignored unhandled event type:', eventType || direction);
     return res.status(200).json({
       success: true,
       received: true,
@@ -1022,13 +1022,141 @@ REP: "Appreciate your time — take a look whenever you get a chance and feel fr
   }
 });
 
-// Server-side SMS Dispatch Endpoint (Phase 2C & Phase 5C)
-// Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
-app.post('/api/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
+interface OutboundSmsDispatchResult {
+  httpStatus: number;
+  body: Record<string, any>;
+  retryAfterSeconds?: number;
+}
+
+const inFlightSendResponsesByIdemKey = new Map<string, Promise<OutboundSmsDispatchResult>>();
+
+function buildStoredAttemptResponse(
+  attempt: Awaited<ReturnType<typeof getDbSmsSendAttemptById>>,
+  fallbackFrom: string,
+  fallbackRecipient: string,
+  fallbackLeadId: string | number | null
+): OutboundSmsDispatchResult {
+  if (!attempt) {
+    return {
+      httpStatus: 504,
+      body: {
+        success: false,
+        duplicate: true,
+        status: 'UNKNOWN',
+        error: 'Previous send attempt could not be resolved.',
+        code: 'INDETERMINATE_SEND',
+        httpStatus: 504,
+      },
+    };
+  }
+  const st = String(attempt.status || 'FAILED').toUpperCase();
+  if (st === 'SENT') {
+    return {
+      httpStatus: 200,
+      body: {
+        success: true,
+        duplicate: true,
+        dbSynced: true,
+        provider_message_id: attempt.externalMessageId || null,
+        messageId: attempt.externalMessageId || null,
+        status: 'SENT',
+        delivered_status: 'SENT',
+        sent_at: attempt.updatedAt?.toISOString?.() || new Date().toISOString(),
+        from: attempt.fromNumber || fallbackFrom,
+        recipient: attempt.phoneE164 || attempt.phone || fallbackRecipient,
+        lead_id: fallbackLeadId,
+      },
+    };
+  }
+  if (st === 'FAILED') {
+    const httpStatus = attempt.httpStatus || 409;
+    return {
+      httpStatus,
+      body: {
+        success: false,
+        duplicate: true,
+        status: 'FAILED',
+        error: attempt.errorMessage || 'Duplicate of failed send attempt',
+        code: attempt.errorCode || undefined,
+        httpStatus,
+        batchId: attempt.batchId || undefined,
+      },
+    };
+  }
+  const indeterminateStatus = attempt.httpStatus || 504;
+  return {
+    httpStatus: indeterminateStatus,
+    body: {
+      success: false,
+      duplicate: true,
+      status: st === 'RESERVED' ? 'UNKNOWN' : st,
+      error: attempt.errorMessage || 'Previous send attempt status is indeterminate',
+      code: attempt.errorCode || 'INDETERMINATE_SEND',
+      httpStatus: indeterminateStatus,
+      batchId: attempt.batchId || undefined,
+    },
+  };
+}
+
+async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Response) {
   try {
-    const { to, leadId, content, smsType, agencyConfig } = req.body;
+    const {
+      to,
+      leadId,
+      content,
+      batchId,
+      from,
+      fromNumber,
+      idempotencyKey,
+      smsType,
+      allowResend,
+    } = req.body || {};
+
     if (!to || !content) {
-      return res.status(400).json({ error: 'Recipient phone number and message content are required.' });
+      return res.status(400).json({
+        success: false,
+        error: 'Recipient phone number and message content are required.',
+      });
+    }
+
+    const cleanIdempotencyKey = String(idempotencyKey || '').trim();
+    if (!cleanIdempotencyKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter "idempotencyKey" is required.',
+        code: 'MISSING_IDEMPOTENCY_KEY',
+      });
+    }
+
+    const phoneE164 = normalizePhoneToE164(to);
+    if (!phoneE164) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid recipient phone number: "${to}". Expected a valid E.164 phone number.`,
+        code: 'INVALID_RECIPIENT_PHONE',
+      });
+    }
+
+    const senderCheck = resolveAndValidateSenderNumber({
+      requestedFromNumber: String(from || fromNumber || '').trim() || undefined,
+    });
+    if (!senderCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: senderCheck.errorDetail,
+        code: 'INVALID_SENDER_NUMBER',
+      });
+    }
+    const usedFromNumber = senderCheck.fromNumber;
+    const usedMessagingProfileId = getAuthoritativeMessagingProfileId();
+
+    const sanitized = sanitizeSmsBody(String(content));
+    if (!sanitized.text) {
+      return res.status(400).json({
+        success: false,
+        error: 'SMS content cannot be empty.',
+        code: 'EMPTY_CONTENT',
+      });
     }
 
     const dbUser = req.dbUser!;
@@ -1042,10 +1170,13 @@ app.post('/api/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Cross-organization lead access denied' });
     }
     if (!targetLead || targetLead.deletedAt) {
-      targetLead = await findLeadByPhone(to, dbUser.organizationId);
+      targetLead = await findLeadByPhone(phoneE164, dbUser.organizationId);
     }
     const resolvedLeadIdentifier: string | number | null =
       targetLead?.id ?? (isUnlinkedTarget ? null : (leadId ?? null));
+    const publicLeadRef =
+      targetLead?.leadId ||
+      (!isUnlinkedTarget && leadId ? leadId : resolveSmsSyntheticLeadId(null, phoneE164));
 
     if (leadId && !isUnlinkedTarget && !targetLead) {
       return res.status(404).json({ error: 'Lead not found in your organization' });
@@ -1058,138 +1189,287 @@ app.post('/api/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Restricted roles cannot message unlinked numbers' });
     }
 
-    let providerMessageId = `msg_telnyx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const timestamp = new Date().toISOString();
-    let deliveryStatus = 'DELIVERED';
+    const existingInFlight = inFlightSendResponsesByIdemKey.get(cleanIdempotencyKey);
+    if (existingInFlight) {
+      const siblingResult = await existingInFlight;
+      if (siblingResult.retryAfterSeconds !== undefined) {
+        res.setHeader('Retry-After', String(siblingResult.retryAfterSeconds));
+      }
+      return res.status(siblingResult.httpStatus).json({
+        ...siblingResult.body,
+        duplicate: true,
+      });
+    }
 
-    const apiKey = process.env.TELNYX_API_KEY;
-    let usedFromNumber = getAuthoritativeFromNumber();
-    let usedMessagingProfileId: string | undefined = getAuthoritativeMessagingProfileId();
+    const reservation = await reserveDbSmsSendAttempt({
+      idempotencyKey: cleanIdempotencyKey,
+      batchId: batchId ? String(batchId) : null,
+      leadId: targetLead?.id ?? null,
+      organizationId: dbUser.organizationId,
+      phone: String(to).trim(),
+      phoneE164,
+      fromNumber: usedFromNumber,
+    });
 
-    if (apiKey) {
-      try {
-        const telnyxResult = await sendTelnyxSmsWithAutoDiscovery({
+    if (reservation.duplicate) {
+      let latestAttempt: any = reservation.attempt;
+      for (let i = 0; i < 6 && String(latestAttempt?.status || '').toUpperCase() === 'RESERVED'; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        latestAttempt = (await getDbSmsSendAttemptById(reservation.attempt.id)) || latestAttempt;
+      }
+      const stored = buildStoredAttemptResponse(
+        latestAttempt,
+        usedFromNumber,
+        phoneE164,
+        publicLeadRef
+      );
+      return res.status(stored.httpStatus).json(stored.body);
+    }
+
+    const attemptId = reservation.attempt.id;
+
+    const dispatchPromise = (async (): Promise<OutboundSmsDispatchResult> => {
+      return await withSmsRecipientLock(phoneE164, async (): Promise<OutboundSmsDispatchResult> => {
+        const timestamp = new Date().toISOString();
+
+        const optOutCheck = await isPhoneInSmsOptOuts(phoneE164, dbUser.organizationId);
+        const leadOptedOut =
+          Boolean(targetLead?.doNotContact) ||
+          targetLead?.rawPayload?.sms_opt_out === true ||
+          String(targetLead?.rawPayload?.sms_opt_out || '').toLowerCase() === 'true';
+
+        if (optOutCheck.optedOut || leadOptedOut) {
+          const msg = 'Recipient has opted out of SMS.';
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'FAILED',
+            httpStatus: 409,
+            errorCode: 'OPTED_OUT',
+            errorMessage: msg,
+          });
+          return {
+            httpStatus: 409,
+            body: {
+              success: false,
+              status: 'FAILED',
+              error: msg,
+              code: 'OPTED_OUT',
+              httpStatus: 409,
+              batchId: batchId || undefined,
+            },
+          };
+        }
+
+        const guard = await checkOutboundRecipientGuard({
+          phoneE164,
+          smsType: smsType ? String(smsType) : null,
+          allowResend: Boolean(allowResend),
+          excludeAttemptId: attemptId,
+        });
+        if (!guard.allowed) {
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'FAILED',
+            httpStatus: guard.httpStatus,
+            errorCode: guard.code,
+            errorMessage: guard.reason,
+          });
+          return {
+            httpStatus: guard.httpStatus,
+            body: {
+              success: false,
+              status: 'FAILED',
+              error: guard.reason,
+              code: guard.code,
+              httpStatus: guard.httpStatus,
+              batchId: batchId || undefined,
+            },
+          };
+        }
+
+        const apiKey = process.env.TELNYX_API_KEY;
+        if (!apiKey) {
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'FAILED',
+            httpStatus: 503,
+            errorCode: 'MISSING_TELNYX_API_KEY',
+            errorMessage: 'TELNYX_API_KEY not configured',
+          });
+          if (resolvedLeadIdentifier !== null) {
+            await markDbLeadFailSms(resolvedLeadIdentifier, {
+              reason: 'TELNYX_API_KEY not configured',
+              timestamp,
+            }).catch(() => null);
+          }
+          return {
+            httpStatus: 503,
+            body: {
+              success: false,
+              status: 'FAILED',
+              error: 'TELNYX_API_KEY not configured',
+              code: 'MISSING_TELNYX_API_KEY',
+              httpStatus: 503,
+              batchId: batchId || undefined,
+              ...(targetLead ? { leadStage: 'Fail SMS' } : {}),
+            },
+          };
+        }
+
+        const telnyxResult = await sendTelnyxSms({
           apiKey,
-          to,
-          text: content,
+          to: phoneE164,
+          text: sanitized.text,
           preferredFromNumber: usedFromNumber,
           preferredMessagingProfileId: usedMessagingProfileId,
         });
 
         if (telnyxResult.ok) {
-          providerMessageId = telnyxResult.providerMessageId || providerMessageId;
-          usedFromNumber = telnyxResult.fromNumber;
-          usedMessagingProfileId = telnyxResult.messagingProfileId;
-          // Telnyx only confirms the message was queued here; real delivery arrives via webhook
-          deliveryStatus = 'SENT';
-        } else {
-          // Telnyx rejected the request — log FAILED in SMS history (auto-converts eligible leads to Fail SMS) and report failure
-          const detail = telnyxResult.errorDetail || `Telnyx HTTP ${telnyxResult.httpStatus}`;
-          console.error('[SMS Send] Telnyx rejected message:', telnyxResult.httpStatus, JSON.stringify(telnyxResult.rawError || { error: detail }));
-          let failedSynced = false;
-          const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
-            phone: to,
-            message: content,
-            direction: 'Outbound',
-            status: 'FAILED',
-            failureReason: detail,
-            provider: 'Telnyx Messaging v2',
-            externalMessageId: providerMessageId,
-            sentAt: timestamp,
-            organizationId: dbUser.organizationId,
-            user: dbUser,
-          }).catch(() => null);
-          failedSynced = Boolean(persistedFail && targetLead);
-          return res.status(telnyxResult.httpStatus || 422).json({
-            success: false,
-            error: detail,
-            code: telnyxResult.telnyxErrorCode,
-            accountId: telnyxResult.accountId,
-            ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
-          });
-        }
-      } catch (err: any) {
-        console.error('[SMS Send] Telnyx request failed:', err.message);
-        let failedSynced = false;
-        const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
-          phone: to,
-          message: content,
-          direction: 'Outbound',
-          status: 'FAILED',
-          failureReason: err.message,
-          provider: 'Telnyx Messaging v2',
-          externalMessageId: providerMessageId,
-          sentAt: timestamp,
-          organizationId: dbUser.organizationId,
-          user: dbUser,
-        }).catch(() => null);
-        failedSynced = Boolean(persistedFail && targetLead);
-        return res.status(502).json({
-          success: false,
-          error: `Telnyx request failed: ${err.message}`,
-          ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
-        });
-      }
-    }
+          const providerMessageId = telnyxResult.providerMessageId;
+          let dbSynced = false;
+          let contactedResult: {
+            changed: boolean;
+            status?: string;
+            firstConnectionAttempt?: string;
+            firstConnectionLabel?: string;
+            lastContactedAt?: string;
+            lastActivityAt?: string;
+            lastContactMethod?: string;
+          } | null = null;
 
-    // Persist to Cloud SQL Database communication logs, stage update, and 1st connection before responding
-    let contactedResult: {
-      changed: boolean;
-      status?: string;
-      firstConnectionAttempt?: string;
-      firstConnectionLabel?: string;
-      lastContactedAt?: string;
-      lastActivityAt?: string;
-      lastContactMethod?: string;
-    } | null = null;
-    let dbSynced = false;
-    for (let attempt = 0; attempt < 2 && !dbSynced; attempt++) {
-      try {
-        const persistedSms = await addDbLeadSms(resolvedLeadIdentifier, {
-          phone: to,
-          message: content,
-          direction: 'Outbound',
-          status: deliveryStatus,
-          provider: apiKey ? 'Telnyx Messaging v2' : 'Telnyx Messaging (Connected)',
-          externalMessageId: providerMessageId,
-          sentAt: timestamp,
-          deliveredAt: deliveryStatus === 'DELIVERED' ? timestamp : undefined,
-          organizationId: dbUser.organizationId,
-          user: dbUser,
-        });
-        if (persistedSms) {
-          dbSynced = true;
+          try {
+            const persistedSms = await addDbLeadSms(resolvedLeadIdentifier, {
+              phone: phoneE164,
+              message: sanitized.text,
+              direction: 'Outbound',
+              status: 'SENT',
+              provider: 'Telnyx Messaging v2',
+              ...(providerMessageId ? { externalMessageId: providerMessageId } : {}),
+              sentAt: timestamp,
+              organizationId: dbUser.organizationId,
+              user: dbUser,
+            });
+            dbSynced = Boolean(persistedSms);
+          } catch (e: any) {
+            console.warn('[SMS Send] DB SMS persist warning:', e?.message);
+          }
+
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'SENT',
+            httpStatus: telnyxResult.httpStatus,
+            externalMessageId: providerMessageId || null,
+            leadId: targetLead?.id ?? null,
+          });
+
+          if (resolvedLeadIdentifier !== null) {
+            contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
+              channel: 'SMS',
+              timestamp,
+            }).catch(() => null);
+          }
+
+          return {
+            httpStatus: 200,
+            body: {
+              success: true,
+              dbSynced,
+              provider_message_id: providerMessageId || null,
+              messageId: providerMessageId || null,
+              status: 'SENT',
+              delivered_status: 'SENT',
+              sent_at: timestamp,
+              from: telnyxResult.fromNumber,
+              messagingProfileId: telnyxResult.messagingProfileId,
+              recipient: phoneE164,
+              lead_id: publicLeadRef,
+              contacted: contactedResult,
+              ...(sanitized.warnings.length > 0 ? { warnings: sanitized.warnings } : {}),
+            },
+          };
         }
+
+        const detail = telnyxResult.errorDetail || `Telnyx HTTP ${telnyxResult.httpStatus}`;
+        const retryAfterSeconds =
+          telnyxResult.retryAfterMs !== undefined && Number.isFinite(telnyxResult.retryAfterMs)
+            ? Math.max(1, Math.ceil(telnyxResult.retryAfterMs / 1000))
+            : undefined;
+
+        if (telnyxResult.outcome === 'UNKNOWN') {
+          const httpStatus = telnyxResult.httpStatus || 504;
+          console.error('[SMS Send] Indeterminate Telnyx outcome (UNKNOWN):', httpStatus, detail);
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'UNKNOWN',
+            httpStatus,
+            errorCode: telnyxResult.telnyxErrorCode || 'INDETERMINATE_SEND',
+            errorMessage: detail,
+          });
+          return {
+            httpStatus,
+            retryAfterSeconds,
+            body: {
+              success: false,
+              status: 'UNKNOWN',
+              timedOut: Boolean(telnyxResult.timedOut),
+              error: detail,
+              code: telnyxResult.telnyxErrorCode || 'INDETERMINATE_SEND',
+              httpStatus,
+              retryAfterMs: telnyxResult.retryAfterMs,
+              batchId: batchId || undefined,
+            },
+          };
+        }
+
+        const httpStatus = telnyxResult.httpStatus || 422;
+        console.error(
+          '[SMS Send] Telnyx rejected message:',
+          httpStatus,
+          JSON.stringify(telnyxResult.rawError || { error: detail })
+        );
+        await finalizeDbSmsSendAttempt(attemptId, {
+          status: 'FAILED',
+          httpStatus,
+          errorCode: telnyxResult.telnyxErrorCode || null,
+          errorMessage: detail,
+        });
         if (resolvedLeadIdentifier !== null) {
-          contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
-            channel: 'SMS',
+          await markDbLeadFailSms(resolvedLeadIdentifier, {
+            reason: detail,
             timestamp,
           }).catch(() => null);
         }
-      } catch (e: any) {
-        console.warn(`Cloud SQL SMS sync attempt ${attempt + 1} warning:`, e?.message);
-      }
-    }
+        return {
+          httpStatus,
+          retryAfterSeconds,
+          body: {
+            success: false,
+            status: 'FAILED',
+            error: detail,
+            code: telnyxResult.telnyxErrorCode,
+            httpStatus,
+            retryAfterMs: telnyxResult.retryAfterMs,
+            batchId: batchId || undefined,
+            ...(targetLead ? { leadStage: 'Fail SMS' } : {}),
+          },
+        };
+      });
+    })();
 
-    return res.json({
-      success: true,
-      dbSynced,
-      provider_message_id: providerMessageId,
-      status: 'SENT',
-      delivered_status: deliveryStatus,
-      sent_at: timestamp,
-      from: usedFromNumber,
-      recipient: to,
-      lead_id:
-        targetLead?.leadId ||
-        (!isUnlinkedTarget && leadId ? leadId : resolveSmsSyntheticLeadId(null, to)),
-      contacted: contactedResult,
-    });
+    inFlightSendResponsesByIdemKey.set(cleanIdempotencyKey, dispatchPromise);
+    try {
+      const result = await dispatchPromise;
+      if (result.retryAfterSeconds !== undefined) {
+        res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      }
+      return res.status(result.httpStatus).json(result.body);
+    } finally {
+      inFlightSendResponsesByIdemKey.delete(cleanIdempotencyKey);
+    }
   } catch (error: any) {
     console.error('SMS send dispatch error:', error);
     return res.status(500).json({ error: 'Message could not be sent. Please try again later.' });
   }
-});
+}
+
+// Server-side SMS Dispatch Endpoint (Phase 2C & Phase 5C)
+// Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
+app.post('/api/sms/send', requireActiveUser, executeOutboundSmsDispatch);
 
 // =======================================================
 // PHASE 3A: SOPHIA DAILY BRIEFING & EXECUTIVE INSIGHTS
@@ -3424,134 +3704,8 @@ app.post('/api/telnyx/voice/calls', requireActiveUser, async (req: AuthRequest, 
   }
 });
 
-// Dedicated SMS send endpoint (mirrors /api/sms/send using authoritative Telnyx credentials)
-app.post('/api/telnyx/sms/send', requireActiveUser, async (req: AuthRequest, res) => {
-  try {
-    const { to, content, leadId } = req.body;
-    if (!to || !content) {
-      return res.status(400).json({ error: 'Parameters "to" and "content" are required' });
-    }
-
-    const dbUser = req.dbUser!;
-
-    const isUnlinkedTarget = isUnlinkedLeadRef(leadId);
-    let targetLead =
-      leadId && !isUnlinkedTarget
-        ? await getDbLeadById(leadId)
-        : null;
-    if (targetLead && Number(targetLead.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)) {
-      return res.status(403).json({ error: 'Forbidden: Cross-organization lead access denied' });
-    }
-    if (!targetLead || targetLead.deletedAt) {
-      targetLead = await findLeadByPhone(to, dbUser.organizationId);
-    }
-    const resolvedLeadIdentifier: string | number | null =
-      targetLead?.id ?? (isUnlinkedTarget ? null : (leadId ?? null));
-
-    if (leadId && !isUnlinkedTarget && !targetLead) {
-      return res.status(404).json({ error: 'Lead not found in your organization' });
-    }
-
-    if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
-      return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
-    }
-    if (!targetLead && isRestrictedSalesRole(dbUser.role)) {
-      return res.status(403).json({ error: 'Forbidden: Restricted roles cannot message unlinked numbers' });
-    }
-
-    const apiKey = process.env.TELNYX_API_KEY;
-    const preferredFromNumber = getAuthoritativeFromNumber();
-    const preferredMessagingProfileId = getAuthoritativeMessagingProfileId();
-
-    if (!apiKey) {
-      return res.status(503).json({ success: false, error: 'TELNYX_API_KEY not configured' });
-    }
-
-    const telnyxResult = await sendTelnyxSmsWithAutoDiscovery({
-      apiKey,
-      to,
-      text: content,
-      preferredFromNumber,
-      preferredMessagingProfileId,
-    });
-
-    const nowIso = new Date().toISOString();
-    if (telnyxResult.ok) {
-      let contactedResult: {
-        changed: boolean;
-        status?: string;
-        firstConnectionAttempt?: string;
-        firstConnectionLabel?: string;
-        lastContactedAt?: string;
-        lastActivityAt?: string;
-        lastContactMethod?: string;
-      } | null = null;
-      let dbSynced = false;
-      for (let attempt = 0; attempt < 2 && !dbSynced; attempt++) {
-        try {
-          const persistedSms = await addDbLeadSms(resolvedLeadIdentifier, {
-            phone: to,
-            message: content,
-            direction: 'Outbound',
-            status: 'SENT',
-            provider: 'Telnyx Messaging v2',
-            externalMessageId: telnyxResult.providerMessageId,
-            sentAt: nowIso,
-            organizationId: dbUser.organizationId,
-            user: dbUser,
-          });
-          if (persistedSms) {
-            dbSynced = true;
-          }
-          if (resolvedLeadIdentifier !== null) {
-            contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
-              channel: 'SMS',
-              timestamp: nowIso,
-            }).catch(() => null);
-          }
-        } catch (e: any) {
-          console.warn(`Cloud SQL SMS sync attempt ${attempt + 1} warning:`, e?.message);
-        }
-      }
-      return res.json({
-        success: true,
-        dbSynced,
-        messageId: telnyxResult.providerMessageId,
-        from: telnyxResult.fromNumber,
-        messagingProfileId: telnyxResult.messagingProfileId,
-        lead_id: targetLead?.leadId || leadId || null,
-        contacted: contactedResult,
-      });
-    } else {
-      const errDetail = telnyxResult.errorDetail || `Telnyx error ${telnyxResult.httpStatus}`;
-      let failedSynced = false;
-      if (resolvedLeadIdentifier !== null) {
-        const persistedFail = await addDbLeadSms(resolvedLeadIdentifier, {
-          phone: to,
-          message: content,
-          direction: 'Outbound',
-          status: 'FAILED',
-          failureReason: errDetail,
-          provider: 'Telnyx Messaging v2',
-          externalMessageId: `msg_telnyx_fail_${Date.now()}`,
-          sentAt: nowIso,
-          organizationId: dbUser.organizationId,
-          user: dbUser,
-        }).catch(() => null);
-        failedSynced = Boolean(persistedFail);
-      }
-      return res.status(telnyxResult.httpStatus || 422).json({
-        success: false,
-        error: errDetail,
-        code: telnyxResult.telnyxErrorCode,
-        accountId: telnyxResult.accountId,
-        ...(failedSynced ? { leadStage: 'Fail SMS' } : {}),
-      });
-    }
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
+// Dedicated SMS send endpoint (mirrors /api/sms/send with identical idempotency, guards, and error tracking)
+app.post('/api/telnyx/sms/send', requireActiveUser, executeOutboundSmsDispatch);
 
 // Webhook Aliases for Telnyx Call Control and SMS (Ed25519 signature verified)
 app.post('/webhooks/telnyx/sms', requireTelnyxWebhookSignature, handleTelnyxSmsWebhook);

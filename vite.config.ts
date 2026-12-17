@@ -14,6 +14,21 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, './src'),
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'lucide-react',
+        'firebase/app',
+        'firebase/auth',
+        'recharts',
+        'xlsx',
+        '@mui/material',
+        '@telnyx/webrtc',
+        '@vis.gl/react-google-maps',
+      ],
+    },
     build: {
       rollupOptions: {
         output: {
