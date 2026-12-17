@@ -5,6 +5,7 @@ import { OREGON_CCB_LEADS } from '../data/ccbLeadsData.js';
 import { TeamMemberPerformance } from '../types.js';
 import { AppRole, ROLE_DISPLAY_TITLES } from '../constants.js';
 import { normalizeAppRole, formatOwnerDisplay, getDefaultLeadOwner } from '../utils/roleUtils.js';
+import { checkInboundSmsAction } from '../utils/smsOptOut.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
 import {
@@ -4000,6 +4001,14 @@ export async function withSmsRecipientLock<T>(
   fn: () => Promise<T>
 ): Promise<T> {
   const key = normalizePhoneToE164(phoneE164) || String(phoneE164 || '').trim() || '__default__';
+
+  if (isDbConfigured && db) {
+    return await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+      return await fn();
+    });
+  }
+
   const prev = inFlightRecipientLocks.get(key) || Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {

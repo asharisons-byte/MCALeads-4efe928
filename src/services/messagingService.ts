@@ -324,27 +324,14 @@ export function checkSMSEligibility(lead: Lead, phoneValidation?: PhoneValidatio
   };
 }
 
+import { checkInboundSmsAction } from '../utils/smsOptOut.js';
+
 /**
- * Opt-out keyword detection (STOP, STOPALL, UNSUBSCRIBE, CANCEL, QUIT, END, stop texting)
+ * Opt-out keyword detection using shared checkInboundSmsAction utility
  */
 export function detectOptOutKeyword(content: string): { isOptOut: boolean; keyword?: string } {
-  const trimmed = content.trim().toUpperCase();
-  const keywords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT', 'STOP TEXTING'];
-
-  for (const kw of keywords) {
-    if (
-      trimmed === kw ||
-      trimmed.startsWith(kw + ' ') ||
-      trimmed.startsWith(kw + '.') ||
-      trimmed.startsWith(kw + '!') ||
-      trimmed.endsWith(' ' + kw) ||
-      trimmed.includes(` ${kw} `)
-    ) {
-      return { isOptOut: true, keyword: kw };
-    }
-  }
-
-  return { isOptOut: false };
+  const action = checkInboundSmsAction(content);
+  return { isOptOut: action.isOptOut, keyword: action.keyword };
 }
 
 /**

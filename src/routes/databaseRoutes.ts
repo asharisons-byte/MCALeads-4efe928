@@ -11,6 +11,7 @@ import {
 } from '../middleware/auth.js';
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
 import { isRestrictedSalesRole } from '../db/repositoryShared.js';
+import { smsExportHandler } from './smsExport.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { generateAiSmsReply, AiSmsReplyError } from '../utils/aiSmsReply.js';
 import {
@@ -447,79 +448,7 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
   }
 });
 
-router.get('/sms/export', requireActiveUser, async (req: AuthRequest, res: Response) => {
-  setSmsNoStoreHeaders(res);
-  try {
-    const dbUser = req.dbUser!;
-    const filter = String(req.query.filter || 'ALL').toUpperCase();
-    const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
-
-    const messages = await getDbAllSmsMessages({
-      user: dbUser,
-      limit: 10000,
-    });
-
-    const filtered = messages.filter((msg: any) => {
-      const isIncoming = (msg.direction || '').toLowerCase() === 'inbound';
-      if (filter === 'SENT') return !isIncoming;
-      if (filter === 'RECEIVED') return isIncoming;
-      return true;
-    });
-
-    const rows = filtered.map((msg: any) => {
-      const isIncoming = (msg.direction || '').toLowerCase() === 'inbound';
-      const created = msg.createdAt ? new Date(msg.createdAt) : new Date();
-      const dateStr = !isNaN(created.getTime()) ? created.toISOString().slice(0, 10) : '';
-      const timeStr = !isNaN(created.getTime()) ? created.toTimeString().slice(0, 8) : '';
-      const errorDetail = [msg.error_code, msg.error_message].filter(Boolean).join(': ');
-
-      return {
-        'Company Name': msg.business_name || msg.lead?.business_name || 'Unknown Company',
-        'Contact / Recipient Name': msg.contact_name || msg.lead?.contact_name || '',
-        'Contact Phone Number': msg.phone || msg.phone_e164 || msg.lead?.phone || '',
-        'From Number': msg.from_number || msg.sender_number || '',
-        'To Number': msg.to_number || msg.receiver_number || msg.phone || '',
-        'Message Direction': isIncoming ? 'Received' : 'Sent',
-        'Complete SMS Message Content': msg.message || '',
-        'Message Date': dateStr,
-        'Message Time': timeStr,
-        'Delivery Status': msg.delivery_status || msg.status || (isIncoming ? 'Delivered' : 'Sent'),
-        'Message Status': msg.status || 'SENT',
-        'SMS Provider': msg.provider || 'Telnyx',
-        'Message ID / Reference ID': msg.external_message_id || msg.sms_id || String(msg.id || ''),
-        'Associated Lead ID': msg.lead_id || msg.lead?.lead_id || '',
-        'Assigned Sales Representative': msg.assigned_rep || msg.lead?.assigned_user_name || msg.lead?.owner_name || 'Unassigned',
-        'Campaign Name': msg.campaign_name || 'MCA SMS Outreach',
-        'Sender Number': msg.sender_number || msg.from_number || '',
-        'Receiver Number': msg.receiver_number || msg.to_number || msg.phone || '',
-        'Error Details': errorDetail,
-      };
-    });
-
-    const XLSX = await import('xlsx');
-    const safeFilterSuffix = filter.toLowerCase();
-    const dateSuffix = new Date().toISOString().slice(0, 10);
-
-    if (format === 'csv') {
-      const worksheet = XLSX.utils.json_to_sheet(rows);
-      const csvOutput = XLSX.utils.sheet_to_csv(worksheet);
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="mca_sms_export_${safeFilterSuffix}_${dateSuffix}.csv"`);
-      return res.send(csvOutput);
-    } else {
-      const worksheet = XLSX.utils.json_to_sheet(rows);
-      const workbook = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(workbook, worksheet, 'SMS Messages');
-      const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' });
-      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      res.setHeader('Content-Disposition', `attachment; filename="mca_sms_export_${safeFilterSuffix}_${dateSuffix}.xlsx"`);
-      return res.send(excelBuffer);
-    }
-  } catch (err: any) {
-    console.error('GET /api/sms/export error:', err);
-    return res.status(500).json({ error: 'Failed to generate SMS export' });
-  }
-});
+router.get('/sms/export', requireActiveUser, smsExportHandler);
 
 router.get('/sms/attempts', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
