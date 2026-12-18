@@ -440,8 +440,8 @@ test('/api/sms/webhook returns 200 immediately before slow follow-up completes',
   }
 });
 
-test('Shared SMS poller runs every 60s, skips when document.hidden, and refreshes on visibilitychange', async () => {
-  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 60_000);
+test('Shared SMS poller runs every 15s, skips when document.hidden, and refreshes on visibilitychange', async () => {
+  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 15_000);
   resetSharedSmsPollerForTest();
 
   const origDoc = (globalThis as any).document;

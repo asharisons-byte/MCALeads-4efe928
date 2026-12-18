@@ -4308,13 +4308,6 @@ export async function withSmsRecipientLock<T>(
 ): Promise<T> {
   const key = normalizePhoneToE164(phoneE164) || String(phoneE164 || '').trim() || '__default__';
 
-  if (isDbConfigured && db) {
-    return await db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-      return await fn();
-    });
-  }
-
   const prev = inFlightRecipientLocks.get(key) || Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -4325,6 +4318,14 @@ export async function withSmsRecipientLock<T>(
 
   try {
     await prev;
+    if (isDbConfigured && db) {
+      // pg_advisory_xact_lock only holds inside a transaction (main's
+      // outside-transaction variant released immediately = no lock).
+      return await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+        return await fn();
+      });
+    }
     return await fn();
   } finally {
     release();
@@ -8224,20 +8225,40 @@ export async function updateDbSmsDeliveryStatusFast(params: {
         .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
         .limit(1);
       const existing = existingRows[0];
-      const existingUpper = String(existing?.status || '').trim().toUpperCase();
-      const effectiveStatus =
-        existingUpper === 'DELIVERED' && mappedStatus === 'SENT' ? 'DELIVERED' : mappedStatus;
 
-      const [updated] = await db
-        .update(schema.smsMessages)
-        .set({
-          status: effectiveStatus,
-          ...(cleanErrorCode ? { errorCode: cleanErrorCode } : {}),
-          ...(effectiveStatus === 'DELIVERED' ? { deliveredAt: existing?.deliveredAt || now } : {}),
-        })
-        .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
-        .returning();
-      dbUpdated = updated || null;
+      if (!existing) {
+        const [inserted] = await db
+          .insert(schema.smsMessages)
+          .values({
+            externalMessageId: params.externalMessageId,
+            phone: params.phone || '+10000000000',
+            message: 'Outbound message',
+            direction: 'Outbound',
+            status: mappedStatus,
+            provider: 'Telnyx',
+            errorCode: cleanErrorCode,
+            sentAt: now,
+            createdAt: now,
+            ...(mappedStatus === 'DELIVERED' ? { deliveredAt: now } : {}),
+          })
+          .returning();
+        dbUpdated = inserted || null;
+      } else {
+        const existingUpper = String(existing?.status || '').trim().toUpperCase();
+        const effectiveStatus =
+          existingUpper === 'DELIVERED' && mappedStatus === 'SENT' ? 'DELIVERED' : mappedStatus;
+
+        const [updated] = await db
+          .update(schema.smsMessages)
+          .set({
+            status: effectiveStatus,
+            ...(cleanErrorCode ? { errorCode: cleanErrorCode } : {}),
+            ...(effectiveStatus === 'DELIVERED' ? { deliveredAt: existing?.deliveredAt || now } : {}),
+          })
+          .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
+          .returning();
+        dbUpdated = updated || null;
+      }
     } catch (err: any) {
       console.warn('[SMS Delivery Webhook] DB update warning:', err?.message);
     }
@@ -9547,11 +9568,11 @@ export async function getDbInboundSms(
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else if (userOrgId !== undefined) {
         conditions.push(
-          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+sql`(${schema.smsMessages.organizationId} = ${userOrgId} OR (${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL AND ${schema.smsMessages.organizationId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       } else {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
+          sql`(${schema.smsMessages.leadId} IS NULL OR ${schema.leads.id} IS NULL OR ${schema.leads.deletedAt} IS NULL)`
         );
       }
       if (targetLeadDbId !== null) {
@@ -9791,11 +9812,11 @@ export async function getDbAllSmsMessages(options?: {
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else if (userOrgId !== undefined) {
         conditions.push(
-          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+sql`(${schema.smsMessages.organizationId} = ${userOrgId} OR (${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL AND ${schema.smsMessages.organizationId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       } else {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL))`
+          sql`(${schema.smsMessages.leadId} IS NULL OR ${schema.leads.id} IS NULL OR ${schema.leads.deletedAt} IS NULL)`
         );
       }
       if (targetLead) {
