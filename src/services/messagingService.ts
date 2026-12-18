@@ -317,9 +317,21 @@ export function checkSMSEligibility(lead: Lead, phoneValidation?: PhoneValidatio
     };
   }
 
+  if ((lead as any).consent_status === 'REVOKED') {
+    return {
+      status: 'OPTED_OUT',
+      reason: 'SMS consent for this contact has been revoked.',
+      canSend: false,
+    };
+  }
+
+  // Honest default: the client cannot verify consent/exemption. Compose
+  // stays usable (canSend = may attempt), but eligibility is UNKNOWN —
+  // the server consent gate decides and may block the send.
   return {
-    status: 'ALLOWED',
-    reason: 'Eligible for professional B2B outreach.',
+    status: 'UNKNOWN',
+    reason:
+      'Consent not verified. The server will check consent or a valid exemption before sending; the send may be blocked.',
     canSend: true,
   };
 }

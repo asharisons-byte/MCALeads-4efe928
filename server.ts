@@ -1206,6 +1206,29 @@ function buildStoredAttemptResponse(
 }
 
 async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Response) {
+  // MCA-010: EVERY sms.send outcome is audited — success, denial and
+  // failure — including early validation/config returns that happen
+  // before a send attempt is reserved (staging finding 2026-12-19:
+  // sender-not-configured denial left no audit row).
+  const auditSmsSend = async (
+    outcome: 'success' | 'denied' | 'failed',
+    reason: string,
+    resourceId?: string | number | null,
+    newData?: unknown
+  ) => {
+    await recordAudit(getAuditStore(), {
+      organizationId: Number((req as any).dbUser?.organizationId ?? 1),
+      ...auditActorFromRequest(req),
+      action: 'sms.send',
+      resourceType: 'lead',
+      resourceId: String(
+        resourceId ?? (req.body || {}).leadId ?? (req.body || {}).to ?? 'unknown'
+      ),
+      outcome,
+      reason: outcome === 'success' ? null : reason,
+      ...(newData !== undefined ? { newData } : {}),
+    });
+  };
   try {
     const {
       to,
@@ -1220,6 +1243,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
     } = req.body || {};
 
     if (!to || !content) {
+      await auditSmsSend('denied', 'MISSING_RECIPIENT_OR_CONTENT: Recipient phone number and message content are required.');
       return res.status(400).json({
         success: false,
         error: 'Recipient phone number and message content are required.',
@@ -1228,6 +1252,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 
     const cleanIdempotencyKey = String(idempotencyKey || '').trim();
     if (!cleanIdempotencyKey) {
+      await auditSmsSend('denied', 'MISSING_IDEMPOTENCY_KEY: Parameter "idempotencyKey" is required.');
       return res.status(400).json({
         success: false,
         error: 'Parameter "idempotencyKey" is required.',
@@ -1237,6 +1262,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 
     const phoneE164 = normalizePhoneToE164(to);
     if (!phoneE164) {
+      await auditSmsSend('denied', `INVALID_RECIPIENT_PHONE: Invalid recipient phone number: "${to}".`);
       return res.status(400).json({
         success: false,
         error: `Invalid recipient phone number: "${to}". Expected a valid E.164 phone number.`,
@@ -1248,6 +1274,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
       requestedFromNumber: String(from || fromNumber || '').trim() || undefined,
     });
     if (!senderCheck.ok) {
+      await auditSmsSend('denied', `INVALID_SENDER_NUMBER: ${senderCheck.errorDetail || 'Sender not configured.'}`);
       return res.status(400).json({
         success: false,
         error: senderCheck.errorDetail,
@@ -1259,6 +1286,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 
     const sanitized = sanitizeSmsBody(String(content));
     if (!sanitized.text) {
+      await auditSmsSend('denied', 'EMPTY_CONTENT: SMS content cannot be empty.');
       return res.status(400).json({
         success: false,
         error: 'SMS content cannot be empty.',
@@ -1274,6 +1302,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         ? await getDbLeadById(leadId)
         : null;
     if (targetLead && Number(targetLead.organizationId ?? 1) !== Number(dbUser.organizationId ?? 1)) {
+      await auditSmsSend('denied', 'CROSS_ORGANIZATION: Cross-organization lead access denied', leadId ?? phoneE164);
       return res.status(403).json({ error: 'Forbidden: Cross-organization lead access denied' });
     }
     if (!targetLead || targetLead.deletedAt) {
@@ -1286,13 +1315,16 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
       (!isUnlinkedTarget && leadId ? leadId : resolveSmsSyntheticLeadId(null, phoneE164));
 
     if (leadId && !isUnlinkedTarget && !targetLead) {
+      await auditSmsSend('denied', 'LEAD_NOT_FOUND: Lead not found in your organization', publicLeadRef);
       return res.status(404).json({ error: 'Lead not found in your organization' });
     }
 
     if (targetLead && !canUserAccessLead(dbUser, targetLead)) {
+      await auditSmsSend('denied', 'LEAD_ACCESS_DENIED: You do not have access to this lead', publicLeadRef);
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
     if (!targetLead && isRestrictedSalesRole(dbUser.role)) {
+      await auditSmsSend('denied', 'RESTRICTED_ROLE_UNLINKED: Restricted roles cannot message unlinked numbers', publicLeadRef);
       return res.status(403).json({ error: 'Forbidden: Restricted roles cannot message unlinked numbers' });
     }
 
@@ -1330,6 +1362,13 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         phoneE164,
         publicLeadRef
       );
+      if (!stored.body.success) {
+        await auditSmsSend(
+          'denied',
+          `DUPLICATE_ATTEMPT: ${stored.body.code || 'DUPLICATE'}: ${stored.body.error || 'Duplicate of previous send attempt'}`,
+          publicLeadRef
+        );
+      }
       return res.status(stored.httpStatus).json(stored.body);
     }
 
@@ -1350,13 +1389,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         });
         if (!gate.allowed) {
           const msg = gate.reason || 'Recipient has not consented to SMS.';
-          await recordAudit(getAuditStore(), {
-            organizationId: dbUser.organizationId,
-            ...auditActorFromRequest(req),
-            action: 'sms.send', resourceType: 'lead',
-            resourceId: String(publicLeadRef), outcome: 'denied',
-            reason: `${gate.code || 'CONSENT_REQUIRED'}: ${msg}`,
-          });
+          await auditSmsSend('denied', `${gate.code || 'CONSENT_REQUIRED'}: ${msg}`, publicLeadRef);
           const httpStatus = gate.code === 'OPTED_OUT' ? 409 : 403;
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'FAILED',
@@ -1390,13 +1423,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             status: 'FAILED', httpStatus: 403,
             errorCode: senderGate.code, errorMessage: senderGate.reason,
           });
-          await recordAudit(getAuditStore(), {
-            organizationId: dbUser.organizationId,
-            ...auditActorFromRequest(req),
-            action: 'sms.send', resourceType: 'lead',
-            resourceId: String(publicLeadRef), outcome: 'denied',
-            reason: `${senderGate.code}: ${senderGate.reason}`,
-          });
+          await auditSmsSend('denied', `${senderGate.code}: ${senderGate.reason}`, publicLeadRef);
           return { httpStatus: 403, body: { success: false, status: 'FAILED',
             error: senderGate.reason, code: senderGate.code, httpStatus: 403,
             batchId: batchId || undefined } };
@@ -1420,13 +1447,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
               status: 'FAILED', httpStatus: 403,
               errorCode: compliance.code, errorMessage: compliance.reason,
             });
-            await recordAudit(getAuditStore(), {
-              organizationId: dbUser.organizationId,
-              ...auditActorFromRequest(req),
-              action: 'sms.send', resourceType: 'lead',
-              resourceId: String(publicLeadRef), outcome: 'denied',
-              reason: `${compliance.code}: ${compliance.reason}`,
-            });
+            await auditSmsSend('denied', `${compliance.code}: ${compliance.reason}`, publicLeadRef);
             return { httpStatus: 403, body: { success: false, status: 'FAILED',
               error: compliance.reason, code: compliance.code, httpStatus: 403,
               batchId: batchId || undefined } };
@@ -1440,6 +1461,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           excludeAttemptId: attemptId,
         });
         if (!guard.allowed) {
+          await auditSmsSend('denied', `${guard.code}: ${guard.reason}`, publicLeadRef);
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'FAILED',
             httpStatus: guard.httpStatus,
@@ -1461,6 +1483,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 
         const apiKey = process.env.TELNYX_API_KEY;
         if (!apiKey) {
+          await auditSmsSend('failed', 'MISSING_TELNYX_API_KEY: TELNYX_API_KEY not configured', publicLeadRef);
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'FAILED',
             httpStatus: 503,
@@ -1532,12 +1555,8 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             leadId: targetLead?.id ?? null,
           });
 
-          await recordAudit(getAuditStore(), {
-            organizationId: dbUser.organizationId,
-            ...auditActorFromRequest(req),
-            action: 'sms.send', resourceType: 'lead',
-            resourceId: String(publicLeadRef), outcome: 'success',
-            newData: { providerMessageId: providerMessageId || null, from: usedFromNumber },
+          await auditSmsSend('success', '', publicLeadRef, {
+            providerMessageId: providerMessageId || null, from: usedFromNumber,
           });
           if (resolvedLeadIdentifier !== null) {
             contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
@@ -1575,6 +1594,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         if (telnyxResult.outcome === 'UNKNOWN') {
           const httpStatus = telnyxResult.httpStatus || 504;
           console.error('[SMS Send] Indeterminate Telnyx outcome (UNKNOWN):', httpStatus, detail);
+          await auditSmsSend('failed', `${telnyxResult.telnyxErrorCode || 'INDETERMINATE_SEND'}: ${detail}`, publicLeadRef);
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'UNKNOWN',
             httpStatus,
@@ -1603,6 +1623,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           httpStatus,
           JSON.stringify(telnyxResult.rawError || { error: detail })
         );
+        await auditSmsSend('failed', `${telnyxResult.telnyxErrorCode || 'PROVIDER_ERROR'}: ${detail}`, publicLeadRef);
         await finalizeDbSmsSendAttempt(attemptId, {
           status: 'FAILED',
           httpStatus,
@@ -1644,6 +1665,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
     }
   } catch (error: any) {
     console.error('SMS send dispatch error:', error);
+    await auditSmsSend('failed', `DISPATCH_ERROR: ${error?.message || 'Message could not be sent.'}`);
     return res.status(500).json({ error: 'Message could not be sent. Please try again later.' });
   }
 }

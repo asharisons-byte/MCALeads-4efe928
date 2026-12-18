@@ -625,14 +625,14 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
               {/* Eligibility & Phone Status Banner */}
               <div
                 className={`p-3.5 rounded-xl border flex items-start gap-3 ${
-                  eligibility.canSend
+                  eligibility.status === 'ALLOWED'
                     ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
                     : eligibility.status === 'OPTED_OUT'
                     ? 'bg-rose-950/30 border-rose-500/40 text-rose-300'
                     : 'bg-amber-950/20 border-amber-500/30 text-amber-300'
                 }`}
               >
-                {eligibility.canSend ? (
+                {eligibility.status === 'ALLOWED' ? (
                   <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
                 ) : eligibility.status === 'OPTED_OUT' ? (
                   <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
@@ -655,8 +655,10 @@ export const SMSComposerModal: React.FC<SMSComposerModalProps> = ({
                     </div>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                        eligibility.canSend
+                        eligibility.status === 'ALLOWED'
                           ? 'bg-emerald-500/20 text-emerald-300'
+                          : eligibility.canSend
+                          ? 'bg-amber-500/20 text-amber-300'
                           : 'bg-rose-500/20 text-rose-300'
                       }`}
                     >

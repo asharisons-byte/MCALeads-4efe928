@@ -8,7 +8,7 @@
  * to console and swallowed, except they are never silently faked.
  */
 
-export type AuditOutcome = 'success' | 'denied' | 'error';
+export type AuditOutcome = 'success' | 'denied' | 'failed' | 'error';
 
 export interface AuditEntry {
   organizationId: number;
