@@ -127,7 +127,7 @@ test('Scenarios 1, 2, 3, 4, 5, 11: Repeated Excel/CSV/pasted imports, intra-batc
     city: 'Portland',
     state: 'OR',
   }));
-  const pagedRes = await batchImportDbLeads(pagedBatch, { fileName: 'page_seed.csv' });
+  const pagedRes = await batchImportDbLeads(pagedBatch, { fileName: 'page_seed.csv', organizationId: 1 });
   assert.equal(pagedRes.insertedCount, 105);
 
   // Scenario 1: Excel workbook round-trip + repeated import
@@ -172,13 +172,13 @@ test('Scenarios 1, 2, 3, 4, 5, 11: Repeated Excel/CSV/pasted imports, intra-batc
     xlsxRows.filter((_, idx) => analysis1.newRowIndices.includes(idx)),
     excelMappings
   );
-  const excelImport1 = await batchImportDbLeads(leadsToImport1, { fileName: 'leads.xlsx' });
+  const excelImport1 = await batchImportDbLeads(leadsToImport1, { fileName: 'leads.xlsx', organizationId: 1 });
   assert.equal(excelImport1.insertedCount, 1);
 
   // Re-import the exact same Excel rows directly at repository layer -> 0 inserted, 3 skipped
   const excelImportRepeat = await batchImportDbLeads(
     convertRowsToLeads(xlsxRows, excelMappings),
-    { fileName: 'leads_repeat.xlsx' }
+    { fileName: 'leads_repeat.xlsx', organizationId: 1 }
   );
   assert.equal(excelImportRepeat.insertedCount, 0);
   assert.equal(excelImportRepeat.duplicatesCount, 3);
@@ -203,7 +203,7 @@ test('Scenarios 1, 2, 3, 4, 5, 11: Repeated Excel/CSV/pasted imports, intra-batc
   // Even without UI pre-filtering, backend batchImportDbLeads blocks intra-batch & DB duplicates
   const pasteServerRes = await batchImportDbLeads(
     convertRowsToLeads(pasteRows, pasteMappings),
-    { fileName: 'pasted.csv' }
+    { fileName: 'pasted.csv', organizationId: 1 }
   );
   assert.equal(pasteServerRes.insertedCount, 1);
   assert.equal(pasteServerRes.duplicatesCount, 2);
@@ -279,11 +279,11 @@ test('Scenarios 9 & 10: Similar names at different street addresses are preserve
   );
   assert.equal(allowedDistinct._duplicate, undefined);
 
-  const report = await generateDbDuplicateReport();
+  const report = await generateDbDuplicateReport(1);
   assert.equal(report.confirmedDuplicateGroupCount, 0);
   assert.equal(report.possibleDuplicatesCount, 1);
 
-  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-suite' });
+  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-suite', organizationId: 1 });
   assert.equal(cleanupRes.removedCount, 0);
   const allAfter = await getDbLeads({});
   assert.equal(allAfter.length, 4); // Branch A, Branch B, Alpha Electric, Zeta Catering all preserved
@@ -370,7 +370,7 @@ test('Scenarios 12 & 13: Cleanup keeps unique leads untouched, preserves SMS/not
   });
 
   // Dry-run report detects 1 confirmed duplicate group
-  const dryRun = await generateDbDuplicateReport();
+  const dryRun = await generateDbDuplicateReport(1);
   assert.equal(dryRun.totalLeadsScanned, 3);
   assert.equal(dryRun.confirmedDuplicateGroupCount, 1);
   assert.equal(dryRun.totalDuplicateRecordsToRemove, 1);
@@ -379,7 +379,7 @@ test('Scenarios 12 & 13: Cleanup keeps unique leads untouched, preserves SMS/not
   const removedId = dryRun.confirmedDuplicateGroups[0].duplicateLeads[0].leadId;
 
   // Execute reversible cleanup
-  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'admin@mca.test' });
+  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'admin@mca.test', organizationId: 1 });
   assert.equal(cleanup.success, true);
   assert.equal(cleanup.removedCount, 1);
   assert.ok(cleanup.batchId);
@@ -401,12 +401,12 @@ test('Scenarios 12 & 13: Cleanup keeps unique leads untouched, preserves SMS/not
   const retainedActivities = await getDbActivities(retainedLead!.id);
   assert.ok(retainedActivities.length >= 1);
 
-  const backups = await listDbDuplicateBackups();
+  const backups = await listDbDuplicateBackups(1);
   assert.equal(backups.length, 1);
   assert.equal(backups[0].batchId, cleanup.batchId);
 
   // Restore backup batch -> all 3 leads restored, removed lead un-archived
-  const restored: any = await restoreDbDuplicateCleanup(cleanup.batchId!);
+  const restored: any = await restoreDbDuplicateCleanup(cleanup.batchId!, 1);
   assert.equal(restored.success, true);
   assert.equal(restored.restoredLeadsCount, 1);
 
@@ -558,11 +558,11 @@ test('6th Sense historical cleanup (3 records -> 1), missing-state same-city det
     author: 'System',
   });
 
-  const report = await generateDbDuplicateReport();
+  const report = await generateDbDuplicateReport(1);
   assert.equal(report.confirmedDuplicateGroupCount, 1);
   assert.equal(report.totalDuplicateRecordsToRemove, 2);
 
-  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'system-auto-dedup' });
+  const cleanup = await executeDbDuplicateCleanup({ executedBy: 'system-auto-dedup', organizationId: 1 });
   assert.equal(cleanup.removedCount, 2);
   assert.equal(cleanup.uniqueLeadsRetained, 1);
 
@@ -584,6 +584,7 @@ test('6th Sense historical cleanup (3 records -> 1), missing-state same-city det
   const sameNameCityCheck = await checkLeadDuplicate({
     businessName: '6th Sense',
     city: 'Houston',
+    organizationId: 1,
   });
   assert.equal(sameNameCityCheck.isDuplicate, true);
   assert.equal(sameNameCityCheck.classification, 'possible');
@@ -708,7 +709,7 @@ test('Re-importing spreadsheet with Niche / Industry backfills missed/generic Le
     return { rawColumn: col, mappedField: det.field, confidence: det.confidence };
   });
   const initialLeads = convertRowsToLeads(parsedInitial.rows, initialMappings);
-  const res1 = await batchImportDbLeads(initialLeads, { fileName: 'initial_no_category.csv' });
+  const res1 = await batchImportDbLeads(initialLeads, { fileName: 'initial_no_category.csv', organizationId: 1 });
   assert.equal(res1.insertedCount, 2);
 
   // Add a 3rd lead that already has an explicit specific category (must NOT be overwritten)
@@ -739,7 +740,7 @@ test('Re-importing spreadsheet with Niche / Industry backfills missed/generic Le
   assert.equal(nicheMap?.confidence, 0.99);
 
   const updatedLeadsPayload = convertRowsToLeads(parsedUpdated.rows, updatedMappings);
-  const res2 = await batchImportDbLeads(updatedLeadsPayload, { fileName: 'with_categories.csv' });
+  const res2 = await batchImportDbLeads(updatedLeadsPayload, { fileName: 'with_categories.csv', organizationId: 1 });
 
   // Zero duplicates created; all 3 existing leads enriched non-destructively
   assert.equal(res2.insertedCount, 0);
@@ -872,7 +873,7 @@ test('Upgraded dedup rules: Yelp URL normalization, phone-less Yelp duplicates, 
     { allowPossibleDuplicate: true }
   );
 
-  const report = await generateDbDuplicateReport();
+  const report = await generateDbDuplicateReport(1);
   assert.equal(report.confirmedDuplicateGroupCount, 2);
   assert.equal(report.possibleDuplicatesCount, 1);
 
@@ -882,7 +883,7 @@ test('Upgraded dedup rules: Yelp URL normalization, phone-less Yelp duplicates, 
   assert.equal(mapsPair.suggestedMapsUnlinkSide, expectedUnlinkSide); // Needle King doesn't match "Lee Alterations & Tailoring"
 
   // Cleanup confirmed groups (Lais Martins + S & H Cleaners)
-  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-runner' });
+  const cleanupRes = await executeDbDuplicateCleanup({ executedBy: 'test-runner', organizationId: 1 });
   assert.equal(cleanupRes.consolidatedGroupsCount, 2);
   assert.equal(cleanupRes.removedCount, 2);
 
@@ -893,7 +894,7 @@ test('Upgraded dedup rules: Yelp URL normalization, phone-less Yelp duplicates, 
   });
   assert.equal(unlinkRes.success, true);
 
-  const afterUnlink = await generateDbDuplicateReport();
+  const afterUnlink = await generateDbDuplicateReport(1);
   assert.equal(afterUnlink.confirmedDuplicateGroupCount, 0);
   assert.equal(afterUnlink.possibleDuplicatesCount, 0);
 
@@ -927,7 +928,7 @@ test('Manual pair merge + reversible restore (including categories) and persiste
   );
   await addDbLeadNote(leadB.id, { content: 'Existing client referral note', author: 'Sophia' });
 
-  const initialReport = await generateDbDuplicateReport();
+  const initialReport = await generateDbDuplicateReport(1);
   assert.equal(initialReport.possibleDuplicatesCount, 1);
 
   // 1. Dismiss pair -> persists across reports
@@ -936,10 +937,11 @@ test('Manual pair merge + reversible restore (including categories) and persiste
     leadBId: Number(leadB.id),
     reason: 'Co-located suites sharing salon reception phone',
     dismissedBy: 'Manager',
+    organizationId: 1,
   });
   assert.equal(dismissRes.success, true);
 
-  const reportAfterDismiss = await generateDbDuplicateReport();
+  const reportAfterDismiss = await generateDbDuplicateReport(1);
   assert.equal(reportAfterDismiss.possibleDuplicatesCount, 0);
 
   // 2. Manual pair merge keeping leadA & merging leadB -> backfills category + preserves notes
@@ -947,6 +949,7 @@ test('Manual pair merge + reversible restore (including categories) and persiste
     primaryId: Number(leadA.id),
     duplicateId: Number(leadB.id),
     executedBy: 'Director',
+    organizationId: 1,
   });
   assert.equal(mergeRes.success, true);
   assert.equal(mergeRes.removedCount, 1);
@@ -958,7 +961,7 @@ test('Manual pair merge + reversible restore (including categories) and persiste
   assert.equal(activeAfterMerge[0].email, 'book@execbarber.com');
 
   // 3. Restore manual pair merge batch -> restores both records cleanly
-  const restoreRes: any = await restoreDbDuplicateCleanup(mergeRes.batchId);
+  const restoreRes: any = await restoreDbDuplicateCleanup(mergeRes.batchId, 1);
   assert.equal(restoreRes.success, true);
   assert.equal(restoreRes.restoredLeadsCount, 1);
 

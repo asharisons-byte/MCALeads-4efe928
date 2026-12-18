@@ -477,12 +477,17 @@ export const smsOptOuts = pgTable(
   'sms_opt_outs',
   {
     id: serial('id').primaryKey(),
+    // Null = legacy/global suppression row (applies to every organisation).
+    organizationId: integer('organization_id'),
     phoneE164: text('phone_e164').notNull(),
     source: text('source').notNull().default('manual'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => ({
-    phoneE164UniqueIdx: uniqueIndex('sms_opt_outs_phone_e164_uniq').on(table.phoneE164),
+    orgPhoneUniqueIdx: uniqueIndex('sms_opt_outs_org_phone_uniq').on(
+      table.organizationId,
+      table.phoneE164
+    ),
   })
 );
 
@@ -491,6 +496,7 @@ export const smsConversationAnalyses = pgTable(
   {
     id: serial('id').primaryKey(),
     conversationKey: text('conversation_key').notNull(),
+    organizationId: integer('organization_id'),
     leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
     publicLeadId: text('public_lead_id'),
     phone: text('phone'),

@@ -179,6 +179,7 @@ let inMemorySmsSendAttempts: Array<{
 }> = [];
 let inMemorySmsOptOuts: Array<{
   id: number;
+  organizationId: number | null;
   phoneE164: string;
   source: string;
   createdAt: Date;
@@ -199,7 +200,7 @@ let leadDedupBackupsInitPromise: Promise<void> | null = null;
 let leadDedupDismissalsInitPromise: Promise<void> | null = null;
 let leadDedupProtectionInitPromise: Promise<void> | null = null;
 let inMemoryDedupBackups: any[] = [];
-let inMemoryDedupDismissals = new Set<string>();
+let inMemoryDedupDismissals = new Map<string, number>();
 let inMemoryAutoArchiveSettings: {
   enabled: boolean;
   afterDays: number;
@@ -265,6 +266,7 @@ export async function ensureLeadDedupBackupsTable(): Promise<void> {
             CREATE TABLE IF NOT EXISTS "lead_dedup_backups" (
               "id" serial PRIMARY KEY,
               "batch_id" text NOT NULL UNIQUE,
+              "organization_id" integer,
               "executed_by" text,
               "total_scanned" integer DEFAULT 0,
               "groups_count" integer DEFAULT 0,
@@ -273,6 +275,8 @@ export async function ensureLeadDedupBackupsTable(): Promise<void> {
               "restored_at" timestamp,
               "created_at" timestamp DEFAULT now()
             );
+            ALTER TABLE "lead_dedup_backups"
+              ADD COLUMN IF NOT EXISTS "organization_id" integer;
           `)
         );
       } catch (err: any) {
@@ -294,12 +298,15 @@ export async function ensureLeadDedupDismissalsTable(): Promise<void> {
             CREATE TABLE IF NOT EXISTS "lead_dedup_dismissals" (
               "id" serial PRIMARY KEY,
               "pair_key" text NOT NULL UNIQUE,
+              "organization_id" integer,
               "lead_a_id" integer NOT NULL,
               "lead_b_id" integer NOT NULL,
               "reason" text,
               "dismissed_by" text,
               "created_at" timestamp DEFAULT now()
             );
+            ALTER TABLE "lead_dedup_dismissals"
+              ADD COLUMN IF NOT EXISTS "organization_id" integer;
           `)
         );
       } catch (err: any) {
@@ -320,7 +327,7 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
 
         const idxRes: any = await db.execute(
           sql.raw(`
-            SELECT indexname
+            SELECT indexname, indexdef
             FROM pg_indexes
             WHERE schemaname = current_schema()
               AND tablename = 'leads'
@@ -331,19 +338,31 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
               );
           `)
         );
-        const existingIndexes = new Set((idxRes?.rows || []).map((r: any) => String(r.indexname)));
-        if (
-          existingIndexes.has('leads_unique_active_phone_idx') &&
-          existingIndexes.has('leads_unique_active_domain_idx') &&
-          existingIndexes.has('leads_normalized_name_city_idx')
-        ) {
+        const existingIndexes = new Map<string, string>(
+          (idxRes?.rows || []).map((r: any) => [String(r.indexname), String(r.indexdef || '')])
+        );
+        const compositeReady =
+          existingIndexes.get('leads_unique_active_phone_idx')?.includes('organization_id') &&
+          existingIndexes.get('leads_unique_active_domain_idx')?.includes('organization_id');
+        if (compositeReady && existingIndexes.has('leads_normalized_name_city_idx')) {
           return;
         }
 
         await ensureLeadDedupBackupsTable();
 
-        // Consolidate any pre-existing confirmed duplicates first with reversible backup
-        await executeDbDuplicateCleanup({ executedBy: 'system-auto-dedup' });
+        // Consolidate pre-existing confirmed duplicates per organisation
+        // (never across tenants) with reversible, org-stamped backups.
+        const orgRes: any = await db.execute(
+          sql.raw(
+            `SELECT DISTINCT COALESCE(organization_id, 1) AS org_id FROM leads WHERE deleted_at IS NULL`
+          )
+        );
+        for (const row of orgRes?.rows || []) {
+          await executeDbDuplicateCleanup({
+            executedBy: 'system-auto-dedup',
+            organizationId: Number(row.org_id),
+          });
+        }
 
         await db.transaction(async (tx: any) => {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
@@ -356,6 +375,7 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
 
           const seenPhones = new Set<string>();
           const seenDomains = new Set<string>();
+          const orgKey = (row: any) => Number(row.organizationId ?? 1);
 
           for (const row of activeRows) {
             const rawKeys = computeLeadDedupKeys(row);
@@ -363,17 +383,19 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
             let safeDomain = rawKeys.normalizedDomain;
 
             if (safePhone) {
-              if (seenPhones.has(safePhone)) {
+              const scopedPhone = `${orgKey(row)}:${safePhone}`;
+              if (seenPhones.has(scopedPhone)) {
                 safePhone = null;
               } else {
-                seenPhones.add(safePhone);
+                seenPhones.add(scopedPhone);
               }
             }
             if (safeDomain) {
-              if (seenDomains.has(safeDomain)) {
+              const scopedDomain = `${orgKey(row)}:${safeDomain}`;
+              if (seenDomains.has(scopedDomain)) {
                 safeDomain = null;
               } else {
-                seenDomains.add(safeDomain);
+                seenDomains.add(scopedDomain);
               }
             }
 
@@ -395,11 +417,13 @@ export async function ensureLeadDeduplicationProtection(): Promise<void> {
 
           await tx.execute(
             sql.raw(`
-              CREATE UNIQUE INDEX IF NOT EXISTS "leads_unique_active_phone_idx"
-                ON "leads" ("normalized_phone")
+              DROP INDEX IF EXISTS "leads_unique_active_phone_idx";
+              DROP INDEX IF EXISTS "leads_unique_active_domain_idx";
+              CREATE UNIQUE INDEX "leads_unique_active_phone_idx"
+                ON "leads" ((COALESCE("organization_id", 1)), "normalized_phone")
                 WHERE "deleted_at" IS NULL AND "normalized_phone" IS NOT NULL AND "normalized_phone" <> '';
-              CREATE UNIQUE INDEX IF NOT EXISTS "leads_unique_active_domain_idx"
-                ON "leads" ("normalized_domain")
+              CREATE UNIQUE INDEX "leads_unique_active_domain_idx"
+                ON "leads" ((COALESCE("organization_id", 1)), "normalized_domain")
                 WHERE "deleted_at" IS NULL AND "normalized_domain" IS NOT NULL AND "normalized_domain" <> '';
               CREATE INDEX IF NOT EXISTS "leads_normalized_name_city_idx"
                 ON "leads" ("normalized_name_city")
@@ -1235,7 +1259,7 @@ export async function resolveDbUserByAuth(authUser: {
     if (!result[0]) return null;
     return {
       ...result[0],
-      organizationId: result[0].organizationId != null ? Number(result[0].organizationId) : 1,
+      organizationId: result[0].organizationId != null ? Number(result[0].organizationId) : null,
     };
   }
 
@@ -1251,7 +1275,7 @@ export async function resolveDbUserByAuth(authUser: {
   if (!memUser) return null;
   return {
     ...memUser,
-    organizationId: memUser.organizationId != null ? Number(memUser.organizationId) : 1,
+    organizationId: memUser.organizationId != null ? Number(memUser.organizationId) : null,
   };
 }
 
@@ -1300,7 +1324,7 @@ export function __resetInMemorySmsTestState() {
   inMemorySmsOptOuts = [];
   inMemoryWebhookEvents = [];
   inMemoryDedupBackups = [];
-  inMemoryDedupDismissals = new Set<string>();
+  inMemoryDedupDismissals = new Map<string, number>();
   inFlightSmsByExternalId.clear();
   inFlightWebhookEventsByExternalId.clear();
   inFlightRecipientLocks.clear();
@@ -1685,6 +1709,22 @@ export async function checkLeadDuplicate(params: {
   organizationId?: number;
 }) {
   const orgFilter = params.organizationId != null ? Number(params.organizationId) : null;
+  if (orgFilter === null || !Number.isInteger(orgFilter) || orgFilter <= 0) {
+    // Fail closed: never run a duplicate check across tenants.
+    return {
+      isDuplicate: false,
+      hasConfirmedDuplicate: false,
+      hasPossibleDuplicate: false,
+      classification: 'none' as const,
+      status: 'clear' as const,
+      serialNo: null,
+      matchReason: null,
+      existingLead: null,
+      confirmedMatch: null,
+      possibleMatches: [],
+      matches: [],
+    };
+  }
   let activeLeads: any[] = [];
   if (isDbConfigured && db) {
     try {
@@ -4083,11 +4123,16 @@ async function ensureSmsOptOutsTable(): Promise<void> {
           sql.raw(`
             CREATE TABLE IF NOT EXISTS "sms_opt_outs" (
               "id" serial PRIMARY KEY NOT NULL,
+              "organization_id" integer,
               "phone_e164" text NOT NULL,
               "source" text DEFAULT 'inbound_stop' NOT NULL,
               "created_at" timestamp DEFAULT now() NOT NULL
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS "sms_opt_outs_phone_e164_uniq" ON "sms_opt_outs" ("phone_e164");
+            ALTER TABLE "sms_opt_outs"
+              ADD COLUMN IF NOT EXISTS "organization_id" integer;
+            DROP INDEX IF EXISTS "sms_opt_outs_phone_e164_uniq";
+            CREATE UNIQUE INDEX IF NOT EXISTS "sms_opt_outs_org_phone_uniq"
+              ON "sms_opt_outs" ("organization_id", "phone_e164");
           `)
         );
       } catch (err: any) {
@@ -4101,8 +4146,11 @@ async function ensureSmsOptOutsTable(): Promise<void> {
 
 export async function addPhoneToSmsOptOuts(
   phone: string,
-  source: string = 'inbound_stop'
+  source: string = 'inbound_stop',
+  organizationId?: number | null
 ): Promise<boolean> {
+  const orgId =
+    organizationId !== undefined && organizationId !== null ? Number(organizationId) : null;
   const phoneE164 = normalizePhoneToE164(phone);
   if (!phoneE164) return false;
 
@@ -4110,9 +4158,16 @@ export async function addPhoneToSmsOptOuts(
   const cleanSource = String(source || 'inbound_stop').trim().slice(0, 80) || 'inbound_stop';
   const now = new Date();
 
-  if (!inMemorySmsOptOuts.some((row) => row.phoneE164 === phoneE164)) {
+  if (
+    !inMemorySmsOptOuts.some(
+      (row) =>
+        row.phoneE164 === phoneE164 &&
+        (row.organizationId ?? null) === orgId
+    )
+  ) {
     inMemorySmsOptOuts.push({
       id: nextInMemorySmsOptOutId++,
+      organizationId: orgId,
       phoneE164,
       source: cleanSource,
       createdAt: now,
@@ -4122,9 +4177,9 @@ export async function addPhoneToSmsOptOuts(
   if (isDbConfigured && db) {
     try {
       await db.execute(sql`
-        INSERT INTO sms_opt_outs (phone_e164, source, created_at)
-        VALUES (${phoneE164}, ${cleanSource}, ${now})
-        ON CONFLICT (phone_e164) DO NOTHING
+        INSERT INTO sms_opt_outs (organization_id, phone_e164, source, created_at)
+        VALUES (${orgId}, ${phoneE164}, ${cleanSource}, ${now})
+        ON CONFLICT (organization_id, phone_e164) DO NOTHING
       `);
     } catch (err: any) {
       console.warn('[SMS Opt Outs] DB insert warning:', err?.message);
@@ -4145,7 +4200,14 @@ export async function isPhoneInSmsOptOuts(
   await ensureSmsOptOutsTable();
 
   const memOptOut = inMemorySmsOptOuts.find(
-    (row) => row.phoneE164 === phoneE164 || (last10 && getPhoneLast10(row.phoneE164) === last10)
+    (row) =>
+      (row.phoneE164 === phoneE164 ||
+        (last10 && getPhoneLast10(row.phoneE164) === last10)) &&
+      // Legacy/global rows (no org) suppress for everyone; org rows only
+      // suppress inside their own organisation.
+      (row.organizationId == null ||
+        organizationId == null ||
+        Number(row.organizationId) === Number(organizationId))
   );
   if (memOptOut) {
     return { optedOut: true, source: memOptOut.source };
@@ -4177,7 +4239,14 @@ export async function isPhoneInSmsOptOuts(
         const optRows = await db
           .select({ source: schema.smsOptOuts.source })
           .from(schema.smsOptOuts)
-          .where(eq(schema.smsOptOuts.phoneE164, phoneE164))
+          .where(
+            and(
+              eq(schema.smsOptOuts.phoneE164, phoneE164),
+              organizationId != null
+                ? sql`(${schema.smsOptOuts.organizationId} IS NULL OR ${schema.smsOptOuts.organizationId} = ${Number(organizationId)})`
+                : sql`1=1`
+            )
+          )
           .limit(1);
         if (optRows[0]) {
           return { optedOut: true, source: optRows[0].source || 'sms_opt_outs' };
@@ -4189,6 +4258,8 @@ export async function isPhoneInSmsOptOuts(
           SELECT 1 AS hit
           FROM leads
           WHERE deleted_at IS NULL
+            AND (${organizationId ?? null}::integer IS NULL
+                 OR COALESCE(organization_id, 1) = ${organizationId ?? null})
             AND (
               do_not_contact = true
               OR LOWER(COALESCE(raw_payload->>'sms_opt_out', '')) = 'true'
@@ -4201,7 +4272,7 @@ export async function isPhoneInSmsOptOuts(
         `);
         if (leadRes?.rows?.[0]) {
           if (phoneE164) {
-            await addPhoneToSmsOptOuts(phoneE164, 'lead_do_not_contact').catch(() => {});
+            await addPhoneToSmsOptOuts(phoneE164, 'lead_do_not_contact', organizationId ?? null).catch(() => {});
           }
           return { optedOut: true, source: 'lead_do_not_contact' };
         }
@@ -4248,7 +4319,10 @@ export async function reserveDbSmsSendAttempt(params: {
 
   const cleanKey = String(params.idempotencyKey).trim().slice(0, 200);
   const cleanBatchId = params.batchId ? String(params.batchId).trim().slice(0, 120) : null;
-  const orgId = Number(params.organizationId ?? 1);
+  const orgId = params.organizationId != null ? Number(params.organizationId) : NaN;
+  if (!Number.isInteger(orgId) || orgId <= 0) {
+    throw new Error('organizationId is required to reserve an SMS send attempt');
+  }
   const resolvedLeadDbId =
     params.leadId !== undefined && params.leadId !== null && Number.isFinite(Number(params.leadId))
       ? Number(params.leadId)
@@ -5222,6 +5296,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       status: smsMsg.status,
       messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
       isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
+      organizationId: lead?.organizationId ?? smsData?.user?.organizationId ?? null,
     }).catch((err: any) => {
       console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', err?.message);
     });
@@ -6014,7 +6089,10 @@ export async function batchImportDbLeads(
     organizationId?: number;
   }
 ) {
-  const targetOrgId = importMeta?.organizationId != null ? Number(importMeta.organizationId) : 1;
+  const targetOrgId = importMeta?.organizationId != null ? Number(importMeta.organizationId) : NaN;
+  if (!Number.isInteger(targetOrgId) || targetOrgId <= 0) {
+    throw new Error('organizationId is required for lead import');
+  }
   let validCount = 0;
   let duplicatesCount = 0;
   let skippedCount = 0;
@@ -7171,7 +7249,7 @@ export async function recordDbInboundSmsFast(params: {
     }
 
     if (isOptOut) {
-      await addPhoneToSmsOptOuts(params.phone, 'inbound_stop').catch(() => {});
+      await addPhoneToSmsOptOuts(params.phone, 'inbound_stop', lead?.organizationId ?? null).catch(() => {});
     }
 
     if (lead) {
@@ -7313,6 +7391,7 @@ export async function recordDbInboundSmsFast(params: {
         status: smsMsg.status,
         messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
         isOptOut,
+        organizationId: lead?.organizationId ?? null,
       }).catch((err: any) => {
         console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
       });
@@ -7533,7 +7612,7 @@ export async function getDbUnreadSmsSummary(
 }> {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);
-  const userOrgId = user.organizationId != null ? Number(user.organizationId) : 1;
+  const userOrgId = user.organizationId != null ? Number(user.organizationId) : -1;
   const includeMessages = Boolean(options?.includeMessages);
   const countsOnly = Boolean(options?.countsOnly);
   const maxMessages = Math.min(Math.max(Number(options?.maxMessages || 100), 1), 500);
@@ -7550,7 +7629,7 @@ export async function getDbUnreadSmsSummary(
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       }
 
@@ -8160,7 +8239,7 @@ export async function markDbSmsMessagesAsRead(params: {
   const last10 =
     getPhoneLast10(lead?.phoneE164 || lead?.phone || params.phone) || unlinkedRefLast10;
   const restricted = isRestrictedSalesRole(params.user.role);
-  const userOrgId = params.user.organizationId != null ? Number(params.user.organizationId) : 1;
+  const userOrgId = params.user.organizationId != null ? Number(params.user.organizationId) : -1;
 
   if ((!lead || lead.deletedAt) && !last10 && (!messageIdFilter || messageIdFilter.length === 0)) {
     return { status: 'not_found' as const };
@@ -8208,7 +8287,7 @@ export async function markDbSmsMessagesAsRead(params: {
         targetConditions.push(eq(schema.leads.assignedUserId, params.user.id));
       } else {
         targetConditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       }
 
@@ -8598,7 +8677,7 @@ export async function markDbAllSmsMessagesAsRead(user: {
 }) {
   await ensureSmsReadStatesInitialized();
   const restricted = isRestrictedSalesRole(user.role);
-  const userOrgId = user.organizationId != null ? Number(user.organizationId) : 1;
+  const userOrgId = user.organizationId != null ? Number(user.organizationId) : -1;
   const now = new Date();
 
   if (isDbConfigured && db) {
@@ -8612,7 +8691,7 @@ export async function markDbAllSmsMessagesAsRead(user: {
       conditions.push(eq(schema.leads.assignedUserId, user.id));
     } else {
       conditions.push(
-        sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+        sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
       );
     }
 
@@ -8734,6 +8813,9 @@ export async function getDbInboundSms(
   const user = options?.user;
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
   const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
+  if (user && (userOrgId === undefined || !Number.isInteger(userOrgId) || userOrgId <= 0)) {
+    return [];
+  }
 
   let targetLeadDbId: number | null = null;
   let targetUnlinkedLast10: string | null = null;
@@ -8766,7 +8848,7 @@ export async function getDbInboundSms(
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else if (userOrgId !== undefined) {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       } else {
         conditions.push(
@@ -8921,7 +9003,7 @@ export async function getDbInboundSms(
     }
   }
 
-  if (!restricted && targetLeadDbId === null) {
+  if (!restricted && targetLeadDbId === null && (!user || userOrgId === 1)) {
     for (const m of inMemoryOrphanSms) {
       if (String(m.direction).toLowerCase() !== 'inbound') continue;
       if (targetUnlinkedLast10 && getPhoneLast10(m.phone) !== targetUnlinkedLast10) continue;
@@ -8970,6 +9052,9 @@ export async function getDbAllSmsMessages(options?: {
   const user = options?.user;
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
   const userOrgId = user?.organizationId != null ? Number(user.organizationId) : undefined;
+  if (user && (userOrgId === undefined || !Number.isInteger(userOrgId) || userOrgId <= 0)) {
+    return [];
+  }
   const limit = Math.min(Math.max(Number(options?.limit || 200), 1), 2000);
 
   let targetLead: any = null;
@@ -9007,7 +9092,7 @@ export async function getDbAllSmsMessages(options?: {
         conditions.push(eq(schema.leads.assignedUserId, user.id));
       } else if (userOrgId !== undefined) {
         conditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       } else {
         conditions.push(
@@ -9745,56 +9830,64 @@ export async function updateDbIntegrationStatus(
 }
 
 /**
- * TRUNCATE all leads and related tables - CASCADE delete for complete wipe
- * This is the ONLY way to fully clear Neon database leads
+ * TRUNCATE cannot be organisation-scoped, so it is refused outright.
+ * Kept as an export so legacy callers fail closed instead of wiping tenants.
  */
 export async function truncateAllLeads() {
-  if (!isDbConfigured) {
-    console.warn('truncateAllLeads: Database not configured, nothing to truncate');
-    return { success: false, reason: 'Database not configured' };
-  }
-
-  try {
-    // Use raw SQL for CASCADE truncate - Drizzle doesn't support TRUNCATE directly
-    await db.execute(sql.raw(`
-      TRUNCATE TABLE public.lead_details CASCADE;
-      TRUNCATE TABLE public.lead_audits CASCADE;
-      TRUNCATE TABLE public.lead_scores CASCADE;
-      TRUNCATE TABLE public.leads CASCADE;
-    `));
-    
-    // Clear in-memory leads as well
-    inMemoryLeads = [];
-    
-    console.log('truncateAllLeads: Successfully truncated all leads and related tables');
-    return { success: true, message: 'All leads and related data permanently deleted' };
-  } catch (error: any) {
-    console.error('truncateAllLeads failed:', error?.message);
-    return { success: false, error: error?.message };
-  }
+  return {
+    success: false,
+    status: 400,
+    error: 'Truncate is disabled: lead deletion must be organisation-scoped.',
+  };
 }
 
 /**
- * Delete ALL leads from database (alternative to TRUNCATE - respects foreign keys)
+ * Delete all leads belonging to ONE organisation (never other tenants).
+ * Legacy leads with no organisation belong to org 1 only.
  */
-export async function deleteAllDbLeads() {
-  if (!isDbConfigured) {
-    console.warn('deleteAllDbLeads: Database not configured, nothing to delete');
-    return { success: false, reason: 'Database not configured' };
+export async function deleteAllDbLeads(organizationId?: number | null) {
+  const orgId = organizationId != null ? Number(organizationId) : NaN;
+  if (!Number.isInteger(orgId) || orgId <= 0) {
+    return {
+      success: false,
+      status: 403,
+      error: 'Forbidden: organisation scope is required to delete leads.',
+    };
+  }
+
+  // In-memory parity: remove only this organisation's leads.
+  const beforeMem = inMemoryLeads.length;
+  inMemoryLeads = inMemoryLeads.filter(
+    (l) => Number(l?.organizationId ?? 1) !== orgId
+  );
+  const removedMem = beforeMem - inMemoryLeads.length;
+
+  if (!isDbConfigured || !db) {
+    return {
+      success: true,
+      message: 'Organisation leads permanently deleted',
+      organizationId: orgId,
+      deletedCount: removedMem,
+    };
   }
 
   try {
-    // Delete in order to respect foreign key constraints
-    await db.delete(schema.leadDetails).where(sql`1=1`);
-    await db.delete(schema.leadAudits).where(sql`1=1`);
-    await db.delete(schema.leadScores).where(sql`1=1`);
-    await db.delete(schema.leads).where(sql`1=1`);
-    
-    // Clear in-memory leads as well
-    inMemoryLeads = [];
-    
-    console.log('deleteAllDbLeads: Successfully deleted all leads');
-    return { success: true, message: 'All leads permanently deleted' };
+    const orgLeadIds = sql`(SELECT id FROM leads WHERE COALESCE(organization_id, 1) = ${orgId})`;
+    await db.delete(schema.leadDetails).where(sql`lead_id IN ${orgLeadIds}`);
+    await db.delete(schema.leadAudits).where(sql`lead_id IN ${orgLeadIds}`);
+    await db.delete(schema.leadScores).where(sql`lead_id IN ${orgLeadIds}`);
+    const deleted = await db
+      .delete(schema.leads)
+      .where(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgId}`)
+      .returning({ id: schema.leads.id });
+
+    console.log(`deleteAllDbLeads: deleted ${deleted.length} leads for organisation ${orgId}`);
+    return {
+      success: true,
+      message: 'Organisation leads permanently deleted',
+      organizationId: orgId,
+      deletedCount: deleted.length,
+    };
   } catch (error: any) {
     console.error('deleteAllDbLeads failed:', error?.message);
     return { success: false, error: error?.message };
@@ -9888,37 +9981,73 @@ async function fetchActiveLeadsWithEngagementCounts(
   );
 }
 
-async function loadDismissedPossiblePairKeys(txOrDb?: any): Promise<Set<string>> {
+async function loadDismissedPossiblePairKeys(
+  txOrDb?: any,
+  organizationId?: number | null
+): Promise<Set<string>> {
+  const orgId =
+    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
   if (isDbConfigured && (txOrDb || db)) {
     const runner = txOrDb || db;
     await ensureLeadDedupDismissalsTable();
-    const res = await runner.execute(sql.raw(`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals"`));
+    const res =
+      orgId !== undefined
+        ? await runner.execute(
+            sql`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals" WHERE COALESCE("organization_id", 1) = ${orgId}`
+          )
+        : await runner.execute(
+            sql.raw(`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals"`)
+          );
     const rows = (res as any)?.rows || [];
     return new Set<string>(rows.map((r: any) => String(r.pairKey)));
   }
-  return new Set<string>(inMemoryDedupDismissals);
+  if (orgId === undefined) return new Set<string>(inMemoryDedupDismissals.keys());
+  return new Set<string>(
+    [...inMemoryDedupDismissals.entries()]
+      .filter(([, org]) => Number(org ?? 1) === orgId)
+      .map(([key]) => key)
+  );
+}
+
+function dedupBackupOrgId(backup: any): number {
+  if (backup?.organizationId != null) return Number(backup.organizationId);
+  const snapOrg = backup?.snapshot?.groups?.[0]?.primaryBefore?.organizationId;
+  return snapOrg != null ? Number(snapOrg) : 1;
 }
 
 export async function generateDbDuplicateReport(organizationId?: number | null) {
+  if (organizationId == null || !Number.isInteger(Number(organizationId)) || Number(organizationId) <= 0) {
+    return buildDuplicateAuditReport([], { dismissedPairKeys: new Set<string>() });
+  }
   const [activeLeads, dismissedPairKeys] = await Promise.all([
     fetchActiveLeadsWithEngagementCounts(undefined, organizationId),
-    loadDismissedPossiblePairKeys(),
+    loadDismissedPossiblePairKeys(undefined, organizationId),
   ]);
   return buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
 }
 
-export async function listDbDuplicateBackups() {
+export async function listDbDuplicateBackups(organizationId?: number | null) {
+  const orgId =
+    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
+  if (orgId === undefined || !Number.isInteger(orgId) || orgId <= 0) return [];
   if (isDbConfigured && db) {
     await ensureLeadDedupBackupsTable();
-    const res = await db.execute(
-      sql.raw(
-        `SELECT id, batch_id AS "batchId", executed_by AS "executedBy", total_scanned AS "totalScanned", groups_count AS "groupsCount", removed_count AS "removedCount", restored_at AS "restoredAt", created_at AS "createdAt" FROM "lead_dedup_backups" ORDER BY id DESC LIMIT 20`
-      )
-    );
+    const res = await db.execute(sql`
+      SELECT id, batch_id AS "batchId", organization_id AS "organizationId",
+             executed_by AS "executedBy", total_scanned AS "totalScanned",
+             groups_count AS "groupsCount", removed_count AS "removedCount",
+             restored_at AS "restoredAt", created_at AS "createdAt"
+      FROM "lead_dedup_backups"
+      WHERE COALESCE("organization_id",
+              CASE WHEN snapshot->'groups'->0->'primaryBefore'->>'organizationId' ~ '^[0-9]+$'
+                   THEN (snapshot->'groups'->0->'primaryBefore'->>'organizationId')::integer
+                   ELSE 1 END) = ${orgId}
+      ORDER BY id DESC LIMIT 20`);
     return (res as any)?.rows || [];
   }
 
   return [...inMemoryDedupBackups]
+    .filter((b) => dedupBackupOrgId(b) === orgId)
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     .map(({ snapshot: _snap, ...rest }) => rest);
 }
@@ -9930,6 +10059,21 @@ export async function executeDbDuplicateCleanup(params?: {
 }) {
   const executedBy = params?.executedBy || 'Agency Administrator';
   const organizationId = params?.organizationId;
+  if (organizationId == null || !Number.isInteger(Number(organizationId)) || Number(organizationId) <= 0) {
+    return {
+      success: false,
+      status: 403,
+      error: 'Forbidden: organisation scope is required for duplicate cleanup',
+      batchId: null,
+      totalLeadsScanned: 0,
+      confirmedDuplicateGroupCount: 0,
+      consolidatedGroupsCount: 0,
+      removedCount: 0,
+      uniqueLeadsRetained: 0,
+      possibleDuplicatesCount: 0,
+      possibleDuplicatesForReview: [],
+    };
+  }
   const filterKeys =
     Array.isArray(params?.groupKeys) && params!.groupKeys!.length > 0
       ? new Set(params!.groupKeys!)
@@ -9947,7 +10091,7 @@ export async function executeDbDuplicateCleanup(params?: {
 
       const [activeLeads, dismissedPairKeys] = await Promise.all([
         fetchActiveLeadsWithEngagementCounts(tx, organizationId),
-        loadDismissedPossiblePairKeys(tx),
+        loadDismissedPossiblePairKeys(tx, organizationId),
       ]);
       const report = buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
       const targetGroups = filterKeys
@@ -10126,8 +10270,8 @@ export async function executeDbDuplicateCleanup(params?: {
 
       // 5. Persist reversible backup snapshot
       await tx.execute(
-        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
-            VALUES (${batchId}, ${executedBy}, ${report.totalLeadsScanned}, ${backupSnapshot.groups.length}, ${totalRemoved}, ${JSON.stringify(backupSnapshot)}::jsonb)`
+        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "organization_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
+            VALUES (${batchId}, ${organizationId ?? null}, ${executedBy}, ${report.totalLeadsScanned}, ${backupSnapshot.groups.length}, ${totalRemoved}, ${JSON.stringify(backupSnapshot)}::jsonb)`
       );
 
       await tx.insert(schema.auditLogs).values({
@@ -10259,6 +10403,7 @@ export async function executeDbDuplicateCleanup(params?: {
   inMemoryDedupBackups.push({
     id: inMemoryDedupBackups.length + 1,
     batchId,
+    organizationId: organizationId ?? null,
     executedBy,
     totalScanned: report.totalLeadsScanned,
     groupsCount: backupGroups.length,
@@ -10285,9 +10430,14 @@ function structuredCloneSafe<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
 
-export async function restoreDbDuplicateCleanup(batchId: string) {
+export async function restoreDbDuplicateCleanup(batchId: string, organizationId?: number | null) {
   if (!batchId) {
     return { success: false, error: 'batchId is required' };
+  }
+  const orgId =
+    organizationId !== undefined && organizationId !== null ? Number(organizationId) : NaN;
+  if (!Number.isInteger(orgId) || orgId <= 0) {
+    return { success: false, status: 403, error: 'Forbidden: organisation scope is required to restore a backup' };
   }
 
   if (isDbConfigured && db) {
@@ -10297,10 +10447,10 @@ export async function restoreDbDuplicateCleanup(batchId: string) {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
 
       const backupRes = await tx.execute(
-        sql`SELECT id, batch_id AS "batchId", snapshot, restored_at AS "restoredAt" FROM "lead_dedup_backups" WHERE batch_id = ${batchId} LIMIT 1`
+        sql`SELECT id, batch_id AS "batchId", organization_id AS "organizationId", snapshot, restored_at AS "restoredAt" FROM "lead_dedup_backups" WHERE batch_id = ${batchId} LIMIT 1`
       );
       const backupRow = (backupRes as any)?.rows?.[0];
-      if (!backupRow) {
+      if (!backupRow || dedupBackupOrgId(backupRow) !== orgId) {
         return { success: false, status: 404, error: 'Backup batch not found' };
       }
       if (backupRow.restoredAt) {
@@ -10419,7 +10569,7 @@ export async function restoreDbDuplicateCleanup(batchId: string) {
 
   // In-memory restore
   const backup = inMemoryDedupBackups.find((b) => b.batchId === batchId);
-  if (!backup) {
+  if (!backup || dedupBackupOrgId(backup) !== orgId) {
     return { success: false, status: 404, error: 'Backup batch not found' };
   }
   if (backup.restoredAt) {
@@ -10508,6 +10658,9 @@ export async function mergeDbDuplicatePair(params: {
 
   if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
     return { success: false, status: 400, error: 'Valid distinct primaryId and duplicateId are required' };
+  }
+  if (scopedOrgId === undefined || !Number.isInteger(scopedOrgId) || scopedOrgId <= 0) {
+    return { success: false, status: 403, error: 'Forbidden: organisation scope is required for duplicate merge' };
   }
 
   const batchId = `DEDUP-PAIR-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -10665,8 +10818,8 @@ export async function mergeDbDuplicatePair(params: {
 
       const backupSnapshot = { groups: [groupBackup] };
       await tx.execute(
-        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
-            VALUES (${batchId}, ${executedBy}, 2, 1, 1, ${JSON.stringify(backupSnapshot)}::jsonb)`
+        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "organization_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
+            VALUES (${batchId}, ${scopedOrgId ?? null}, ${executedBy}, 2, 1, 1, ${JSON.stringify(backupSnapshot)}::jsonb)`
       );
 
       await tx.insert(schema.auditLogs).values({
@@ -10762,6 +10915,7 @@ export async function mergeDbDuplicatePair(params: {
   inMemoryDedupBackups.push({
     id: inMemoryDedupBackups.length + 1,
     batchId,
+    organizationId: scopedOrgId ?? null,
     executedBy,
     totalScanned: 2,
     groupsCount: 1,
@@ -10797,6 +10951,7 @@ export async function dismissDbPossibleDuplicatePair(params: {
   leadBId: number;
   reason?: string;
   dismissedBy?: string;
+  organizationId?: number | null;
 }) {
   const leadAId = Number(params.leadAId);
   const leadBId = Number(params.leadBId);
@@ -10808,13 +10963,20 @@ export async function dismissDbPossibleDuplicatePair(params: {
   const [minId, maxId] = leadAId < leadBId ? [leadAId, leadBId] : [leadBId, leadAId];
   const reason = params.reason || 'Confirmed distinct businesses sharing identifier';
   const dismissedBy = params.dismissedBy || 'Agency Administrator';
+  const orgId =
+    params.organizationId !== undefined && params.organizationId !== null
+      ? Number(params.organizationId)
+      : NaN;
+  if (!Number.isInteger(orgId) || orgId <= 0) {
+    return { success: false, status: 403, error: 'Forbidden: organisation scope is required to dismiss a duplicate pair' };
+  }
 
   if (isDbConfigured && db) {
     await ensureLeadDedupDismissalsTable();
     await db.execute(
-      sql`INSERT INTO "lead_dedup_dismissals" ("pair_key", "lead_a_id", "lead_b_id", "reason", "dismissed_by")
-          VALUES (${pairKey}, ${minId}, ${maxId}, ${reason}, ${dismissedBy})
-          ON CONFLICT ("pair_key") DO UPDATE SET "reason" = EXCLUDED."reason", "dismissed_by" = EXCLUDED."dismissed_by"`
+      sql`INSERT INTO "lead_dedup_dismissals" ("pair_key", "organization_id", "lead_a_id", "lead_b_id", "reason", "dismissed_by")
+          VALUES (${pairKey}, ${orgId}, ${minId}, ${maxId}, ${reason}, ${dismissedBy})
+          ON CONFLICT ("pair_key") DO UPDATE SET "reason" = EXCLUDED."reason", "dismissed_by" = EXCLUDED."dismissed_by", "organization_id" = EXCLUDED."organization_id"`
     );
     await db.insert(schema.auditLogs).values({
       action: 'leads.dedup_pair_dismissed',
@@ -10825,7 +10987,7 @@ export async function dismissDbPossibleDuplicatePair(params: {
     return { success: true, pairKey };
   }
 
-  inMemoryDedupDismissals.add(pairKey);
+  inMemoryDedupDismissals.set(pairKey, orgId);
   return { success: true, pairKey };
 }
 

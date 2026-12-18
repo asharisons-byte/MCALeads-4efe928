@@ -127,6 +127,14 @@ export const requireActiveUser = async (
           code: 'ACCOUNT_INACTIVE',
         });
       }
+      const organizationId =
+        dbUser.organizationId != null ? Number(dbUser.organizationId) : NaN;
+      if (!Number.isInteger(organizationId) || organizationId <= 0) {
+        return res.status(403).json({
+          error: 'Access Denied: Your account is not assigned to an organisation.',
+          code: 'NO_ORGANIZATION',
+        });
+      }
       const canonicalRole = normalizeAppRole(dbUser.role) || dbUser.role;
       req.dbUser = {
         id: dbUser.id,
@@ -136,7 +144,7 @@ export const requireActiveUser = async (
         role: dbUser.role,
         canonicalRole,
         status: dbUser.status,
-        organizationId: dbUser.organizationId != null ? Number(dbUser.organizationId) : 1,
+        organizationId,
       };
       return next();
     } catch (err) {

@@ -974,12 +974,19 @@ router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, 
       });
     }
 
+    if (dbUser.organizationId == null) {
+      return res.status(403).json({
+        error: 'Access denied',
+        details: 'Your account is not assigned to an organisation.',
+        code: 'NO_ORGANIZATION',
+      });
+    }
     const canonicalRole = normalizeAppRole(dbUser.role) || dbUser.role;
     return res.json({
       role: canonicalRole,
       rawRole: dbUser.role,
       userId: dbUser.id,
-      organizationId: dbUser.organizationId ?? 1,
+      organizationId: Number(dbUser.organizationId),
       displayName: dbUser.displayName,
       status: dbUser.status,
     });
@@ -1164,9 +1171,9 @@ router.get(
   '/leads/duplicates/backups',
   requireActiveUser,
   requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
-  async (_req: AuthRequest, res: Response) => {
+  async (req: AuthRequest, res: Response) => {
     try {
-      const backups = await listDbDuplicateBackups();
+      const backups = await listDbDuplicateBackups(req.dbUser!.organizationId);
       return res.json({ success: true, backups });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: 'Failed to list duplicate backups' });
@@ -1206,7 +1213,7 @@ router.post(
       if (!batchId || typeof batchId !== 'string') {
         return res.status(400).json({ success: false, error: 'batchId is required' });
       }
-      const result: any = await restoreDbDuplicateCleanup(batchId);
+      const result: any = await restoreDbDuplicateCleanup(batchId, req.dbUser!.organizationId);
       return res.status(result.status || (result.success ? 200 : 400)).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, error: 'Failed to restore duplicate cleanup batch' });
@@ -1272,6 +1279,7 @@ router.post(
         leadBId,
         reason,
         dismissedBy: dbUser.displayName || dbUser.email || 'Agency Admin',
+        organizationId: dbUser.organizationId,
       });
       return res.status(result.status || (result.success ? 200 : 400)).json(result);
     } catch (err: any) {
@@ -1818,16 +1826,22 @@ router.delete('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Res
   }
 });
 
-// 8b. Leads: DELETE ALL / TRUNCATE - Full database wipe endpoint (AGENCY_DIRECTOR only)
+// 8b. Leads: DELETE ALL - organisation-scoped wipe (AGENCY_DIRECTOR only).
+// Truncate is refused: it cannot be scoped to one tenant.
 router.delete(
   '/leads',
   requireActiveUser,
   requireRoles('AGENCY_DIRECTOR'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const useTruncate = req.query.method === 'truncate';
-      const result = useTruncate ? await truncateAllLeads() : await deleteAllDbLeads();
-      return res.status(result.success ? 200 : 500).json(result);
+      if (req.query.method === 'truncate') {
+        const refused = await truncateAllLeads();
+        return res.status(refused.status || 400).json(refused);
+      }
+      const result = await deleteAllDbLeads(req.dbUser!.organizationId);
+      return res
+        .status(result.success ? 200 : (result as any).status || 500)
+        .json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, error: 'Failed to delete leads' });
     }

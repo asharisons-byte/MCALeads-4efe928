@@ -31,7 +31,7 @@ export type SophiaSmsAiInvoker = (
 ) => Promise<RawSophiaSmsAnalysisResult>;
 
 export interface RunSmsAnalysisOptions {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
   mode?: 'new' | 'historical' | 'selected';
   conversationKeys?: string[];
   force?: boolean;

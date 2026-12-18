@@ -417,7 +417,7 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
       assert.equal(statusBody.providerStatus, 'delivered');
 
       // Verify unread counts for both leads
-      const adminUser = { id: 1, role: 'super_admin' };
+      const adminUser = { id: 1, role: 'super_admin', organizationId: 1 };
       const unread = await getDbUnreadSmsSummary(adminUser);
       assert.equal(unread.unreadByLead[leadWithExt.leadId]?.unreadCount, 3);
       assert.equal(unread.unreadByLead[leadViaSms.leadId]?.unreadCount, 1);
