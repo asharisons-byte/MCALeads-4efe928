@@ -50,7 +50,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
 
   // AI Voice Call options
   const [aiVoiceTone, setAiVoiceTone] = useState<'Professional' | 'Casual Consultant' | 'Direct'>('Professional');
-  const [aiSimulationState, setAiSimulationState] = useState<'idle' | 'calling' | 'connected' | 'completed'>('idle');
+  const [aiCallNotice, setAiCallNotice] = useState<string | null>(null);
 
   // SMS
   const [smsText, setSmsText] = useState('');
@@ -74,7 +74,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
     setEmailBody(defaultEmail);
 
     setCallNotes('');
-    setAiSimulationState('idle');
+    setAiCallNotice(null);
   }, [lead, channel, isOpen]);
 
   if (!isOpen) return null;
@@ -104,28 +104,13 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
     onClose();
   };
 
-  // Submit AI Call
-  const handleSimulateAiCall = () => {
-    setAiSimulationState('calling');
-    setTimeout(() => {
-      setAiSimulationState('connected');
-      setTimeout(() => {
-        setAiSimulationState('completed');
-        onLogCommunication({
-          channel: 'AI_CALL',
-          direction: 'OUTBOUND',
-          status: 'COMPLETED',
-          subject: `Sophia AI Voice Call Dispatched`,
-          content: `Sophia conducted an AI voice discovery call to ${lead.phone || 'Direct line'}. Pitch: "${lead.opportunity_angle || 'Local contractor growth'}" Tone: ${aiVoiceTone}. Client response qualified for ${lead.recommended_service}.`,
-          metadata: {
-            tone: aiVoiceTone,
-            target_phone: lead.phone,
-            service_pitched: lead.recommended_service,
-            estimated_retainer: lead.estimated_retainer,
-          },
-        });
-      }, 1500);
-    }, 1200);
+  // AI calls are placed only through the Sophia AI Call Center, which dials
+  // via the CRM server. This modal must never simulate a call or log a
+  // completed AI call that did not happen.
+  const handleLaunchAiCall = () => {
+    setAiCallNotice(
+      'AI calls are placed from the Sophia AI Call Center (lead actions → AI Call). No call was placed or logged from here.'
+    );
   };
 
   // Submit SMS
@@ -359,18 +344,9 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                 </ul>
               </div>
 
-              {/* Call Simulation Status */}
-              {aiSimulationState !== 'idle' && (
-                <div className="p-3 rounded-xl bg-slate-950 border border-purple-500/30 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <div className="w-2.5 h-2.5 rounded-full bg-purple-500 animate-ping" />
-                    <span className="text-xs font-bold text-purple-300 capitalize font-mono">
-                      Status: {aiSimulationState === 'calling' ? 'Initiating Dial...' : aiSimulationState === 'connected' ? 'Connected (Sophia Speaking)...' : 'Call Completed & Logged!'}
-                    </span>
-                  </div>
-                  {aiSimulationState === 'completed' && (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  )}
+              {aiCallNotice && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-amber-500/30">
+                  <span className="text-xs font-semibold text-amber-300">{aiCallNotice}</span>
                 </div>
               )}
 
@@ -385,14 +361,11 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
 
                 <button
                   type="button"
-                  disabled={aiSimulationState === 'calling' || aiSimulationState === 'connected'}
-                  onClick={handleSimulateAiCall}
-                  className="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold transition-all flex items-center gap-1.5 shadow-md shadow-purple-600/20"
+                  onClick={handleLaunchAiCall}
+                  className="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-bold transition-all flex items-center gap-1.5 shadow-md shadow-purple-600/20"
                 >
                   <Bot className="w-4 h-4" />
-                  <span>
-                    {aiSimulationState === 'completed' ? 'Re-run Sophia AI Call' : 'Launch Sophia AI Voice Call'}
-                  </span>
+                  <span>Launch Sophia AI Voice Call</span>
                 </button>
               </div>
             </div>

@@ -394,6 +394,7 @@ test('Sophia AI SMS Conversation Analyzer — Permanent Incremental Intelligence
       leadId: detail.analysis!.leadId,
       publicLeadId: detail.analysis!.publicLeadId,
       isLinkedToLead: true,
+      organizationId: 1,
       phone: detail.analysis!.phone,
       phoneLast10: detail.analysis!.phoneLast10,
       businessName: detail.analysis!.businessName,

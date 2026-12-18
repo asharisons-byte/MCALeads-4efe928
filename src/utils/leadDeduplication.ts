@@ -1104,7 +1104,7 @@ export function extractLeadDedupSnapshot(raw: any): LeadDedupSnapshot {
     leadScore,
     isHotTarget: Boolean(raw?.isHotTarget ?? raw?.is_hot_target ?? leadScore >= 80),
     doNotContact: Boolean(raw?.doNotContact ?? raw?.do_not_contact),
-    estimatedRetainer: Number(raw?.estimatedRetainer ?? raw?.estimated_retainer ?? 2500) || 2500,
+    estimatedRetainer: Number(raw?.estimatedRetainer ?? raw?.estimated_retainer ?? 0) || 0,
     opportunityAngle: cleanOptionalText(raw?.opportunityAngle || raw?.opportunity_angle),
     recommendedService: cleanOptionalText(raw?.recommendedService || raw?.recommended_service),
     firstConnectionAttempt: raw?.firstConnectionAttempt || raw?.first_connection_attempt || null,

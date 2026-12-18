@@ -2,14 +2,17 @@ import React from 'react';
 import { Lead } from '../types';
 import { BarChart3, TrendingUp, DollarSign, Award, Target, MapPin } from 'lucide-react';
 import { APIProvider, Map, AdvancedMarker, Pin } from '@vis.gl/react-google-maps';
+import { computeRevenueMetrics } from '../services/metricDefinitions';
 
 interface AnalyticsViewProps {
   leads: Lead[];
+  mode?: 'analytics' | 'revenue';
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads }) => {
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'analytics' }) => {
   const totalLeads = leads.length;
-  const totalMRR = leads.reduce((acc, l) => acc + (l.estimated_retainer || 0), 0);
+  const revenue = computeRevenueMetrics(leads);
+  const totalMRR = revenue.potentialValue;
   const avgScore = totalLeads > 0 ? Math.round(leads.reduce((acc, l) => acc + l.lead_score, 0) / totalLeads) : 0;
 
   // Gaps counts
@@ -22,19 +25,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads }) => {
 
   // Service distribution
   const serviceRevenue: Record<string, number> = {};
-  leads.forEach((l) => {
+  leads
+    .filter((l) => ['New Lead', 'Contacted', 'Audit Sent', 'Proposal Sent'].includes(l.pipeline_stage))
+    .forEach((l) => {
     const service = l.recommended_service || 'Other Services';
     serviceRevenue[service] = (serviceRevenue[service] || 0) + (l.estimated_retainer || 0);
   });
 
-  // Geocoding placeholder: in a real app, this would use geocoding API or stored coords.
-  // Using fixed Oregon coordinates for demo based on Lead data.
-  const mapCenter = { lat: 44.5, lng: -120.5 };
+  // Only real stored coordinates are plotted — never fabricated positions.
+  const mappedLeads = leads.filter(
+    (l) => typeof l.latitude === 'number' && typeof l.longitude === 'number',
+  );
+  const mapCenter = mappedLeads.length
+    ? { lat: mappedLeads[0].latitude as number, lng: mappedLeads[0].longitude as number }
+    : { lat: 39.8283, lng: -98.5795 };
 
   return (
     <div id="mca-analytics" className="p-8 max-w-7xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-extrabold text-white tracking-tight">Agency Analytics &amp; Revenue</h1>
+        <h1 className="text-2xl font-extrabold text-white tracking-tight">{mode === 'revenue' ? 'Revenue' : 'Agency Analytics'}</h1>
         <p className="text-xs text-slate-400 mt-1">
           Market penetration insights, gap prevalence, projected retainer revenue, and geographic clustering.
         </p>
@@ -44,7 +53,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads }) => {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-5 rounded-2xl bg-[#0d121f] border border-slate-800 flex items-center justify-between">
           <div>
-            <div className="text-xs text-slate-400">Total Pipeline Value</div>
+            <div className="text-xs text-slate-400">Potential Pipeline Value (New + Active)</div>
             <div className="text-2xl font-extrabold text-emerald-400 font-mono mt-1">
               ${totalMRR.toLocaleString()}/mo
             </div>
@@ -153,18 +162,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads }) => {
           <MapPin className="w-4 h-4 text-rose-400" />
           <span>Geographic Lead Clusters</span>
         </h3>
+        {mappedLeads.length === 0 ? (
+          <div className="h-[200px] w-full rounded-xl border border-dashed border-slate-700 flex items-center justify-center text-xs text-slate-400 px-6 text-center">
+            No lead coordinates stored yet — geographic clusters will appear once leads carry real latitude/longitude. No placeholder locations are shown.
+          </div>
+        ) : (
         <div className="h-[400px] w-full rounded-xl overflow-hidden border border-slate-800">
           <APIProvider apiKey={process.env.GOOGLE_MAPS_API_KEY || ''}>
             <Map defaultCenter={mapCenter} defaultZoom={7} disableDefaultUI={true}>
-              {leads.map((lead, index) => (
-                // In production, use real geocoding coordinates.
-                // Dummy logic to scatter markers in Oregon area.
+              {mappedLeads.map((lead) => (
                 <AdvancedMarker
-                  key={index}
-                  position={{
-                    lat: mapCenter.lat + (Math.random() - 0.5) * 3,
-                    lng: mapCenter.lng + (Math.random() - 0.5) * 3,
-                  }}
+                  key={lead.lead_id}
+                  position={{ lat: lead.latitude as number, lng: lead.longitude as number }}
                   title={lead.business_name}
                 >
                   <Pin background={'#fbbf24'} glyphColor={'#000'} borderColor={'#000'} />
@@ -173,6 +182,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads }) => {
             </Map>
           </APIProvider>
         </div>
+        )}
       </div>
     </div>
   );

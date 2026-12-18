@@ -38,6 +38,7 @@ export interface CollectedSmsConversation {
   pipelineStage: string | null;
   doNotContact: boolean;
   assignedUserId: number | null;
+  organizationId: number | null;
   messages: SophiaSmsConversationMessage[];
   lastMessageIdSeen: number | null;
   totalMessageCount: number;
@@ -170,6 +171,7 @@ export async function ensureSmsConversationAnalysesInitialized(): Promise<void> 
             CREATE TABLE IF NOT EXISTS sms_conversation_analyses (
               id SERIAL PRIMARY KEY,
               conversation_key TEXT NOT NULL,
+              organization_id INTEGER,
               lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
               public_lead_id TEXT,
               phone TEXT,
@@ -214,6 +216,8 @@ export async function ensureSmsConversationAnalysesInitialized(): Promise<void> 
               ON sms_conversation_analyses(processing_status);
             CREATE INDEX IF NOT EXISTS sms_conv_analyses_score_idx
               ON sms_conversation_analyses(lead_potential_score);
+            ALTER TABLE sms_conversation_analyses
+              ADD COLUMN IF NOT EXISTS organization_id INTEGER;
           `)
         );
       } catch (err: any) {
@@ -241,6 +245,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
   status?: string | null;
   messageAt?: Date | string;
   isOptOut?: boolean;
+  organizationId?: number | null;
 }): Promise<void> {
   await ensureSmsConversationAnalysesInitialized();
 
@@ -281,6 +286,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
           .insert(schema.smsConversationAnalyses)
           .values({
             conversationKey: convKey,
+            organizationId: params.organizationId ?? null,
             leadId: leadDbId,
             publicLeadId: params.publicLeadId || null,
             phone: phoneStr || null,
@@ -320,6 +326,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
         await db
           .update(schema.smsConversationAnalyses)
           .set({
+            organizationId: existing.organizationId ?? (params.organizationId ?? null),
             leadId: existing.leadId ?? leadDbId,
             publicLeadId: existing.publicLeadId ?? (params.publicLeadId || null),
             phone: phoneStr || existing.phone,
@@ -355,6 +362,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
     inMemorySmsConversationAnalyses.push({
       id: nextInMemoryAnalysisId++,
       conversationKey: convKey,
+      organizationId: params.organizationId ?? null,
       leadId: leadDbId,
       publicLeadId: params.publicLeadId || null,
       phone: phoneStr || null,
@@ -390,6 +398,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
       updatedAt: new Date(),
     });
   } else {
+    existingMem.organizationId = existingMem.organizationId ?? (params.organizationId ?? null);
     existingMem.leadId = existingMem.leadId ?? leadDbId;
     existingMem.publicLeadId = existingMem.publicLeadId ?? (params.publicLeadId || null);
     if (phoneStr) existingMem.phone = phoneStr;
@@ -478,12 +487,17 @@ function buildDeduplicatedMessageList(rawMessages: any[]): SophiaSmsConversation
  * while enforcing per-user lead access control.
  */
 export async function collectSmsConversationsForAnalysis(options?: {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
   conversationKeys?: string[];
 }): Promise<CollectedSmsConversation[]> {
   await ensureSmsConversationAnalysesInitialized();
 
   const user = options?.user;
+  const userOrgId =
+    user?.organizationId != null ? Number(user.organizationId) : null;
+  if (user && (userOrgId === null || !Number.isInteger(userOrgId) || userOrgId <= 0)) {
+    return [];
+  }
   const restricted = user ? isRestrictedSalesRole(user.role) : false;
   const filterKeys =
     Array.isArray(options?.conversationKeys) && options.conversationKeys.length > 0
@@ -586,6 +600,7 @@ export async function collectSmsConversationsForAnalysis(options?: {
           pipelineStage: lead.leadStatus || null,
           doNotContact: Boolean(lead.doNotContact || rawPayload.sms_opt_out),
           assignedUserId: lead.assignedUserId ?? null,
+          organizationId: lead.organizationId != null ? Number(lead.organizationId) : 1,
           messages,
           lastMessageIdSeen,
           totalMessageCount: messages.length,
@@ -597,10 +612,13 @@ export async function collectSmsConversationsForAnalysis(options?: {
         });
       }
 
-      // Unlinked conversations (only visible to non-restricted roles)
+      // Unlinked conversations (non-restricted roles, own organisation only;
+      // legacy rows with no organisation belong to org 1)
       if (!restricted) {
         for (const r of storedRows) {
           if (r.leadId !== null) continue;
+          const rowOrgId = r.organizationId != null ? Number(r.organizationId) : 1;
+          if (user && rowOrgId !== userOrgId) continue;
           const l10 = r.phoneLast10 || getPhoneLast10(r.phone);
           // If a lead was later created/imported matching this phone, prefer the lead conversation above
           if (l10 && leadByLast10.has(l10)) continue;
@@ -639,6 +657,7 @@ export async function collectSmsConversationsForAnalysis(options?: {
             pipelineStage: null,
             doNotContact: r.category === 'Opted Out',
             assignedUserId: null,
+            organizationId: rowOrgId,
             messages,
             lastMessageIdSeen,
             totalMessageCount: messages.length,
@@ -731,6 +750,7 @@ export async function collectSmsConversationsForAnalysis(options?: {
       pipelineStage: l.leadStatus || null,
       doNotContact: Boolean(l.doNotContact || rawPayload.sms_opt_out),
       assignedUserId: l.assignedUserId ?? null,
+      organizationId: l.organizationId != null ? Number(l.organizationId) : 1,
       messages,
       lastMessageIdSeen,
       totalMessageCount: messages.length,
@@ -746,6 +766,10 @@ export async function collectSmsConversationsForAnalysis(options?: {
     for (const [key10, rawMsgs] of memOrphanByLast10.entries()) {
       const convKey = `phone:${key10}`;
       if (filterKeys && !filterKeys.has(convKey)) continue;
+      const storedRow = storedByKey.get(convKey);
+      const rowOrgId =
+        storedRow?.organizationId != null ? Number(storedRow.organizationId) : 1;
+      if (user && rowOrgId !== userOrgId) continue;
       const messages = buildDeduplicatedMessageList(rawMsgs);
       if (messages.length === 0) continue;
 
@@ -778,6 +802,7 @@ export async function collectSmsConversationsForAnalysis(options?: {
         pipelineStage: null,
         doNotContact: stored?.category === 'Opted Out',
         assignedUserId: null,
+        organizationId: rowOrgId,
         messages,
         lastMessageIdSeen,
         totalMessageCount: messages.length,
@@ -842,6 +867,7 @@ export async function claimSmsConversationForAnalysis(
       const result = await db.execute(sql`
         INSERT INTO sms_conversation_analyses (
           conversation_key,
+          organization_id,
           lead_id,
           public_lead_id,
           phone,
@@ -863,6 +889,7 @@ export async function claimSmsConversationForAnalysis(
         )
         VALUES (
           ${conv.conversationKey},
+          ${conv.organizationId ?? null},
           ${conv.leadId},
           ${conv.publicLeadId},
           ${conv.phone || null},
@@ -883,6 +910,7 @@ export async function claimSmsConversationForAnalysis(
           ${now}
         )
         ON CONFLICT (conversation_key) DO UPDATE SET
+          organization_id = COALESCE(sms_conversation_analyses.organization_id, EXCLUDED.organization_id),
           lead_id = COALESCE(EXCLUDED.lead_id, sms_conversation_analyses.lead_id),
           public_lead_id = COALESCE(EXCLUDED.public_lead_id, sms_conversation_analyses.public_lead_id),
           phone = COALESCE(EXCLUDED.phone, sms_conversation_analyses.phone),
@@ -917,6 +945,7 @@ export async function claimSmsConversationForAnalysis(
     if (existing.processingStatus === 'PROCESSING' && lockedMs > staleBefore.getTime()) {
       return { claimed: false };
     }
+    existing.organizationId = existing.organizationId ?? (conv.organizationId ?? null);
     existing.leadId = existing.leadId ?? conv.leadId;
     existing.publicLeadId = existing.publicLeadId ?? conv.publicLeadId;
     existing.phone = conv.phone || existing.phone;
@@ -932,6 +961,7 @@ export async function claimSmsConversationForAnalysis(
   const created = {
     id: nextInMemoryAnalysisId++,
     conversationKey: conv.conversationKey,
+    organizationId: conv.organizationId ?? null,
     leadId: conv.leadId,
     publicLeadId: conv.publicLeadId,
     phone: conv.phone,
@@ -1041,6 +1071,7 @@ export async function saveSmsConversationAnalysisResult(
       const nextVersion = Number(existing?.analysisVersion || 0) + 1;
 
       const values = {
+        organizationId: conv.organizationId ?? null,
         leadId: conv.leadId,
         publicLeadId: conv.publicLeadId,
         phone: conv.phone || null,
@@ -1118,6 +1149,7 @@ export async function saveSmsConversationAnalysisResult(
   const updatedObj = {
     id: existing?.id ?? nextInMemoryAnalysisId++,
     conversationKey: conv.conversationKey,
+    organizationId: conv.organizationId ?? null,
     leadId: conv.leadId,
     publicLeadId: conv.publicLeadId,
     phone: conv.phone || null,
@@ -1354,7 +1386,7 @@ function hydrateAnalysisRecord(
  * Pure read-only dashboard query. NEVER invokes Gemini on page loads or GET requests.
  */
 export async function getSmsConversationAnalyzerOverview(options?: {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
 }): Promise<SophiaSmsAnalyzerOverview> {
   const [conversations, storedMap] = await Promise.all([
     collectSmsConversationsForAnalysis({ user: options?.user }),
@@ -1485,7 +1517,7 @@ export async function getSmsConversationAnalyzerOverview(options?: {
 }
 
 export async function getSmsConversationAnalysisDetail(options: {
-  user?: { id: number; role: string };
+  user?: { id: number; role: string; organizationId?: number | null };
   conversationKey: string;
 }): Promise<{
   status: 'ok' | 'not_found' | 'forbidden';
@@ -1495,7 +1527,7 @@ export async function getSmsConversationAnalysisDetail(options: {
   if (!key) return { status: 'not_found' };
 
   const [allConversations, storedMap] = await Promise.all([
-    collectSmsConversationsForAnalysis({ conversationKeys: [key] }),
+    collectSmsConversationsForAnalysis({ user: options.user, conversationKeys: [key] }),
     getStoredAnalysisByKeyMap(),
   ]);
 
@@ -1504,10 +1536,19 @@ export async function getSmsConversationAnalysisDetail(options: {
 
   if (options.user) {
     if (conv.isLinkedToLead) {
-      if (!canUserAccessLead(options.user, { assignedUserId: conv.assignedUserId, deletedAt: null })) {
+      if (
+        !canUserAccessLead(options.user, {
+          assignedUserId: conv.assignedUserId,
+          organizationId: conv.organizationId,
+          deletedAt: null,
+        })
+      ) {
         return { status: 'forbidden' };
       }
-    } else if (isRestrictedSalesRole(options.user.role)) {
+    } else if (
+      isRestrictedSalesRole(options.user.role) ||
+      Number(conv.organizationId ?? 1) !== Number(options.user.organizationId)
+    ) {
       return { status: 'forbidden' };
     }
   }

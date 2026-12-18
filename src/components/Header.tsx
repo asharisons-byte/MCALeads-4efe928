@@ -474,19 +474,8 @@ export const Header: React.FC<HeaderProps> = ({
                       System Active
                     </span>
                   </div>
-                  <div className="space-y-2">
-                    <div className="p-2.5 rounded-lg bg-mca-card hud-border-green">
-                      <div className="text-xs font-bold text-white">West Coast Plumbing Audit</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        PageSpeed latency 28/100 flagged. $2,400/mo retainer pitch ready.
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-mca-card hud-border-cyan">
-                      <div className="text-xs font-bold text-white">Crown Plumbing PDX</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        No website detected despite 18 5-star Google reviews.
-                      </div>
-                    </div>
+                  <div className="p-3 rounded-lg border border-dashed border-slate-700 text-center text-[11px] text-slate-400">
+                    No notifications yet. Real lead alerts will appear here.
                   </div>
                 </div>
               )}

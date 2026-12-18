@@ -42,7 +42,6 @@ import {
 import { AIService, buildDeterministicCallStrategy } from '../services/aiService';
 import { getAIModelConfig, SUPPORTED_GEMINI_MODELS } from '../services/aiConfig';
 import {
-  TelephonyService,
   formatDuration,
   formatPhoneNumber,
   saveCallRecord,
@@ -107,7 +106,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
   // Live Call State
   const [callSession, setCallSession] = useState<any>(null);
   const [callStatus, setCallStatus] = useState<
-    'PREPARING' | 'CALLING' | 'RINGING' | 'CONNECTED' | 'AGENT_SPEAKING' | 'PAUSED' | 'ENDED'
+    'PREPARING' | 'CALLING' | 'RINGING' | 'CONNECTED' | 'AGENT_SPEAKING' | 'PAUSED' | 'ENDED' | 'FAILED'
   >('PREPARING');
   const [duration, setDuration] = useState(0);
   const [turns, setTurns] = useState<SophiaCallTurn[]>([]);
@@ -154,7 +153,6 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
-  const API_BASE = import.meta.env.VITE_AI_BACKEND_URL || 'https://dial.marketingcharmagency.com';
 
   // Refs so async callbacks (poll interval, timers) always see the latest values
   const turnsRef = useRef<SophiaCallTurn[]>([]);
@@ -280,7 +278,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
     notFoundCountRef.current = 0;
     pollRef.current = setInterval(async () => {
       try {
-        const r = await fetch(`${API_BASE}/api/call/${cid}/status`);
+        const r = await authFetch(`/api/ai-calls/${encodeURIComponent(cid)}/status`);
         if (r.status === 404) {
           // Backend forgot the call (already cleaned up) -> treat as ended after 3 misses
           notFoundCountRef.current += 1;
@@ -477,10 +475,15 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
         source: 'Sophia (AI)',
       });
 
-      const backendRes = await fetch(`${API_BASE}/api/outbound/call`, {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `ai-call-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const backendRes = await authFetch('/api/ai-calls/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          idempotencyKey,
           leadId: lead.lead_id,
           serialNo: String(lead.id),
           leadName: lead.business_name,
@@ -488,7 +491,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
           agentName: 'Sophia',
           businessType: lead.niche || '',
           location: `${lead.city || ''}, ${lead.state || ''}`,
-          retainer: `$${lead.estimated_retainer || 2400}/mo`,
+          retainer: `$${lead.estimated_retainer || 0}/mo`,
           leadScore: lead.lead_score || 0,
           pipelineStage: lead.pipeline_stage || 'New Lead',
           callObjective: strategy?.objective || 'Qualify and book a discovery call',
@@ -503,76 +506,35 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
         }),
       });
 
-      if (backendRes.ok) {
-        const backendData = await backendRes.json();
+      const backendData: any = await backendRes.json().catch(() => ({}));
+      if (backendRes.ok && backendData.callControlId) {
         const cid = backendData.callControlId;
         setCallControlId(cid);
         setBackendCallActive(true);
         setIncomingLog(prev => [
           ...prev,
-          `[${new Date().toLocaleTimeString()}] ✅ Backend call placed — CID: ${cid?.slice(-8)}`,
-          `[${new Date().toLocaleTimeString()}] Kokoro TTS active — waiting for prospect to answer…`,
+          `[${new Date().toLocaleTimeString()}] ✅ Backend call placed — CID: ${String(cid).slice(-8)}`,
+          `[${new Date().toLocaleTimeString()}] Waiting for prospect to answer…`,
         ]);
-        setLiveEvents(prev => [...prev, `Telnyx call placed — CID: ${cid?.slice(-8)}`, 'Ringing prospect…']);
+        setLiveEvents(prev => [...prev, `AI call placed — CID: ${String(cid).slice(-8)}`, 'Ringing prospect…']);
         setCallStatus('RINGING');
         startTranscriptPolling(cid);
-        // Fallback only: if the backend never reports 'answered', flip to CONNECTED after 6s,
-        // but never overwrite ENDED (this used to resurrect already-finished calls)
-        if (connectTimerRef.current) clearTimeout(connectTimerRef.current);
-        connectTimerRef.current = setTimeout(() => {
-          setCallStatus(prev => (prev === 'RINGING' ? 'CONNECTED' : prev));
-        }, 6000);
-        return; // ← real call is live; no simulation needed
+        // CONNECTED is only set when the backend reports the call answered.
+        // No timer flips the UI to connected on its own.
+        return;
       }
-    } catch (backendErr) {
-      setIncomingLog(prev => [...prev, `[${new Date().toLocaleTimeString()}] ⚠️ Backend unavailable — simulation mode`]);
-    }
-
-    // ── Fallback: local TelephonyService simulation ───────────────────
-    try {
-      const res = await TelephonyService.startCall({
-        lead,
-        phoneNumber: lead.phone,
-        callType: 'AI Call',
-      });
-      setCallSession(res.session);
-
-      // Advance through telephony states realistically
-      setTimeout(() => {
-        setCallStatus('CALLING');
-        setLiveEvents((prev) => [...prev, 'Dialing recipient terminal...']);
-      }, 700);
-
-      setTimeout(() => {
-        setCallStatus('RINGING');
-        setLiveEvents((prev) => [...prev, 'Ringing prospect line...']);
-      }, 2200);
-
-      setTimeout(() => {
-        setCallStatus('CONNECTED');
-        setLiveEvents((prev) => [
-          ...prev,
-          'Call connected successfully',
-          'Sophia introducing herself to prospect',
-        ]);
-
-        // First Sophia Turn
-        const introMsg = `Hi, this is Sophia calling from Marketing Charm Agency. I'll keep this very brief — did I catch you at an okay time?`;
-        const initialTurn: SophiaCallTurn = {
-          id: `turn_${Date.now()}`,
-          speaker: 'Sophia',
-          message: introMsg,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          intent: 'Intro',
-        };
-        setTurns([initialTurn]);
-        setTranscriptStatus('Listening');
-        speakSophiaUtterance(introMsg);
-      }, 4200);
-    } catch (err) {
-      console.error('Call connection failed:', err);
-      setLiveEvents((prev) => [...prev, 'Connection error. Switching to resilient simulation mode.']);
-      setCallStatus('CONNECTED');
+      // Honest failure: no simulation, no second dial path, no saved outcome.
+      const failure = backendData.error || `AI call could not be placed (${backendRes.status})`;
+      setCallStatus('FAILED');
+      setIncomingLog(prev => [...prev, `[${new Date().toLocaleTimeString()}] ❌ ${failure}`]);
+      setLiveEvents(prev => [...prev, `AI call failed: ${failure}`]);
+      return;
+    } catch (backendErr: any) {
+      const failure = `AI call could not be placed: ${backendErr?.message || backendErr}`;
+      setCallStatus('FAILED');
+      setIncomingLog(prev => [...prev, `[${new Date().toLocaleTimeString()}] ❌ ${failure}`]);
+      setLiveEvents(prev => [...prev, `AI call failed: ${failure}`]);
+      return;
     }
   };
 
@@ -681,18 +643,14 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
     // Hang up only if the far end hasn't already ended it (avoids Telnyx 422 "already ended")
     if (!opts.remote && backendCallActive && callControlId) {
       try {
-        await fetch(`${API_BASE}/api/hangup`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ callControlId }),
-        });
+        await authFetch(`/api/ai-calls/${encodeURIComponent(callControlId)}/hangup`, { method: 'POST' });
         setIncomingLog(prev => [...prev, `[${new Date().toLocaleTimeString()}] ☎️ Hangup sent to backend`]);
       } catch (e) { /* ignore */ }
     }
     // Grab the final transcript once more so the last turn isn't lost
     if (backendCallActive && callControlId) {
       try {
-        const r = await fetch(`${API_BASE}/api/call/${callControlId}/status`);
+        const r = await authFetch(`/api/ai-calls/${encodeURIComponent(callControlId)}/status`);
         if (r.ok) {
           const d = await r.json();
           if (Array.isArray(d.turns) && d.turns.length > 0) turnsRef.current = mapRemoteTurns(d.turns);
@@ -700,6 +658,12 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
       } catch (e) { /* ignore */ }
     }
     setBackendCallActive(false);
+
+    if (!callControlId) {
+      // No real call was placed (dial failed): nothing to analyse or save.
+      setCallStatus('FAILED');
+      return;
+    }
 
     setCallStatus('ENDED');
     setView('completed');
@@ -778,9 +742,9 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
         started_at: new Date(Date.now() - callDuration * 1000).toISOString(),
         ended_at: now,
         created_at: now,
-        recording_status: 'Available',
+        recording_status: 'Not Available',
         transcript: finalTurns.map((t) => `[${t.speaker}]: ${t.message}`).join('\n'),
-        transcript_status: 'Available',
+        transcript_status: finalTurns.length > 0 ? 'Available' : 'Not Available',
         lead_score: lead.lead_score,
         pipeline_stage: lead.pipeline_stage,
         opportunity: strategy.primary_opportunity,
@@ -976,7 +940,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                     <span>{lead.niche || 'Contractor'}</span>
                     <span>•</span>
                     <span className="text-emerald-400 font-semibold">
-                      ${lead.estimated_retainer || 2000}/mo Retainer
+                      ${lead.estimated_retainer || 0}/mo Retainer
                     </span>
                   </div>
                 </div>

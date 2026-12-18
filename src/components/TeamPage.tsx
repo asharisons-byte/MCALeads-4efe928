@@ -187,10 +187,8 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   }, []);
 
   const fetchLogs = useCallback(async () => {
-    setLogs([
-      { id: '1', userName: 'John Doe', feature: 'Lead Management', action: 'Delete Lead', timestamp: new Date().toISOString() },
-      { id: '2', userName: 'Jane Smith', feature: 'Client Portal', action: 'View Document', timestamp: new Date().toISOString() },
-    ]);
+    // No access-log API yet — show an honest empty state, never sample rows.
+    setLogs([]);
   }, []);
 
   useEffect(() => {
@@ -537,6 +535,11 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
               </TableRow>
             </TableHead>
             <TableBody>
+              {logs.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4}>No access logs available yet.</TableCell>
+                </TableRow>
+              )}
               {logs.map((log, index) => (
                 <TableRow key={log.id || index}>
                   <TableCell>{log.userName}</TableCell>

@@ -103,8 +103,8 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
 
   // Regional aggregated stats
   const totalMarketLeads = leads.length;
-  const topHub = filteredCities[0]?.city || 'Portland';
-  const totalConfirmedMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  const topHub = filteredCities[0]?.city || 'No market data yet';
+  const totalConfirmedMRR = clients.filter((c) => c.status !== 'Churned').reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
 
   return (
     <div className="space-y-6">
@@ -115,7 +115,7 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
             <span>Primary Market Hub</span>
             <Building className="w-4 h-4 text-indigo-400" />
           </div>
-          <div className="text-2xl font-black text-white mt-1">{topHub}, OR</div>
+          <div className="text-2xl font-black text-white mt-1">{topHub}</div>
           <div className="text-[10px] text-indigo-400 font-semibold mt-0.5">
             Highest Lead Density
           </div>
@@ -385,7 +385,7 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
                         <div className="text-right">
                           <span className="text-[10px] text-slate-500 block">Est. Retainer</span>
                           <span className="font-black text-indigo-300">
-                            ${(Number(lead.estimated_retainer) || 2200).toLocaleString()}/mo
+                            ${(Number(lead.estimated_retainer) || 0).toLocaleString()}/mo
                           </span>
                         </div>
 

@@ -15,12 +15,12 @@ async function getHandler() {
 
   if (!handler) {
     try {
-      // @ts-ignore Built during npm run build into dist/server.mjs
-      const mod = await import('../dist/server.mjs');
+      // @ts-ignore Built during npm run build into dist-server/server.mjs
+      const mod = await import('../dist-server/server.mjs');
       // server.ts exports `export const app = express()` (named export, no default)
       handler = mod.app;
       if (!handler) {
-        throw new Error('dist/server.mjs did not export `app`');
+        throw new Error('dist-server/server.mjs did not export `app`');
       }
     } catch (err) {
       initError = err;
@@ -33,7 +33,7 @@ async function getHandler() {
 
 export default async function (req: VercelRequest, res: VercelResponse) {
   // Surface /api/users/me (and every other /api route) to the Express app
-  // that lives in dist/server.mjs.  All routing — including Firebase-JWT
+  // that lives in dist-server/server.mjs.  All routing — including Firebase-JWT
   // auth middleware — is handled there; this file is just the Vercel
   // entrypoint that delegates to it.
   try {

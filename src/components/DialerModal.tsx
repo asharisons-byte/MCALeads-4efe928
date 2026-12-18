@@ -1112,7 +1112,7 @@ ${callScript.closing}
                   <div className="p-2 rounded-lg bg-slate-900/60 border border-slate-800/60">
                     <span className="text-[10px] text-slate-400 block font-semibold">Est. Retainer</span>
                     <span className="text-emerald-400 font-bold block">
-                      ${activeLead.estimated_retainer || 2400}/mo
+                      ${activeLead.estimated_retainer || 0}/mo
                     </span>
                   </div>
                 </div>

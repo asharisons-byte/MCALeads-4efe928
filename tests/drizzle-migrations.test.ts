@@ -72,14 +72,32 @@ test('Drizzle configuration, forward-only reconciliation migration, .env.example
     );
   }
 
-  // 7. Migration 0006 is registered sequentially and manual 0007 is NOT registered in journal
+  // 7. Migrations 0006-0008 registered sequentially; manual cleanup NOT registered
   assert.equal(journal.entries[6].idx, 6);
   assert.equal(journal.entries[6].tag, '0006_outbound_sms_idempotency_and_opt_outs');
+  assert.equal(journal.entries[7].idx, 7);
+  assert.equal(journal.entries[7].tag, '0007_organization_id_completion');
+  assert.equal(journal.entries[8].idx, 8);
+  assert.equal(journal.entries[8].tag, '0008_rls_tenant_isolation');
   assert.equal(
-    journal.entries.some((e: any) => String(e.tag || '').includes('0007')),
+    journal.entries.some((e: any) => String(e.tag || '').includes('cleanup')),
     false,
-    'Manual 0007 cleanup script must NOT be registered in drizzle/meta/_journal.json'
+    'Manual cleanup script must NOT be registered in drizzle/meta/_journal.json'
   );
+  const mig0007 = fs.readFileSync(
+    path.join(ROOT, 'drizzle/0007_organization_id_completion.sql'),
+    'utf8'
+  );
+  assert.match(mig0007, /ALTER TABLE "sms_messages" ADD COLUMN IF NOT EXISTS "organization_id"/);
+  assert.match(mig0007, /ALTER TABLE "calls" ALTER COLUMN "organization_id" SET NOT NULL/);
+  assert.equal(/\bDROP TABLE\b/i.test(mig0007), false);
+  const mig0008 = fs.readFileSync(
+    path.join(ROOT, 'drizzle/0008_rls_tenant_isolation.sql'),
+    'utf8'
+  );
+  assert.match(mig0008, /ALTER TABLE "leads" FORCE ROW LEVEL SECURITY/);
+  assert.match(mig0008, /app\.current_organization_id/);
+  assert.equal((mig0008.match(/CREATE POLICY "tenant_isolation"/g) || []).length, 58);
   const mig0006 = fs.readFileSync(
     path.join(ROOT, 'drizzle/0006_outbound_sms_idempotency_and_opt_outs.sql'),
     'utf8'

@@ -45,7 +45,7 @@ export async function analyzeLeadWithAI(lead: Partial<Lead>): Promise<AIEnrichme
       opportunity_angle: a.opportunity_angle || `${a.recommended_service || 'Digital Growth'} • ${lead.niche || 'Local Service'} • ${lead.city || 'Portland'}`,
       recommended_service: a.recommended_service || 'Website SEO & Technical Optimization',
       secondary_services: a.secondary_services || ['Meta Ads & Retargeting', 'Voice Search Optimization'],
-      estimated_retainer: a.estimated_retainer || 1800,
+      estimated_retainer: a.estimated_retainer || 0,
       estimated_revenue_lift: a.estimated_revenue_lift || '$4,000–$8,000/month',
       confidence_score: a.confidence_score || 90,
       priority: a.priority || 'Hot',
@@ -63,7 +63,7 @@ export async function analyzeLeadWithAI(lead: Partial<Lead>): Promise<AIEnrichme
       opportunity_angle: `${lead.recommended_service || 'Website Optimization'} • ${lead.niche || 'Services'} • ${lead.city || 'Portland'}`,
       recommended_service: lead.recommended_service || 'Website SEO & Technical Optimization',
       secondary_services: ['Meta Ads & Retargeting', 'Voice Search Optimization'],
-      estimated_retainer: lead.estimated_retainer || 1800,
+      estimated_retainer: lead.estimated_retainer || 0,
       estimated_revenue_lift: '$4,000–$8,500/month',
       confidence_score: 88,
       priority: 'Hot',
@@ -138,7 +138,7 @@ export async function batchAnalyzeLeads(leads: Lead[]): Promise<Record<string, A
         opportunity_angle: a.opportunity_angle || 'Local Growth Package',
         recommended_service: a.recommended_service || 'Website & Local Search Funnel',
         secondary_services: a.secondary_services || [],
-        estimated_retainer: a.estimated_retainer || 2000,
+        estimated_retainer: a.estimated_retainer || 0,
         estimated_revenue_lift: a.estimated_revenue_lift || '$4,500–$10,000/month',
         confidence_score: a.confidence_score || 92,
         priority: a.priority || 'Hot',
@@ -190,7 +190,7 @@ export async function askSophia(
     return data.reply;
   } catch (err) {
     console.error('askSophia error:', err);
-    return `Hello! This is Sophia from Marketing Charm Agency. I've analyzed your 202 Oregon CCB contractor leads. You have 110 hot targets, with prime opportunities across new CCB licensees needing Google Business Profile setups and contractors leaking traffic with no website. How can I help with your outreach strategy today?`;
+    return `Hello! This is Sophia from Marketing Charm Agency. I can help review your current CRM leads, pipeline, and outreach priorities. How can I help today?`;
   }
 }
 

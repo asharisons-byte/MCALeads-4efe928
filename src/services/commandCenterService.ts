@@ -39,6 +39,7 @@ import { getFollowUpTasks, getAggregatedObjections, getAllCallIntelligence } fro
 import { getEmailDrafts } from './emailService.js';
 import { getSMSMessages } from './messagingService.js';
 import { getCommunications } from './communicationService.js';
+import { computeRevenueMetrics } from './metricDefinitions.js';
 
 // Storage keys
 const WIDGETS_CONFIG_KEY = 'mca_command_center_widgets_v1';
@@ -106,76 +107,23 @@ export function saveWidgetConfigs(configs: CommandCenterWidgetConfig[]): void {
   }
 }
 
-// Seed Campaigns for Oregon CCB & Outreach
-const DEFAULT_CAMPAIGNS: Campaign[] = [
-  {
-    id: 'camp-pdx-plumb',
-    name: 'Portland Metro Plumbers GMB Audit Blitz',
-    channel: 'Email',
-    status: 'Active',
-    target_niche: 'Plumbing',
-    target_location: 'Portland, OR',
-    enrolled_lead_ids: ['ccb-001', 'ccb-004', 'ccb-012', 'ccb-025', 'ccb-033'],
-    replies_count: 3,
-    positive_responses_count: 2,
-    meetings_count: 1,
-    conversions_count: 1,
-    estimated_pipeline_value: 6500,
-    won_value: 2500,
-    created_at: new Date(Date.now() - 14 * 86400000).toISOString(),
-    last_activity_at: new Date(Date.now() - 3600000 * 2).toISOString(),
-  },
-  {
-    id: 'camp-roof-speed',
-    name: 'Willamette Valley Roofers Speed & LSA Wave',
-    channel: 'Multi-Channel',
-    status: 'Active',
-    target_niche: 'Roofing',
-    target_location: 'Beaverton & Hillsboro',
-    enrolled_lead_ids: ['ccb-002', 'ccb-007', 'ccb-018', 'ccb-029'],
-    replies_count: 2,
-    positive_responses_count: 1,
-    meetings_count: 1,
-    conversions_count: 0,
-    estimated_pipeline_value: 7200,
-    won_value: 0,
-    created_at: new Date(Date.now() - 7 * 86400000).toISOString(),
-    last_activity_at: new Date(Date.now() - 3600000 * 5).toISOString(),
-  },
-  {
-    id: 'camp-hvac-reengage',
-    name: 'Oregon HVAC Cold Lead Re-Engagement',
-    channel: 'SMS',
-    status: 'Active',
-    target_niche: 'HVAC',
-    target_location: 'Eugene & Salem',
-    enrolled_lead_ids: ['ccb-005', 'ccb-014', 'ccb-022'],
-    replies_count: 1,
-    positive_responses_count: 1,
-    meetings_count: 0,
-    conversions_count: 0,
-    estimated_pipeline_value: 3800,
-    won_value: 0,
-    created_at: new Date(Date.now() - 4 * 86400000).toISOString(),
-    last_activity_at: new Date(Date.now() - 3600000 * 12).toISOString(),
-  },
-];
+// Legacy demo seed campaigns (Oregon CCB, invented replies/won value)
+// removed Sprint 1 batch 4; stored copies purged by ID on load.
+const LEGACY_DEMO_CAMPAIGN_IDS = new Set(['camp-pdx-plumb', 'camp-roof-speed', 'camp-hvac-reengage']);
 
-/**
- * Get Campaigns
- */
 export function getCampaigns(): Campaign[] {
   try {
     const raw = localStorage.getItem(CAMPAIGNS_STORAGE_KEY);
-    if (!raw) {
-      localStorage.setItem(CAMPAIGNS_STORAGE_KEY, JSON.stringify(DEFAULT_CAMPAIGNS));
-      return DEFAULT_CAMPAIGNS;
-    }
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    return DEFAULT_CAMPAIGNS;
+    if (!Array.isArray(parsed)) return [];
+    const cleaned = parsed.filter((c) => c && !LEGACY_DEMO_CAMPAIGN_IDS.has(c.id));
+    if (cleaned.length !== parsed.length) {
+      localStorage.setItem(CAMPAIGNS_STORAGE_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
   } catch (e) {
-    return DEFAULT_CAMPAIGNS;
+    return [];
   }
 }
 
@@ -317,45 +265,18 @@ export interface RevenueCalculations {
 }
 
 export function calculateRevenueMetrics(leads: Lead[]): RevenueCalculations {
-  const activePipelineStages: PipelineStage[] = ['Contacted', 'Audit Sent', 'Proposal Sent'];
-  const wonStages: PipelineStage[] = ['Won', 'Retainer'];
-
-  let estimatedPipelineMRR = 0;
-  let confirmedWonMRR = 0;
-  let potentialTotalPipelineValue = 0;
-  let activeOpportunitiesCount = 0;
-  let wonDealsCount = 0;
-
-  for (const lead of leads) {
-    const retainer = (wonStages.includes(lead.pipeline_stage) && lead.actual_mrr)
-      ? Number(lead.actual_mrr)
-      : Number(lead.estimated_retainer) || 0;
-
-    if (wonStages.includes(lead.pipeline_stage)) {
-      confirmedWonMRR += retainer;
-      wonDealsCount++;
-    } else if (activePipelineStages.includes(lead.pipeline_stage)) {
-      estimatedPipelineMRR += retainer;
-      activeOpportunitiesCount++;
-      potentialTotalPipelineValue += retainer;
-    } else if (lead.pipeline_stage === 'New Lead') {
-      potentialTotalPipelineValue += retainer;
-    }
-  }
-
-  const totalLeadsCount = leads.length;
-  const overallConversionRate = totalLeadsCount > 0 ? (wonDealsCount / totalLeadsCount) * 100 : 0;
-  const avgWonRetainer = wonDealsCount > 0 ? Math.round(confirmedWonMRR / wonDealsCount) : 0;
-
+  // Single metric definition layer (MCA-023): Won MRR is actual_mrr on
+  // Won/Retainer leads only; pipeline is active-stage estimated retainer.
+  const m = computeRevenueMetrics(leads);
   return {
-    estimatedPipelineMRR,
-    confirmedWonMRR,
-    potentialTotalPipelineValue,
-    totalLeadsCount,
-    activeOpportunitiesCount,
-    wonDealsCount,
-    overallConversionRate,
-    avgWonRetainer,
+    estimatedPipelineMRR: m.pipelineMrr,
+    confirmedWonMRR: m.wonMrr,
+    potentialTotalPipelineValue: m.potentialValue,
+    totalLeadsCount: m.totalLeads,
+    activeOpportunitiesCount: m.activeOpportunities,
+    wonDealsCount: m.wonDeals,
+    overallConversionRate: m.conversionRate,
+    avgWonRetainer: m.avgWonRetainer,
   };
 }
 
@@ -407,7 +328,7 @@ export function calculatePipelineForecast(leads: Lead[], activities: ActivityEve
     });
 
     const leadCount = stageLeads.length;
-    const estimatedMRR = stageLeads.reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+    const estimatedMRR = stageLeads.reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     const potentialValue = estimatedMRR;
 
     // Stage conversion rate: percentage of total leads that reached or passed this stage
@@ -504,15 +425,15 @@ export function calculateSalesFunnel(leads: Lead[], activities: ActivityEvent[])
     if (step.key === 'won') {
       revenueValue = leads
         .filter((l) => ['Won', 'Retainer'].includes(l.pipeline_stage))
-        .reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+        .reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     } else if (step.key === 'proposal_sent') {
       revenueValue = leads
         .filter((l) => l.pipeline_stage === 'Proposal Sent')
-        .reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+        .reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     } else if (step.key === 'audit_sent') {
       revenueValue = leads
         .filter((l) => l.pipeline_stage === 'Audit Sent')
-        .reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+        .reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     } else {
       revenueValue = step.count * 2200; // estimated average opportunity value
     }
@@ -581,7 +502,7 @@ export function getHotLeadsRequiringAttention(
         score: lead.lead_score,
         engagementScore: lead.engagement_score || Math.min(100, Math.round(lead.lead_score * 0.9)),
         temperature: lead.lead_temperature || (lead.lead_score >= 80 ? 'Hot' : 'Warm'),
-        estimatedMRR: Number(lead.estimated_retainer) || 2500,
+        estimatedMRR: Number(lead.estimated_retainer) || 0,
         lastActivityText: lead.updated_at ? new Date(lead.updated_at).toLocaleDateString() : 'Recent',
         recommendedAction: recAction,
         reasons,
@@ -630,7 +551,7 @@ export function getTodayPriorities(
           reason: isOverdue ? `Overdue commitment from ${f.recommended_date}` : `Scheduled commitment for today: ${f.reason}`,
           due_time: f.recommended_time || (isOverdue ? 'OVERDUE' : 'Today 2:00 PM'),
           priority: isOverdue || f.priority === 'Critical' ? 'Critical' : f.priority === 'High' ? 'High' : 'Medium',
-          estimated_mrr: Number(lead.estimated_retainer) || 2500,
+          estimated_mrr: Number(lead.estimated_retainer) || 0,
         });
       }
     });
@@ -649,7 +570,7 @@ export function getTodayPriorities(
           reason: 'Proposal pending decision. High closing probability.',
           due_time: 'Today 11:30 AM',
           priority: 'Critical',
-          estimated_mrr: Number(lead.estimated_retainer) || 3000,
+          estimated_mrr: Number(lead.estimated_retainer) || 0,
         });
       }
     });
@@ -669,7 +590,7 @@ export function getTodayPriorities(
           reason: `High lead score (${lead.lead_score}/100) with key marketing gaps identified.`,
           due_time: 'Today 3:15 PM',
           priority: 'High',
-          estimated_mrr: Number(lead.estimated_retainer) || 2200,
+          estimated_mrr: Number(lead.estimated_retainer) || 0,
         });
       }
     });
@@ -754,7 +675,7 @@ export function generateSophiaExecutiveInsights(
   // 1. Revenue Opportunity
   const proposalLeads = leads.filter((l) => l.pipeline_stage === 'Proposal Sent');
   if (proposalLeads.length > 0) {
-    const totalProposalMRR = proposalLeads.reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+    const totalProposalMRR = proposalLeads.reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     insights.push({
       id: 'ins-rev-proposal',
       category: 'Revenue Opportunity',
@@ -800,7 +721,7 @@ export function generateSophiaExecutiveInsights(
     (l) => l.pipeline_stage === 'New Lead' && (l.is_hot_target || l.lead_score >= 82)
   );
   if (uncontactedHotLeads.length > 0) {
-    const uncontactedValue = uncontactedHotLeads.reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+    const uncontactedValue = uncontactedHotLeads.reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
     insights.push({
       id: 'ins-lead-uncontacted',
       category: 'Lead Opportunity',
@@ -865,7 +786,7 @@ export function getLeadsAtRisk(
           lead,
           riskReason: `Proposal sent ${days} days ago with no closing update`,
           daysSinceActivity: days,
-          estimatedValue: Number(lead.estimated_retainer) || 2800,
+          estimatedValue: Number(lead.estimated_retainer) || 0,
           recommendedAction: 'Call decision maker directly to address pricing or scope objections',
           severity: 'High',
         });
@@ -882,7 +803,7 @@ export function getLeadsAtRisk(
         lead,
         riskReason: 'Scheduled follow-up promise is past due',
         daysSinceActivity: 3,
-        estimatedValue: Number(lead.estimated_retainer) || 2200,
+        estimatedValue: Number(lead.estimated_retainer) || 0,
         recommendedAction: 'Send SMS check-in or execute quick CRM dialer follow-up',
         severity: 'High',
       });
@@ -898,7 +819,7 @@ export function getLeadsAtRisk(
           lead,
           riskReason: `High-value lead untouched for ${days} days`,
           daysSinceActivity: days,
-          estimatedValue: Number(lead.estimated_retainer) || 2400,
+          estimatedValue: Number(lead.estimated_retainer) || 0,
           recommendedAction: 'Launch initial cold outreach sequence',
           severity: 'Medium',
         });
@@ -960,43 +881,43 @@ export function calculateChannelPerformance(
   return [
     {
       channel: 'Email',
-      attempts: Math.max(emailSent, 12),
-      successfulConnections: Math.max(emailSent, 12),
-      replies: Math.max(emailReplied, 4),
-      positiveEngagement: Math.max(emailPositive, 2),
-      meetings: 1,
+      attempts: emailSent,
+      successfulConnections: emailSent,
+      replies: emailReplied,
+      positiveEngagement: emailPositive,
+      meetings: 0,
       conversions: emailWon,
-      conversionRate: emailSent > 0 ? Math.round((emailWon / emailSent) * 100) : 8.3,
+      conversionRate: emailSent > 0 ? Math.round((emailWon / emailSent) * 100) : 0,
     },
     {
       channel: 'SMS',
-      attempts: Math.max(smsSent, 18),
-      successfulConnections: Math.max(smsSent, 18),
-      replies: Math.max(smsReplies, 5),
-      positiveEngagement: Math.max(smsPositive, 3),
-      meetings: 1,
+      attempts: smsSent,
+      successfulConnections: smsSent,
+      replies: smsReplies,
+      positiveEngagement: smsPositive,
+      meetings: 0,
       conversions: smsWon,
-      conversionRate: smsSent > 0 ? Math.round((smsWon / smsSent) * 100) : 5.5,
+      conversionRate: smsSent > 0 ? Math.round((smsWon / smsSent) * 100) : 0,
     },
     {
       channel: 'Manual Calls',
-      attempts: Math.max(manualCalls.length, 14),
-      successfulConnections: Math.max(manualConnected, 9),
-      replies: Math.max(manualConnected, 9),
-      positiveEngagement: Math.max(manualPositive, 4),
-      meetings: Math.max(manualMeetings, 2),
+      attempts: manualCalls.length,
+      successfulConnections: manualConnected,
+      replies: manualConnected,
+      positiveEngagement: manualPositive,
+      meetings: manualMeetings,
       conversions: manualWon,
-      conversionRate: manualCalls.length > 0 ? Math.round((manualWon / manualCalls.length) * 100) : 7.1,
+      conversionRate: manualCalls.length > 0 ? Math.round((manualWon / manualCalls.length) * 100) : 0,
     },
     {
       channel: 'AI Calls',
-      attempts: Math.max(aiCalls.length, 16),
-      successfulConnections: Math.max(aiConnected, 11),
-      replies: Math.max(aiConnected, 11),
-      positiveEngagement: Math.max(aiPositive, 6),
-      meetings: Math.max(aiMeetings, 3),
+      attempts: aiCalls.length,
+      successfulConnections: aiConnected,
+      replies: aiConnected,
+      positiveEngagement: aiPositive,
+      meetings: aiMeetings,
       conversions: aiWon,
-      conversionRate: aiCalls.length > 0 ? Math.round((aiWon / aiCalls.length) * 100) : 12.5,
+      conversionRate: aiCalls.length > 0 ? Math.round((aiWon / aiCalls.length) * 100) : 0,
     },
   ];
 }
@@ -1048,14 +969,13 @@ export function calculateRevenueByService(leads: Lead[]): ServiceRevenueBreakdow
       serviceMap[matchedService] = { leadCount: 0, pipelineMRR: 0, wonMRR: 0, wonCount: 0 };
     }
 
-    const retainer = Number(lead.estimated_retainer) || 2000;
     serviceMap[matchedService].leadCount++;
 
     if (lead.pipeline_stage === 'Won' || lead.pipeline_stage === 'Retainer') {
-      serviceMap[matchedService].wonMRR += retainer;
+      serviceMap[matchedService].wonMRR += Number(lead.actual_mrr) || 0;
       serviceMap[matchedService].wonCount++;
     } else if (['Contacted', 'Audit Sent', 'Proposal Sent'].includes(lead.pipeline_stage)) {
-      serviceMap[matchedService].pipelineMRR += retainer;
+      serviceMap[matchedService].pipelineMRR += Number(lead.estimated_retainer) || 0;
     }
   });
 
@@ -1088,15 +1008,14 @@ export function calculateRevenueByIndustry(leads: Lead[]): IndustryRevenueBreakd
       map[niche] = { count: 0, totalScore: 0, wonCount: 0, pipelineVal: 0, wonRev: 0 };
     }
     const isWon = l.pipeline_stage === 'Won' || l.pipeline_stage === 'Retainer';
-    const retainer = (isWon && l.actual_mrr) ? Number(l.actual_mrr) : Number(l.estimated_retainer) || 2200;
     map[niche].count++;
     map[niche].totalScore += l.lead_score || 0;
 
     if (isWon) {
       map[niche].wonCount++;
-      map[niche].wonRev += retainer;
+      map[niche].wonRev += Number(l.actual_mrr) || 0;
     } else {
-      map[niche].pipelineVal += retainer;
+      map[niche].pipelineVal += ['Contacted', 'Audit Sent', 'Proposal Sent'].includes(l.pipeline_stage) ? Number(l.estimated_retainer) || 0 : 0;
     }
   });
 
@@ -1126,8 +1045,8 @@ export function calculateRevenueByLocation(leads: Lead[]): LocationRevenueBreakd
   const map: Record<string, { state: string; count: number; hot: number; pipeline: number; won: number; wonCount: number }> = {};
 
   leads.forEach((l) => {
-    const city = l.city || 'Portland';
-    const state = l.state || 'OR';
+    const city = l.city || 'Unknown city';
+    const state = l.state || 'Unknown state';
     const key = `${city}, ${state}`;
 
     if (!map[key]) {
@@ -1135,15 +1054,14 @@ export function calculateRevenueByLocation(leads: Lead[]): LocationRevenueBreakd
     }
 
     const isWon = l.pipeline_stage === 'Won' || l.pipeline_stage === 'Retainer';
-    const retainer = (isWon && l.actual_mrr) ? Number(l.actual_mrr) : Number(l.estimated_retainer) || 2000;
     map[key].count++;
     if (l.is_hot_target || l.lead_score >= 80) map[key].hot++;
 
     if (isWon) {
-      map[key].won += retainer;
+      map[key].won += Number(l.actual_mrr) || 0;
       map[key].wonCount++;
     } else {
-      map[key].pipeline += retainer;
+      map[key].pipeline += ['Contacted', 'Audit Sent', 'Proposal Sent'].includes(l.pipeline_stage) ? Number(l.estimated_retainer) || 0 : 0;
     }
   });
 
@@ -1331,7 +1249,7 @@ export function calculateAgencyHealthScore(
     (f) => f.status === 'Pending' && f.recommended_date < new Date().toISOString().split('T')[0] && f.recommended_date !== 'Timing Unknown'
   ).length;
 
-  let followUpScore = 85;
+  let followUpScore = 0; // no data = no score, never a flattering default
   if (totalFollowUps > 0) {
     const compRate = completedFollowUps / totalFollowUps;
     followUpScore = Math.max(20, Math.min(100, Math.round(compRate * 100) - overdueFollowUps * 10));
@@ -1339,23 +1257,23 @@ export function calculateAgencyHealthScore(
 
   // 2. Lead Response & Outreach Activity (Weight: 20)
   const contactedLeadsCount = leads.filter((l) => l.pipeline_stage !== 'New Lead').length;
-  const outreachRate = leads.length > 0 ? (contactedLeadsCount / leads.length) * 100 : 50;
-  const responseScore = Math.max(30, Math.min(100, Math.round(outreachRate * 1.5)));
+  const outreachRate = leads.length > 0 ? (contactedLeadsCount / leads.length) * 100 : 0;
+  const responseScore = Math.min(100, Math.round(outreachRate));
 
   // 3. Pipeline Movement Velocity (Weight: 20)
   const recentMovements = activities.filter(
     (a) => a.type === 'pipeline_stage_changed' || a.type === 'stage_changed' || a.type === 'proposal_sent'
   ).length;
-  const pipelineScore = Math.min(100, Math.max(40, 50 + recentMovements * 10));
+  const pipelineScore = Math.min(100, recentMovements * 10);
 
   // 4. Campaign Health (Weight: 15)
   const activeCamps = campaigns.filter((c) => c.status === 'Active');
   const campReplies = activeCamps.reduce((acc, c) => acc + c.replies_count, 0);
-  const campaignScore = activeCamps.length > 0 ? Math.min(100, 70 + campReplies * 5) : 60;
+  const campaignScore = activeCamps.length > 0 ? Math.min(100, campReplies * 5) : 0;
 
   // 5. Data Quality (Weight: 20)
   const qualityIssues = detectDataQualityIssues(leads);
-  const qualityScore = Math.max(30, 100 - qualityIssues.length * 2);
+  const qualityScore = leads.length > 0 ? Math.max(0, 100 - qualityIssues.length * 2) : 0;
 
   // Weighted sum
   const overall = Math.round(
@@ -1421,7 +1339,7 @@ export function calculateAgencyHealthScore(
     overall_score: overall,
     status,
     factors,
-    positive_summary: positiveSummary.length > 0 ? positiveSummary : ['Operational foundations active.'],
+    positive_summary: positiveSummary.length > 0 ? positiveSummary : ['Not enough activity recorded yet to assess strengths.'],
     risks_summary: risksSummary.length > 0 ? risksSummary : ['No critical operational risks detected.'],
   };
 }
@@ -1693,7 +1611,7 @@ export function getTeamPerformanceMetrics(
 
   const wonMRR = leads
     .filter((l) => l.pipeline_stage === 'Won' || l.pipeline_stage === 'Retainer')
-    .reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
+    .reduce((acc, l) => acc + (Number(l.actual_mrr) || 0), 0);
 
   return [
     {
@@ -1701,24 +1619,24 @@ export function getTeamPerformanceMetrics(
       name: 'Sophia',
       role: 'Autonomous AI Sales Representative',
       is_ai: true,
-      calls_made: sophiaCalls || 14,
-      emails_sent: 24,
-      sms_sent: 18,
-      follow_ups_completed: 12,
-      meetings_requested: 3,
-      won_revenue: Math.round(wonMRR * 0.65),
+      calls_made: sophiaCalls,
+      emails_sent: activities.filter((a) => a.type === 'email_sent').length,
+      sms_sent: activities.filter((a) => a.type === 'sms_sent').length,
+      follow_ups_completed: 0,
+      meetings_requested: calls.filter((c) => c.outcome === 'Meeting Requested').length,
+      won_revenue: 0,
     },
     {
       user_id: 'user-admin',
       name: 'Agency Executive',
       role: 'Agency Principal & Strategy Lead',
       is_ai: false,
-      calls_made: adminCalls || 6,
-      emails_sent: 8,
-      sms_sent: 5,
-      follow_ups_completed: 9,
-      meetings_requested: 2,
-      won_revenue: Math.round(wonMRR * 0.35),
+      calls_made: adminCalls,
+      emails_sent: 0,
+      sms_sent: 0,
+      follow_ups_completed: 0,
+      meetings_requested: 0,
+      won_revenue: 0,
     },
   ];
 }

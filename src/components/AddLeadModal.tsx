@@ -65,7 +65,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
   // Commercial & Pipeline
   const [pipelineStage, setPipelineStage] = useState<PipelineStage>('New Lead');
   const [leadSource, setLeadSource] = useState('Manual Intake');
-  const [estimatedRetainer, setEstimatedRetainer] = useState('2500');
+  const [estimatedRetainer, setEstimatedRetainer] = useState('');
   const [isHotTarget, setIsHotTarget] = useState(false);
   const [recommendedService, setRecommendedService] = useState('SEO & GMB Optimization');
   const [opportunityAngle, setOpportunityAngle] = useState('');
@@ -98,9 +98,9 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
     setYelpUrlError(null);
     setErrorMessage(null);
 
-    const rating = parseFloat(gmbRating) || 4.5;
-    const reviews = parseInt(gmbReviews, 10) || 12;
-    const retainer = parseInt(estimatedRetainer, 10) || 2500;
+    const rating = parseFloat(gmbRating) || 0;
+    const reviews = parseInt(gmbReviews, 10) || 0;
+    const retainer = parseInt(estimatedRetainer, 10) || 0;
 
     // Detect marketing gaps
     const gaps: string[] = [];
@@ -703,8 +703,9 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   <option value="Contacted">Contacted</option>
                   <option value="Audit Sent">Audit Sent</option>
                   <option value="Proposal Sent">Proposal Sent</option>
-                  <option value="Negotiation">Negotiation</option>
-                  <option value="Won Retainer">Won Retainer</option>
+                  <option value="Won">Won</option>
+                  <option value="Retainer">Retainer</option>
+                  <option value="Archived">Archived</option>
                   <option value="Fail SMS">Fail SMS</option>
                 </select>
               </div>

@@ -47,6 +47,7 @@ interface AIWorkforceCenterProps {
   onOpenSMSComposer?: (lead: Lead) => void;
   onNavigateToLeads?: () => void;
   onNavigateToFollowUps?: () => void;
+  initialTab?: 'roster' | 'approvals' | 'studio' | 'queue' | 'briefing' | 'playbooks' | 'activity' | 'models';
 }
 
 export const AIWorkforceCenter: React.FC<AIWorkforceCenterProps> = ({
@@ -55,10 +56,11 @@ export const AIWorkforceCenter: React.FC<AIWorkforceCenterProps> = ({
   onOpenSMSComposer,
   onNavigateToLeads,
   onNavigateToFollowUps,
+  initialTab = 'roster',
 }) => {
   const [activeTab, setActiveTab] = useState<
     'roster' | 'approvals' | 'studio' | 'queue' | 'briefing' | 'playbooks' | 'activity' | 'models'
-  >('roster');
+  >(initialTab);
 
   const [agents, setAgents] = useState<AIAgent[]>([]);
   const [tasks, setTasks] = useState<AITask[]>([]);
@@ -186,7 +188,7 @@ export const AIWorkforceCenter: React.FC<AIWorkforceCenterProps> = ({
 
           <div className="bg-slate-850 bg-slate-800/40 border border-slate-700/50 p-3 rounded-xl">
             <div className="text-[11px] text-slate-400 font-medium">Tasks Today</div>
-            <div className="text-lg font-black text-white mt-0.5">{completedTasksToday || 142}</div>
+            <div className="text-lg font-black text-white mt-0.5">{completedTasksToday}</div>
             <div className="text-[10px] text-indigo-400">Zero data hallucinations</div>
           </div>
 
