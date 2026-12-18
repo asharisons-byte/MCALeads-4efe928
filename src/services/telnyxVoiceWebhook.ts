@@ -8,6 +8,7 @@ import {
   recordDbWebhookEvent,
 } from '../db/repository.js';
 import { getAuthoritativeFromNumber } from '../config/telnyxConfig.js';
+import { runWithServiceContext } from '../db/rls.js';
 
 export interface VoiceCallRecordState {
   id: number;
@@ -571,6 +572,13 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
 }
 
 export async function handleTelnyxVoiceWebhook(req: Request, res: Response) {
+  // Provider webhook: no authenticated tenant. Service RLS context for
+  // pre-routing bookkeeping; rows are org-stamped from the matched lead
+  // and app-level filtering is preserved.
+  return runWithServiceContext(() => handleTelnyxVoiceWebhookInner(req, res));
+}
+
+async function handleTelnyxVoiceWebhookInner(req: Request, res: Response) {
   try {
     let payload: any = req.body;
     if (Buffer.isBuffer(payload)) {

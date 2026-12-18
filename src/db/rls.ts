@@ -1,81 +1,63 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPool } from './index.js';
+import {
+  assertOrganizationContext,
+  getCurrentOrganizationContext,
+  getRlsContextStore,
+  normalizeOrganizationContext,
+  organizationContextSetting,
+  runWithOrganizationContext,
+  type OrganizationContext,
+} from './rlsContext.js';
 
-/**
- * Postgres RLS organisation context (Sprint 1 P0 batch 6, MCA-005).
- *
- * Migration 0008 enables row-level security on tenant tables with policies
- * keyed on the `app.current_organization_id` session setting:
- *   - a positive integer organisation id  -> only that tenant's rows
- *   - the literal 'service'               -> webhook/service bypass, to be
- *     used only after the event has been routed to an organisation or for
- *     pre-routing provider bookkeeping (webhook_events etc.)
- *   - unset/empty                         -> no tenant rows (fail closed)
- *
- * STAGING VERIFICATION REQUIRED: RLS only bites when the app connects as a
- * non-owner, non-superuser role (or with FORCE ROW LEVEL SECURITY, which
- * 0008 sets). The pooled `db` handle in src/db/index.ts does not yet run
- * every query inside withOrganizationTransaction, so application-level
- * organisation filtering remains the primary control until staging proves
- * the RLS backstop end to end. Do not claim RLS verified before then.
- */
-
-export type OrganizationContext = number | 'service';
-
-const storage = new AsyncLocalStorage<OrganizationContext>();
-
-export function assertOrganizationContext(
-  organizationId: unknown
-): asserts organizationId is OrganizationContext {
-  if (organizationId === 'service') return;
-  const n = Number(organizationId);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw new Error(
-      'Organisation context is required: refusing to run tenant queries without a valid organisation id (fail closed).'
-    );
-  }
-}
-
-export function runWithOrganizationContext<T>(
-  organizationId: OrganizationContext,
-  fn: () => T
-): T {
-  assertOrganizationContext(organizationId);
-  const value: OrganizationContext =
-    organizationId === 'service' ? 'service' : Number(organizationId);
-  return storage.run(value, fn);
-}
-
-export function getCurrentOrganizationContext(): OrganizationContext | null {
-  return storage.getStore() ?? null;
-}
+export {
+  assertOrganizationContext,
+  getCurrentOrganizationContext,
+  runWithOrganizationContext,
+  type OrganizationContext,
+};
 
 /**
  * Run `fn` inside a single Postgres transaction with the RLS organisation
  * setting applied via SET LOCAL (set_config(..., true)), so pooled
  * connections never leak context between requests.
  *
+ * Re-entrant: if an explicit transaction for the same context is already
+ * open in this async scope, `fn` joins it (no second checkout, no
+ * self-deadlock on row/advisory locks). A different context (e.g. a
+ * 'service' bootstrap inside an org request) opens its own transaction.
+ *
  * In in-memory mode (no pool) this simply runs `fn` under the async-local
  * context; application-level filtering is the only control there.
+ *
+ * Ordinary tenant queries do not need this helper: the RLS-aware pool in
+ * src/db/index.ts wraps each pooled query in a short transaction with
+ * set_config whenever an organisation/service context is ambient (set by
+ * requireActiveUser for authenticated requests, or runWithServiceContext
+ * for webhooks/cron/seeding). Use this helper when several statements
+ * must commit or roll back together, or a raw client is required.
  */
 export async function withOrganizationTransaction<T>(
   organizationId: OrganizationContext,
   fn: (client: any | null) => Promise<T>
 ): Promise<T> {
-  assertOrganizationContext(organizationId);
-  const setting =
-    organizationId === 'service' ? 'service' : String(Number(organizationId));
+  const context = normalizeOrganizationContext(organizationId);
+  const ambient = getRlsContextStore();
+  if (ambient && ambient.context === context && ambient.client) {
+    return fn(ambient.client);
+  }
 
-  return runWithOrganizationContext(organizationId, async () => {
+  return runWithOrganizationContext(context, async () => {
     const pool = createPool();
     if (!pool) {
       return fn(null);
     }
     const client = await pool.connect();
     try {
+      // Wrapped client applies set_config after BEGIN; the explicit call
+      // keeps the guarantee if the pool implementation ever changes.
       await client.query('BEGIN');
       await client.query(`SELECT set_config('app.current_organization_id', $1, true)`, [
-        setting,
+        organizationContextSetting(context),
       ]);
       const result = await fn(client);
       await client.query('COMMIT');
@@ -87,4 +69,15 @@ export async function withOrganizationTransaction<T>(
       client.release();
     }
   });
+}
+
+/**
+ * Service context for entry points with no authenticated tenant yet:
+ * provider webhooks (pre-routing bookkeeping; app-level org filtering
+ * still applies to every tenant row touched), cron sweeps, startup
+ * seeding and background timers. Per-query short transactions apply via
+ * the RLS-aware pool; this does not hold a transaction open.
+ */
+export function runWithServiceContext<T>(fn: () => T): T {
+  return runWithOrganizationContext('service', fn);
 }

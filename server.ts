@@ -19,6 +19,7 @@ import {
 import { requireTelnyxWebhookSignature } from './src/utils/telnyxWebhookAuth.js';
 import { securityHeaders, routeRateLimits } from './src/middleware/security.js';
 import { getDatabaseDetails } from './src/db/index.js';
+import { runWithServiceContext } from './src/db/rls.js';
 import { getFirebaseProjectId } from './src/middleware/auth.js';
 import { handleTelnyxVoiceWebhook } from './src/services/telnyxVoiceWebhook.js';
 import {
@@ -426,6 +427,12 @@ function extractTelnyxErrorCode(message: any, dataObj?: any, payload?: any): str
 }
 
 async function handleTelnyxSmsWebhook(req: express.Request, res: express.Response) {
+  // Provider webhook: service RLS context (pre-routing bookkeeping;
+  // tenant rows org-stamped from matched lead, app filtering preserved).
+  return runWithServiceContext(() => handleTelnyxSmsWebhookInner(req, res));
+}
+
+async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Response) {
   try {
     let payload: any = req.body;
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -5366,7 +5373,7 @@ app.post('/api/call-callback/webhook', async (req: express.Request, res: express
     b.turns = b.turns || b.transcript_turns;
     b.outcome = b.outcome || b.call_outcome;
     b.duration = b.duration ?? b.duration_seconds;
-    const r = await saveAiCall(b);
+    const r = await runWithServiceContext(() => saveAiCall(b));
     return res.status(r.http).json(r.body);
   } catch (error: any) {
     console.error('[call-callback/webhook] Error:', error);
@@ -5377,6 +5384,7 @@ app.post('/api/call-callback/webhook', async (req: express.Request, res: express
 // Recording link from the voice agent (arrives AFTER hangup). 503 => agent retries (call row not saved yet).
 app.post('/api/call-callback/recording', async (req: express.Request, res: express.Response) => {
   if (!checkAgentSecret(req)) return res.status(401).json({ error: 'Unauthorized' });
+  return runWithServiceContext(async () => {
   try {
     const { callControlId, callSessionId, callLegId, recordingUrl = '' } = req.body || {};
     const cid = callControlId || '';
@@ -5413,6 +5421,7 @@ app.post('/api/call-callback/recording', async (req: express.Request, res: expre
     console.error('[call-callback/recording] Error:', error);
     return res.status(500).json({ error: error.message || 'Internal server error' });
   }
+  });
 });
 
 // Ensure unknown /api/* routes return JSON 404 instead of falling through to SPA HTML
@@ -5469,7 +5478,9 @@ if (
     });
     const autoArchiveTimer = setInterval(() => {
       import('./src/db/repository.js')
-        .then(({ runAutoArchiveNoReplySmsIfDue }) => runAutoArchiveNoReplySmsIfDue())
+        .then(({ runAutoArchiveNoReplySmsIfDue }) =>
+          runWithServiceContext(() => runAutoArchiveNoReplySmsIfDue())
+        )
         .catch((err) => {
           console.warn('[Auto-Archive SMS Timer Warning]:', err?.message);
         });

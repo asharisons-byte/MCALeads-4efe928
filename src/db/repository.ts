@@ -1,5 +1,6 @@
 import { eq, ilike, or, and, desc, asc, sql, inArray } from 'drizzle-orm';
 import { db, isDbConfigured, getDatabaseDetails } from './index.js';
+import { withOrganizationTransaction, runWithServiceContext } from './rls.js';
 import * as schema from './schema.js';
 import { OREGON_CCB_LEADS } from '../data/ccbLeadsData.js';
 import { TeamMemberPerformance } from '../types.js';
@@ -754,7 +755,8 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
     return memResult;
   }
 
-  const run = (async (): Promise<SmsReconciliationResult> => {
+  // Cross-org system sweep: service RLS context regardless of caller.
+  const run = runWithServiceContext(async (): Promise<SmsReconciliationResult> => {
     let linkedOrphanSms = memResult.linkedOrphanSms;
     let correctedLeads = memResult.correctedLeads;
     let matchedSmsRecords = memResult.matchedSmsRecords;
@@ -1052,7 +1054,7 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
     };
     lastSmsReconcileReport = report;
     return report;
-  })();
+  });
 
   smsContactedReconcilePromise = run;
   return await run;
@@ -1217,12 +1219,13 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
   return cachedTrackingStartedAt;
 }
 
-export async function resolveDbUserByAuth(authUser: {
+type AuthUserInput = {
   uid: string;
   email?: string;
   name?: string;
   email_verified?: boolean;
-}): Promise<{
+};
+type ResolvedDbUser = {
   id: number;
   uid: string;
   email: string;
@@ -1230,11 +1233,80 @@ export async function resolveDbUserByAuth(authUser: {
   role: string;
   status: string;
   organizationId: number;
-} | null> {
-  if (!authUser?.uid) return null;
+};
 
-  if (isDbConfigured && db) {
-    let result = await db
+// RLS bootstrap (staging-verified bug): migration 0008 FORCEs RLS on users,
+// so the pre-auth lookup that discovers the caller's organisation must run
+// in 'service' context or it returns 0 rows and every login is NO_INVITE.
+// Only identity lookup / invite claim use service context; tenant data
+// queries keep app-level org filtering (pooled-handle RLS wiring residual).
+const USER_AUTH_SELECT =
+  'SELECT id, uid, email, display_name AS "displayName", role, status, ' +
+  'organization_id AS "organizationId" FROM users';
+
+function shapeResolvedDbUser(row: any): ResolvedDbUser {
+  return {
+    ...row,
+    organizationId: row.organizationId != null ? Number(row.organizationId) : null,
+  };
+}
+
+/** Raw-client variant so the lookup runs on the transaction that set
+ *  app.current_organization_id='service'. Exported for tests. */
+export async function resolveDbUserByAuthWithClient(
+  client: { query: (text: string, params?: any[]) => Promise<any> },
+  authUser: AuthUserInput
+): Promise<ResolvedDbUser | null> {
+  const byUid = await client.query(`${USER_AUTH_SELECT} WHERE uid = $1 LIMIT 1`, [
+    authUser.uid,
+  ]);
+  let result = byUid.rows;
+
+  if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
+    const byEmail = await client.query(`${USER_AUTH_SELECT} WHERE email = $1 LIMIT 1`, [
+      authUser.email.toLowerCase(),
+    ]);
+    if (byEmail.rows.length > 0) {
+      const existingUid = String(byEmail.rows[0].uid || '');
+      const isUnclaimedInvite =
+        !existingUid ||
+        existingUid.startsWith('invite_') ||
+        existingUid.startsWith('invited_') ||
+        existingUid.startsWith('pending_');
+      if (isUnclaimedInvite) {
+        await client.query(
+          'UPDATE users SET uid = $1, updated_at = NOW() WHERE id = $2',
+          [authUser.uid, byEmail.rows[0].id]
+        );
+        result = [{ ...byEmail.rows[0], uid: authUser.uid }];
+      }
+    }
+  }
+
+  if (!result[0]) return null;
+  return shapeResolvedDbUser(result[0]);
+}
+
+async function resolveDbUserByAuthViaDrizzle(
+  authUser: AuthUserInput
+): Promise<ResolvedDbUser | null> {
+  let result = await db
+    .select({
+      id: schema.users.id,
+      uid: schema.users.uid,
+      email: schema.users.email,
+      displayName: schema.users.displayName,
+      role: schema.users.role,
+      status: schema.users.status,
+      organizationId: schema.users.organizationId,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.uid, authUser.uid))
+    .limit(1);
+
+  if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
+    const emailLower = authUser.email.toLowerCase();
+    const byEmail = await db
       .select({
         id: schema.users.id,
         uid: schema.users.uid,
@@ -1245,47 +1317,41 @@ export async function resolveDbUserByAuth(authUser: {
         organizationId: schema.users.organizationId,
       })
       .from(schema.users)
-      .where(eq(schema.users.uid, authUser.uid))
+      .where(eq(schema.users.email, emailLower))
       .limit(1);
 
-    if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
-      const emailLower = authUser.email.toLowerCase();
-      const byEmail = await db
-        .select({
-          id: schema.users.id,
-          uid: schema.users.uid,
-          email: schema.users.email,
-          displayName: schema.users.displayName,
-          role: schema.users.role,
-          status: schema.users.status,
-          organizationId: schema.users.organizationId,
-        })
-        .from(schema.users)
-        .where(eq(schema.users.email, emailLower))
-        .limit(1);
-
-      if (byEmail.length > 0) {
-        const existingUid = String(byEmail[0].uid || '');
-        const isUnclaimedInvite =
-          !existingUid ||
-          existingUid.startsWith('invite_') ||
-          existingUid.startsWith('invited_') ||
-          existingUid.startsWith('pending_');
-        if (isUnclaimedInvite) {
-          await db
-            .update(schema.users)
-            .set({ uid: authUser.uid, updatedAt: new Date() })
-            .where(eq(schema.users.id, byEmail[0].id));
-          result = [{ ...byEmail[0], uid: authUser.uid }];
-        }
+    if (byEmail.length > 0) {
+      const existingUid = String(byEmail[0].uid || '');
+      const isUnclaimedInvite =
+        !existingUid ||
+        existingUid.startsWith('invite_') ||
+        existingUid.startsWith('invited_') ||
+        existingUid.startsWith('pending_');
+      if (isUnclaimedInvite) {
+        await db
+          .update(schema.users)
+          .set({ uid: authUser.uid, updatedAt: new Date() })
+          .where(eq(schema.users.id, byEmail[0].id));
+        result = [{ ...byEmail[0], uid: authUser.uid }];
       }
     }
+  }
 
-    if (!result[0]) return null;
-    return {
-      ...result[0],
-      organizationId: result[0].organizationId != null ? Number(result[0].organizationId) : null,
-    };
+  if (!result[0]) return null;
+  return shapeResolvedDbUser(result[0]);
+}
+
+export async function resolveDbUserByAuth(
+  authUser: AuthUserInput
+): Promise<ResolvedDbUser | null> {
+  if (!authUser?.uid) return null;
+
+  if (isDbConfigured && db) {
+    return withOrganizationTransaction('service', async (client) =>
+      client
+        ? resolveDbUserByAuthWithClient(client, authUser)
+        : resolveDbUserByAuthViaDrizzle(authUser)
+    );
   }
 
   // In-memory fallback (fail closed: never auto-provision unknown users as privileged roles)
@@ -1394,14 +1460,34 @@ export async function createDbInviteUser(values: {
   return created;
 }
 
+const USER_FULL_SELECT =
+  'SELECT id, uid, organization_id AS "organizationId", first_name AS "firstName", ' +
+  'last_name AS "lastName", display_name AS "displayName", email, phone, role, ' +
+  'avatar_url AS "avatarUrl", status, last_login_at AS "lastLoginAt", ' +
+  'created_at AS "createdAt", updated_at AS "updatedAt", ' +
+  'invite_token AS "inviteToken", invite_expires_at AS "inviteExpiresAt" FROM users';
+
+// Invite accept/complete are pre-auth bootstrap routes: the invitee has no
+// organisation context yet, so lookup/claim run in 'service' context under
+// FORCE RLS (same bootstrap problem as resolveDbUserByAuth). Token hash
+// matching + verified-email checks in the route remain the security gate.
 export async function findDbInvitedUserByTokenCandidates(candidates: string[]): Promise<any | null> {
   if (db) {
-    const rows = await db
-      .select()
-      .from(schema.users)
-      .where(and(inArray(schema.users.inviteToken, candidates), eq(schema.users.status, 'invited')))
-      .limit(1);
-    return rows[0] || null;
+    return withOrganizationTransaction('service', async (client) => {
+      if (client) {
+        const res = await client.query(
+          `${USER_FULL_SELECT} WHERE invite_token = ANY($1) AND status = 'invited' LIMIT 1`,
+          [candidates]
+        );
+        return res.rows[0] || null;
+      }
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(and(inArray(schema.users.inviteToken, candidates), eq(schema.users.status, 'invited')))
+        .limit(1);
+      return rows[0] || null;
+    });
   }
   return (
     inMemoryUsers.find(
@@ -1420,12 +1506,43 @@ export async function updateDbInviteUser(
   }
 ): Promise<any | null> {
   if (db) {
-    const [updated] = await db
-      .update(schema.users)
-      .set({ ...patch, updatedAt: new Date() })
-      .where(eq(schema.users.id, id))
-      .returning();
-    return updated || null;
+    return withOrganizationTransaction('service', async (client) => {
+      if (client) {
+        const columnByKey: Record<string, string> = {
+          uid: 'uid',
+          status: 'status',
+          inviteToken: 'invite_token',
+          inviteExpiresAt: 'invite_expires_at',
+        };
+        const sets: string[] = [];
+        const params: any[] = [];
+        for (const [key, value] of Object.entries(patch)) {
+          const column = columnByKey[key];
+          if (!column) continue;
+          params.push(value);
+          sets.push(`${column} = $${params.length}`);
+        }
+        sets.push('updated_at = NOW()');
+        params.push(id);
+        const res = await client.query(
+          `UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length} ` +
+            `RETURNING id, uid, organization_id AS "organizationId", ` +
+            `first_name AS "firstName", last_name AS "lastName", ` +
+            `display_name AS "displayName", email, phone, role, ` +
+            `avatar_url AS "avatarUrl", status, last_login_at AS "lastLoginAt", ` +
+            `created_at AS "createdAt", updated_at AS "updatedAt", ` +
+            `invite_token AS "inviteToken", invite_expires_at AS "inviteExpiresAt"`,
+          params
+        );
+        return res.rows[0] || null;
+      }
+      const [updated] = await db
+        .update(schema.users)
+        .set({ ...patch, updatedAt: new Date() })
+        .where(eq(schema.users.id, id))
+        .returning();
+      return updated || null;
+    });
   }
   const user = inMemoryUsers.find((u) => u.id === id);
   if (!user) return null;
@@ -1495,6 +1612,13 @@ export function initInMemoryDefaults() {
 // 1. INITIALIZATION & SEEDING REPOSITORY
 // ==========================================
 export async function initDatabaseDefaults() {
+  // Startup seeding / runtime DDL / cross-org sweeps run in service RLS
+  // context; without it FORCE RLS returns 0 rows and seeding silently
+  // no-ops (or WITH CHECK rejects inserts).
+  return runWithServiceContext(() => initDatabaseDefaultsInner());
+}
+
+async function initDatabaseDefaultsInner() {
   // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
 
   if (!isDbConfigured) {
@@ -12320,7 +12444,8 @@ export async function runAutoArchiveNoReplySmsIfDue(
     return null;
   }
 
-  autoArchiveSweepPromise = (async () => {
+  // Cross-org system sweep: service RLS context regardless of caller.
+  autoArchiveSweepPromise = runWithServiceContext(async () => {
     try {
       const settings = await getDbNoReplySmsArchiveSettings();
       lastAutoArchiveSweepAt = Date.now();
@@ -12346,7 +12471,7 @@ export async function runAutoArchiveNoReplySmsIfDue(
     } finally {
       autoArchiveSweepPromise = null;
     }
-  })();
+  });
 
   return await autoArchiveSweepPromise;
 }

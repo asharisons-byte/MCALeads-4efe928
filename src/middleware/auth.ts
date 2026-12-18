@@ -155,8 +155,14 @@ export const requireActiveUser = async (
         status: dbUser.status,
         organizationId,
       };
-      // Carry tenant context for RLS (MCA-005); app-level org filtering
-      // remains primary until staging verifies the RLS backstop.
+      // Carry tenant context for RLS (MCA-005): the RLS-aware pool wraps
+      // each pooled query in a short transaction with
+      // set_config('app.current_organization_id', org, true), and explicit
+      // transactions bind the same context on BEGIN. Deliberately NOT one
+      // transaction for the whole request: that would hide SMS
+      // reservations from concurrent requests and hold locks/connections
+      // across external provider calls. App-level org filtering remains
+      // in place as the primary control.
       return runWithOrganizationContext(organizationId, () => next());
     } catch (err) {
       console.error('[Auth] Failed resolving active CRM user:', err);
