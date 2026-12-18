@@ -44,6 +44,7 @@ import {
   getDbLeadById,
   canUserAccessLead,
   recordDbWebhookEvent,
+  updateDbWebhookEventStatus,
   isRestrictedSalesRole,
   isUnlinkedLeadRef,
   resolveSmsSyntheticLeadId,
@@ -64,6 +65,24 @@ import {
 } from './src/services/telnyxSmsSender.js';
 import { resolveTelnyxWebRtcCredentials } from './src/services/telnyxWebRtcCredentials.js';
 import { extractInboundMmsMediaFromWebhook } from './src/utils/smsMedia.js';
+import {
+  checkComplianceGate,
+  complianceGateEnforced,
+  timezoneForLead,
+} from './src/server/complianceGate.js';
+import {
+  checkSenderAllowed,
+  findAiCallAttemptByProviderId,
+  findBlockingAiCallAttempt,
+  getAuditStore,
+  getContactFrequencyCounts,
+  reserveAiCallAttempt,
+  resolveAiCallAttemptsByProviderId,
+  updateAiCallAttempt,
+} from './src/db/sprint2Repository.js';
+import { auditActorFromRequest, recordAudit } from './src/server/auditLog.js';
+import { createSprint2Router } from './src/routes/sprint2Routes.js';
+import { drainJobQueue, UnknownOutcomeError } from './src/server/jobQueue.js';
 
 dotenv.config({ override: true });
 
@@ -514,6 +533,36 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
       return;
     }
 
+    // MCA-020: persist BEFORE processing (queue-before-200). A duplicate
+    // delivery of an already-processed event is acked without reprocessing;
+    // FAILED/RECEIVED rows are reprocessed (provider retry = replay).
+    const durableEventId =
+      eventId ||
+      (message.id
+        ? `${eventType || 'sms'}:${String(message.id)}`
+        : undefined);
+    let durableEvent: any = null;
+    try {
+      durableEvent = await recordDbWebhookEvent({
+        provider: 'telnyx_sms',
+        eventType: eventType || 'unknown',
+        externalEventId: durableEventId,
+        payloadReference: { path: req.path, payload },
+        processingStatus: 'RECEIVED',
+      });
+    } catch (persistErr: any) {
+      console.error('[SMS Webhook] durable persist failed:', persistErr?.message);
+      return res.status(500).json({ success: false, error: 'Webhook persistence failed; retry' });
+    }
+    if (
+      durableEvent?.duplicate &&
+      ['PROCESSED', 'UNMATCHED_LEAD', 'IGNORED'].includes(
+        String(durableEvent.processingStatus || '').toUpperCase()
+      )
+    ) {
+      return res.status(200).json({ success: true, received: true, duplicate: true });
+    }
+
     const direction = String(message.direction || '').toLowerCase();
     const receivedAt =
       message.received_at ||
@@ -562,20 +611,8 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
             await runFollowUp();
           } catch {}
           try {
-            await recordDbWebhookEvent({
-              provider: 'telnyx_sms',
-              eventType: eventType || 'message.received',
-              externalEventId: eventId || messageId,
-              payloadReference: {
-                path: req.path,
-                direction: 'inbound',
-                from: senderPhone,
-                to: destinationPhone,
-                messageId,
-                mediaCount: mediaUrls.length,
-                matchedLeadId: persistedSms?.leadId ?? null,
-                smsId: persistedSms?.id ?? null,
-              },
+            await updateDbWebhookEventStatus({
+              externalEventId: durableEventId,
               processingStatus: persistedSms?.leadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
             });
           } catch {}
@@ -624,18 +661,8 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
             } catch {}
           }
           try {
-            await recordDbWebhookEvent({
-              provider: 'telnyx_sms',
-              eventType: eventType || 'message.status',
-              externalEventId: eventId || messageId,
-              payloadReference: {
-                path: req.path,
-                direction: 'outbound',
-                to: recipientPhone,
-                messageId,
-                providerStatus,
-                ...(errorCode ? { errorCode } : {}),
-              },
+            await updateDbWebhookEventStatus({
+              externalEventId: durableEventId,
               processingStatus: 'PROCESSED',
             });
           } catch {}
@@ -652,6 +679,16 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
     });
   } catch (error: any) {
     console.error('[SMS Webhook] Error processing:', error);
+    const failedEventId = String(
+      (req.body as any)?.data?.id || (req.body as any)?.id || ''
+    );
+    if (failedEventId) {
+      await updateDbWebhookEventStatus({
+        externalEventId: failedEventId,
+        processingStatus: 'FAILED',
+        lastError: String(error?.message || error),
+      }).catch(() => null);
+    }
     return res.status(500).json({ success: false, error: 'Failed to process SMS webhook' });
   }
 }
@@ -1313,6 +1350,13 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         });
         if (!gate.allowed) {
           const msg = gate.reason || 'Recipient has not consented to SMS.';
+          await recordAudit(getAuditStore(), {
+            organizationId: dbUser.organizationId,
+            ...auditActorFromRequest(req),
+            action: 'sms.send', resourceType: 'lead',
+            resourceId: String(publicLeadRef), outcome: 'denied',
+            reason: `${gate.code || 'CONSENT_REQUIRED'}: ${msg}`,
+          });
           const httpStatus = gate.code === 'OPTED_OUT' ? 409 : 403;
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'FAILED',
@@ -1332,6 +1376,61 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
               batchId: batchId || undefined,
             },
           };
+        }
+
+        // Sprint 2 MCA-014/013: sender registry + compliance gate v2,
+        // layered after the Sprint 1 consent gate (unchanged, fail-closed).
+        const senderGate = await checkSenderAllowed({
+          organizationId: dbUser.organizationId,
+          fromNumber: usedFromNumber,
+          channel: 'sms',
+        });
+        if (!senderGate.allowed) {
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'FAILED', httpStatus: 403,
+            errorCode: senderGate.code, errorMessage: senderGate.reason,
+          });
+          await recordAudit(getAuditStore(), {
+            organizationId: dbUser.organizationId,
+            ...auditActorFromRequest(req),
+            action: 'sms.send', resourceType: 'lead',
+            resourceId: String(publicLeadRef), outcome: 'denied',
+            reason: `${senderGate.code}: ${senderGate.reason}`,
+          });
+          return { httpStatus: 403, body: { success: false, status: 'FAILED',
+            error: senderGate.reason, code: senderGate.code, httpStatus: 403,
+            batchId: batchId || undefined } };
+        }
+        if (complianceGateEnforced()) {
+          const counts = await getContactFrequencyCounts({
+            organizationId: dbUser.organizationId, phoneE164, channel: 'sms',
+          });
+          const compliance = checkComplianceGate({
+            channel: 'sms',
+            now: new Date(),
+            leadTimezone: timezoneForLead(targetLead || {}),
+            ...counts,
+            isAiGenerated: Boolean((req.body || {}).aiGenerated),
+            aiDisclosureIncluded: Boolean((req.body || {}).aiDisclosureIncluded),
+            transactional: Boolean((req.body || {}).transactional) ||
+              String(smsType || '').toLowerCase() === 'reply',
+          });
+          if (!compliance.allowed) {
+            await finalizeDbSmsSendAttempt(attemptId, {
+              status: 'FAILED', httpStatus: 403,
+              errorCode: compliance.code, errorMessage: compliance.reason,
+            });
+            await recordAudit(getAuditStore(), {
+              organizationId: dbUser.organizationId,
+              ...auditActorFromRequest(req),
+              action: 'sms.send', resourceType: 'lead',
+              resourceId: String(publicLeadRef), outcome: 'denied',
+              reason: `${compliance.code}: ${compliance.reason}`,
+            });
+            return { httpStatus: 403, body: { success: false, status: 'FAILED',
+              error: compliance.reason, code: compliance.code, httpStatus: 403,
+              batchId: batchId || undefined } };
+          }
         }
 
         const guard = await checkOutboundRecipientGuard({
@@ -1433,6 +1532,13 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             leadId: targetLead?.id ?? null,
           });
 
+          await recordAudit(getAuditStore(), {
+            organizationId: dbUser.organizationId,
+            ...auditActorFromRequest(req),
+            action: 'sms.send', resourceType: 'lead',
+            resourceId: String(publicLeadRef), outcome: 'success',
+            newData: { providerMessageId: providerMessageId || null, from: usedFromNumber },
+          });
           if (resolvedLeadIdentifier !== null) {
             contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
               channel: 'SMS',
@@ -1545,6 +1651,47 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 // Server-side SMS Dispatch Endpoint (Phase 2C & Phase 5C)
 // Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
 app.post('/api/sms/send', requireActiveUser, executeOutboundSmsDispatch);
+
+// Sprint 2 (MCA-010/014/018/019/020): durable queue, sender registry,
+// audit log, webhook replay. SMS jobs dispatch through the exact same
+// gated path as interactive sends (consent + sender + compliance).
+app.use('/api', createSprint2Router({
+  dispatchSmsJob: async (job) => {
+    const payload: any = job.payload || {};
+    const actor = payload._actor || {};
+    let httpStatus = 500;
+    let body: any = { success: false, error: 'No response from dispatch' };
+    const fakeReq: any = {
+      body: {
+        to: payload.to,
+        leadId: payload.leadId ?? job.leadId,
+        content: payload.content,
+        batchId: job.campaignId || undefined,
+        from: payload.from,
+        idempotencyKey: payload.idempotencyKey || job.idempotencyKey,
+        smsType: payload.smsType,
+        transactional: payload.transactional,
+        aiGenerated: payload.aiGenerated,
+        aiDisclosureIncluded: payload.aiDisclosureIncluded,
+      },
+      dbUser: {
+        id: actor.id ?? job.createdByUserId,
+        email: actor.email || null,
+        role: actor.role || 'Admin',
+        organizationId: job.organizationId,
+      },
+      headers: {},
+      ip: 'job-queue',
+    };
+    const fakeRes: any = {
+      setHeader: () => fakeRes,
+      status: (code: number) => { httpStatus = code; return fakeRes; },
+      json: (payloadBody: any) => { body = payloadBody; return fakeRes; },
+    };
+    await executeOutboundSmsDispatch(fakeReq, fakeRes);
+    return { httpStatus, body };
+  },
+}));
 
 // Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
 // Recording consent is an explicit operator action with source/date; the
@@ -4902,6 +5049,77 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
   }
 
+  // Sprint 2 MCA-013: compliance gate v2 for voice (quiet hours/caps/AI
+  // disclosure), after consent. AI calls always disclose AI involvement.
+  if (complianceGateEnforced()) {
+    const leadForTz = await getDbLeadById(body.serialNo || body.leadId).catch(() => null);
+    const phoneE164 = normalizePhoneToE164(String(body.leadPhone)) || String(body.leadPhone);
+    const counts = await getContactFrequencyCounts({
+      organizationId: dbUser.organizationId, phoneE164, channel: 'voice',
+    });
+    const compliance = checkComplianceGate({
+      channel: 'voice', now: new Date(),
+      leadTimezone: timezoneForLead(leadForTz || {}), ...counts,
+      isAiGenerated: true,
+      aiDisclosureIncluded: body.aiDisclosureIncluded !== false,
+      recordingPlanned: Boolean(body.recordingPlanned),
+      recordingDisclosureIncluded: Boolean(body.recordingDisclosureIncluded),
+    });
+    if (!compliance.allowed) {
+      await recordAudit(getAuditStore(), {
+        organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
+        action: 'ai_call.start', resourceType: 'lead', resourceId: leadRef,
+        outcome: 'denied', reason: `${compliance.code}: ${compliance.reason}`,
+      });
+      return res.status(403).json({ error: compliance.reason, code: compliance.code });
+    }
+  }
+
+  // Sprint 2 MCA-017: DB-backed attempt reservation BEFORE dialling.
+  // Survives serverless instance churn; the in-memory guard below remains
+  // as a same-instance fast path.
+  const dialPhoneE164 = normalizePhoneToE164(String(body.leadPhone)) || String(body.leadPhone);
+  let attemptId: number | null = null;
+  try {
+    const blocking = await findBlockingAiCallAttempt({
+      organizationId: dbUser.organizationId, phoneE164: dialPhoneE164,
+      windowMs: AI_CALL_GUARD_TTL_MS,
+    });
+    if (blocking && blocking.idempotencyKey !== idempotencyKey) {
+      return res.status(409).json({
+        error: 'An AI call for this number is already in progress or its outcome is unconfirmed.',
+        code: 'AI_CALL_ALREADY_IN_PROGRESS',
+        callControlId: blocking.providerCallId || null,
+      });
+    }
+    const reservation = await reserveAiCallAttempt({
+      organizationId: dbUser.organizationId,
+      phoneE164: dialPhoneE164,
+      idempotencyKey,
+      createdByUserId: dbUser.id,
+    });
+    attemptId = reservation.attempt.id;
+    if (reservation.duplicate) {
+      if (reservation.attempt.providerCallId) {
+        return res.json({ success: true, callControlId: reservation.attempt.providerCallId, duplicate: true });
+      }
+      return res.status(409).json({
+        error: 'This AI call attempt already exists; not dialling again.',
+        code: 'AI_CALL_ALREADY_IN_PROGRESS', callControlId: null,
+      });
+    }
+  } catch (reserveErr: any) {
+    // Reservation store unavailable (e.g. migration 0010 not applied yet):
+    // fail closed in production, in-memory guard still applies in dev.
+    if (process.env.NODE_ENV === 'production') {
+      return res.status(503).json({
+        error: 'AI call attempt reservation unavailable; not dialling.',
+        code: 'AI_CALL_RESERVATION_UNAVAILABLE',
+      });
+    }
+    console.warn('[ai-calls] attempt reservation unavailable (dev):', reserveErr?.message);
+  }
+
   const now = Date.now();
   pruneAiCallGuards(now);
   const guardKey = aiCallGuardKey(dbUser.organizationId, leadRef);
@@ -4932,11 +5150,22 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
       entry.state = 'active';
       entry.callControlId = String(data.callControlId || data.call_control_id);
       entry.result = { http: 200, body: { success: true, callControlId: entry.callControlId } };
+      if (attemptId) await updateAiCallAttempt(dbUser.organizationId, attemptId, {
+        status: 'IN_PROGRESS', providerCallId: entry.callControlId,
+      }).catch(() => null);
+      await recordAudit(getAuditStore(), {
+        organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
+        action: 'ai_call.start', resourceType: 'lead', resourceId: leadRef,
+        outcome: 'success', newData: { callControlId: entry.callControlId },
+      });
       return res.json(entry.result.body);
     }
     if (r.status >= 400 && r.status < 500) {
       // Backend explicitly rejected the dial: no call was placed, guard can clear.
       aiCallGuards.delete(guardKey);
+      if (attemptId) await updateAiCallAttempt(dbUser.organizationId, attemptId, {
+        status: 'FAILED', lastError: data.error || data.message || `HTTP ${r.status}`,
+      }).catch(() => null);
       return res.status(502).json({
         error: data.error || data.message || `AI calling backend rejected the call (${r.status})`,
         code: 'AI_CALL_REJECTED',
@@ -4944,6 +5173,9 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     }
     // 5xx or 2xx without a callControlId: the call may have been placed.
     entry.state = 'ambiguous';
+    if (attemptId) await updateAiCallAttempt(dbUser.organizationId, attemptId, {
+      status: 'UNKNOWN', lastError: `Backend HTTP ${r.status} without callControlId`,
+    }).catch(() => null);
     entry.result = {
       http: 502,
       body: {
@@ -4955,6 +5187,9 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
   } catch (err: any) {
     // Network error / timeout: the request may have reached the backend.
     entry.state = 'ambiguous';
+    if (attemptId) await updateAiCallAttempt(dbUser.organizationId, attemptId, {
+      status: 'UNKNOWN', lastError: String(err?.message || err),
+    }).catch(() => null);
     entry.result = {
       http: 502,
       body: {
@@ -4966,7 +5201,17 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
   }
 });
 
+async function aiCallOwnershipAllowed(req: AuthRequest, cid: string): Promise<boolean> {
+  const attempt = await findAiCallAttemptByProviderId(cid).catch(() => null);
+  if (attempt) return attempt.organizationId === req.dbUser!.organizationId;
+  // No reservation record: legacy call. Fail closed in production.
+  return process.env.NODE_ENV !== 'production';
+}
+
 app.get('/api/ai-calls/:cid/status', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  if (!(await aiCallOwnershipAllowed(req, String(req.params.cid)))) {
+    return res.status(404).json({ error: 'AI call not found', code: 'AI_CALL_NOT_FOUND' });
+  }
   if (!resolveAiBackendBase()) {
     return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
   }
@@ -4976,6 +5221,9 @@ app.get('/api/ai-calls/:cid/status', requireActiveUser, async (req: AuthRequest,
     const status = String(data.status || '').toLowerCase();
     if (AI_CALL_ENDED_STATUSES.has(status) || data.ended === true) {
       clearAiCallGuardByControlId(req.params.cid);
+      await resolveAiCallAttemptsByProviderId(
+        req.dbUser!.organizationId, String(req.params.cid), 'COMPLETED'
+      ).catch(() => null);
     }
     return res.status(r.ok ? 200 : r.status).json(data);
   } catch (err: any) {
@@ -4984,6 +5232,9 @@ app.get('/api/ai-calls/:cid/status', requireActiveUser, async (req: AuthRequest,
 });
 
 app.post('/api/ai-calls/:cid/hangup', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  if (!(await aiCallOwnershipAllowed(req, String(req.params.cid)))) {
+    return res.status(404).json({ error: 'AI call not found', code: 'AI_CALL_NOT_FOUND' });
+  }
   if (!resolveAiBackendBase()) {
     return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
   }
@@ -4993,7 +5244,18 @@ app.post('/api/ai-calls/:cid/hangup', requireActiveUser, async (req: AuthRequest
       body: JSON.stringify({ callControlId: req.params.cid }),
     }, 10000);
     const data: any = await r.json().catch(() => ({}));
-    if (r.ok) clearAiCallGuardByControlId(req.params.cid);
+    if (r.ok) {
+      clearAiCallGuardByControlId(req.params.cid);
+      await resolveAiCallAttemptsByProviderId(
+        req.dbUser!.organizationId, String(req.params.cid), 'HUNG_UP'
+      ).catch(() => null);
+    }
+    await recordAudit(getAuditStore(), {
+      organizationId: req.dbUser!.organizationId, ...auditActorFromRequest(req),
+      action: 'ai_call.hangup', resourceType: 'call', resourceId: String(req.params.cid),
+      outcome: r.ok ? 'success' : 'error',
+      reason: r.ok ? null : `Backend HTTP ${r.status}`,
+    });
     return res.status(r.ok ? 200 : r.status).json(data);
   } catch (err: any) {
     return res.status(502).json({ error: `AI call hangup failed: ${err?.message || err}`, code: 'AI_BACKEND_UNREACHABLE' });

@@ -384,17 +384,18 @@ test('4. Timeout (AbortError) and 5xx finalize sms_send_attempts as UNKNOWN with
         idempotencyKey: 'idem_502_1',
       }),
     });
-    assert.equal(err502Res.status, 502);
+    // MCA-019: the UNKNOWN outcome blocks any resend (new key included)
+    // until provider reconciliation resolves it — no duplicate risk.
+    assert.equal(err502Res.status, 409);
     const err502Json = await err502Res.json();
-    assert.equal(err502Json.status, 'UNKNOWN');
-    assert.equal(fetchCalls, 2, '5xx must not retry or fall back');
+    assert.equal(err502Json.code, 'UNKNOWN_OUTCOME_PENDING');
+    assert.equal(fetchCalls, 1, 'UNKNOWN outcome must not be blindly resent');
 
     const allMsgs = await getDbAllSmsMessages({});
     assert.equal(allMsgs.length, 0);
 
     const attempts = await getDbSmsSendAttempts({ batchId: 'batch_unknown' });
-    assert.equal(attempts.length, 2);
-    assert.ok(attempts.every((a: any) => a.status === 'UNKNOWN'));
+    assert.equal(attempts.filter((a: any) => a.status === 'UNKNOWN').length, 1);
   } finally {
     globalThis.fetch = originalFetch;
     if (prevApiKey === undefined) delete process.env.TELNYX_API_KEY;
@@ -405,7 +406,7 @@ test('4. Timeout (AbortError) and 5xx finalize sms_send_attempts as UNKNOWN with
   }
 });
 
-test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend when only FAILED/TIMEOUT outbound exists (and reconcile ignores FAILED/TIMEOUT)', async () => {
+test('5. Confirm Contact blocks repeat after SENT/DELIVERED; UNKNOWN/TIMEOUT blocks resend until reconciled (MCA-019)', async () => {
   __resetInMemorySmsTestState();
   await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
@@ -457,7 +458,7 @@ test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend w
 
   const { server, baseUrl } = await startTestServer();
   try {
-    // First Confirm Contact succeeds because only FAILED/TIMEOUT rows exist
+    // MCA-019: TIMEOUT/UNKNOWN outcome blocks resend until reconciled
     const firstRes = await fetch(`${baseUrl}/api/sms/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
@@ -469,10 +470,11 @@ test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend w
         idempotencyKey: 'confirm_retry_1',
       }),
     });
-    assert.equal(firstRes.status, 200);
-    assert.equal(telnyxCalls, 1);
+    assert.equal(firstRes.status, 409);
+    assert.equal((await firstRes.json()).code, 'UNKNOWN_OUTCOME_PENDING');
+    assert.equal(telnyxCalls, 0);
 
-    // Second Confirm Contact with new key is blocked with 409 ALREADY_CONTACTED and 0 Telnyx calls
+    // Second Confirm Contact with new key is also blocked, 0 Telnyx calls
     const secondRes = await fetch(`${baseUrl}/api/sms/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...auth.authHeaders },
@@ -486,8 +488,8 @@ test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend w
     });
     assert.equal(secondRes.status, 409);
     const secondJson = await secondRes.json();
-    assert.equal(secondJson.code, 'ALREADY_CONTACTED');
-    assert.equal(telnyxCalls, 1);
+    assert.equal(secondJson.code, 'UNKNOWN_OUTCOME_PENDING');
+    assert.equal(telnyxCalls, 0);
   } finally {
     globalThis.fetch = originalFetch;
     if (prevApiKey === undefined) delete process.env.TELNYX_API_KEY;

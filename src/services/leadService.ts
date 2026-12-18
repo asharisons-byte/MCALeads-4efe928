@@ -274,6 +274,37 @@ export async function getLeads(): Promise<Lead[]> {
   }
 }
 
+// MCA-026: server-side paginated/filtered leads fetch.
+export async function getLeadsPage(options: {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+  status?: string;
+  niche?: string;
+  city?: string;
+} = {}): Promise<{ leads: Lead[]; total: number; page: number; pageSize: number; totalPages: number }> {
+  const token = await getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const params = new URLSearchParams();
+  params.set('page', String(options.page ?? 1));
+  params.set('pageSize', String(options.pageSize ?? 100));
+  if (options.search) params.set('search', options.search);
+  if (options.status) params.set('status', options.status);
+  if (options.niche) params.set('niche', options.niche);
+  if (options.city) params.set('city', options.city);
+  const res = await fetch(`/api/leads?${params.toString()}`, { headers });
+  if (!res.ok) throw new Error(`Failed to load leads page (HTTP ${res.status})`);
+  const data = await res.json();
+  return {
+    leads: Array.isArray(data.leads) ? data.leads.map((l: any) => mapDbLeadToModel(l)) : [],
+    total: Number(data.total || 0),
+    page: Number(data.page || 1),
+    pageSize: Number(data.pageSize || options.pageSize || 100),
+    totalPages: Number(data.totalPages || 1),
+  };
+}
+
 // Save leads to Neon database (bulk operation)
 export async function saveLeads(leads: Lead[]): Promise<void> {
   try {

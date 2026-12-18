@@ -369,3 +369,48 @@ export async function sendTelnyxSms(params: SendTelnyxSmsParams): Promise<SendTe
     errorDetail: detail,
   };
 }
+
+/**
+ * MCA-019: provider status lookup for UNKNOWN outcomes. Telnyx
+ * GET /v2/messages/{id} returns the message with per-recipient status.
+ * Returns 'sent' | 'failed' | 'unknown' — 'unknown' (including 404 after
+ * a timeout, network error, or unrecognised status) never authorises a
+ * blind resend; the attempt stays UNKNOWN for operator resolution.
+ */
+export async function lookupTelnyxMessageStatus(params: {
+  apiKey: string;
+  providerMessageId: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ outcome: 'sent' | 'failed' | 'unknown'; providerStatus: string | null; httpStatus: number }> {
+  const fetchFn = params.fetchImpl || fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 10_000);
+  try {
+    const res = await fetchFn(
+      `https://api.telnyx.com/v2/messages/${encodeURIComponent(params.providerMessageId)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${params.apiKey}` },
+        signal: controller.signal,
+      }
+    );
+    const parsed = await safeParseTelnyxJson(res);
+    const recipients = parsed.json?.data?.to;
+    const status = Array.isArray(recipients) && recipients[0]?.status
+      ? String(recipients[0].status).toLowerCase()
+      : null;
+    if (!res.ok || !status) return { outcome: 'unknown', providerStatus: status, httpStatus: res.status };
+    if (['sent', 'delivered', 'queued', 'sending'].includes(status)) {
+      return { outcome: 'sent', providerStatus: status, httpStatus: res.status };
+    }
+    if (['failed', 'delivery_failed', 'undelivered'].includes(status)) {
+      return { outcome: 'failed', providerStatus: status, httpStatus: res.status };
+    }
+    return { outcome: 'unknown', providerStatus: status, httpStatus: res.status };
+  } catch {
+    return { outcome: 'unknown', providerStatus: null, httpStatus: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -6,6 +6,7 @@ import {
   getDbLeadById,
   markDbLeadContacted,
   recordDbWebhookEvent,
+  updateDbWebhookEventStatus,
 } from '../db/repository.js';
 import { getAuthoritativeFromNumber } from '../config/telnyxConfig.js';
 import { runWithServiceContext } from '../db/rls.js';
@@ -432,10 +433,16 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       to: toPhone || null,
       matchedLeadId: numericLeadId,
     },
-    processingStatus: numericLeadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
-  }).catch(() => null);
+    processingStatus: 'RECEIVED',
+  });
+  const durableVoiceEventId = eventId || `${eventType}_${callControlId}`;
 
-  if (eventRecord?.duplicate) {
+  if (
+    eventRecord?.duplicate &&
+    ['PROCESSED', 'UNMATCHED_LEAD', 'IGNORED'].includes(
+      String(eventRecord.processingStatus || '').toUpperCase()
+    )
+  ) {
     return {
       statusCode: 200,
       body: {
@@ -556,6 +563,11 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       }
     }
   }
+
+  await updateDbWebhookEventStatus({
+    externalEventId: durableVoiceEventId,
+    processingStatus: numericLeadId ? 'PROCESSED' : 'UNMATCHED_LEAD',
+  }).catch(() => null);
 
   return {
     statusCode: 200,
