@@ -665,7 +665,7 @@ export const TelephonyService = {
     const gaps = lead.marketing_gaps || [];
 
     return {
-      lead_context: `${lead.business_name} is an established ${niche} company in ${city} (Lead Score: ${lead.lead_score || 80}/100, Est Retainer: $${lead.estimated_retainer || 2400}/mo).`,
+      lead_context: `${lead.business_name} is a ${niche} company in ${city} (Lead Score: ${lead.lead_score ?? 'Not recorded'}${lead.lead_score != null ? '/100' : ''}, Est Retainer: ${lead.estimated_retainer ? `$${Number(lead.estimated_retainer).toLocaleString()}/mo` : 'Not recorded'}).`,
       talking_points: [
         `Acknowledge their strong reputation in ${city} (${lead.gmb_rating ? lead.gmb_rating + ' stars' : 'local presence'}).`,
         `Highlight primary marketing gap: ${gaps[0] || 'untapped Google map pack rankings'}.`,

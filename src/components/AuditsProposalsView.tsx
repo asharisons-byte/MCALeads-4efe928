@@ -101,7 +101,7 @@ export const AuditsProposalsView: React.FC<AuditsProposalsViewProps> = ({
     setAudits(loadedAudits);
     setProposals(loadedProposals);
     setClients(loadedClients);
-    setMetrics(calculateProposalAnalytics());
+    setMetrics(calculateProposalAnalytics(leads));
     if (onRefreshLeads) onRefreshLeads();
   };
 

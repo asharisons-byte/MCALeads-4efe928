@@ -24,6 +24,7 @@ import { Lead, ActivityEvent } from '../types';
 import { DashboardActivityChart } from './DashboardActivityChart';
 import { ExecutiveTelemetryGrid } from './command-center/ExecutiveTelemetryGrid';
 import { getClients } from '../services/conversionService';
+import { computeRevenueMetrics } from '../services/metricDefinitions';
 
 interface DashboardProps {
   leads: Lead[];
@@ -49,13 +50,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const totalLeads = (leads || []).length;
   const hotTargets = (leads || []).filter((l) => l.is_hot_target).length;
   const avgScore = totalLeads > 0 ? Math.round((leads || []).reduce((acc, l) => acc + (l.lead_score || 0), 0) / totalLeads) : 0;
-  const potentialMRR = (leads || []).reduce((acc, l) => acc + (l.estimated_retainer || 0), 0);
-
-  // Pipeline MRR: retainers in active pipeline stages
-  const activePipelineStages = ['Contacted', 'Audit Sent', 'Proposal Sent', 'Won', 'Retainer'];
-  const pipelineMRR = (leads || [])
-    .filter((l) => activePipelineStages.includes(l.pipeline_stage))
-    .reduce((acc, l) => acc + (l.estimated_retainer || 0), 0);
+  // Single metric definitions (MCA-023) — same numbers as Command Center.
+  const revenue = computeRevenueMetrics(leads || []);
+  const potentialMRR = revenue.potentialValue;
+  const pipelineMRR = revenue.pipelineMrr;
 
   // GMB / Web Gaps: leads with missing website or slow server or thin GMB
   const gmbWebGaps = (leads || []).filter(
@@ -152,85 +150,40 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </button>
         </div>
 
+        {priorityLeads.length === 0 ? (
+          <div className="p-6 rounded-xl border border-dashed border-slate-700 text-center text-xs text-slate-400">
+            No leads yet — recommendations will be generated from your real CRM records once leads exist.
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
-          {/* Recommendation 1: West Coast Plumbing */}
-          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/60 hover:border-indigo-500/40 transition-all space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
-                Top Retainer Target
-              </span>
-              <span className="text-xs font-mono font-bold text-emerald-400">$2,400/mo</span>
-            </div>
-            <div className="text-xs font-bold text-white">West Coast Plumbing &amp; Rooter</div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              "Prioritize West Coast Plumbing &amp; Rooter because it has a 92 score, strong reviews (215 reviews, 4.9 rating), and significant website performance gaps (PageSpeed 28/100)."
-            </p>
-            <div className="pt-2 flex items-center justify-between text-[11px]">
-              <span className="text-slate-400">Website SEO &amp; Technical</span>
-              {leads.find((l) => l.lead_id === 'MCA-002') && (
+          {priorityLeads.map((lead) => (
+            <div key={lead.lead_id} className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/60 hover:border-indigo-500/40 transition-all space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                  Score {lead.lead_score}/100
+                </span>
+                <span className="text-xs font-mono font-bold text-emerald-400">
+                  ${(lead.estimated_retainer || 0).toLocaleString()}/mo est.
+                </span>
+              </div>
+              <div className="text-xs font-bold text-white">{lead.business_name}</div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {lead.opportunity_angle || lead.recommended_service || 'Review this lead for the next best action.'}
+              </p>
+              <div className="pt-2 flex items-center justify-between text-[11px]">
+                <span className="text-slate-400">{lead.recommended_service || lead.pipeline_stage}</span>
                 <button
-                  onClick={() => onSelectLead(leads.find((l) => l.lead_id === 'MCA-002')!)}
+                  onClick={() => onSelectLead(lead)}
                   className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-0.5"
                 >
                   <span>Review Lead</span>
                   <ChevronRight className="w-3 h-3" />
                 </button>
-              )}
+              </div>
             </div>
-          </div>
-
-          {/* Recommendation 2: Crown Plumbing */}
-          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/60 hover:border-indigo-500/40 transition-all space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-purple-400">
-                Immediate Conversion
-              </span>
-              <span className="text-xs font-mono font-bold text-emerald-400">$1,800/mo</span>
-            </div>
-            <div className="text-xs font-bold text-white">Crown Plumbing PDX</div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              "Crown Plumbing PDX has no website and represents a strong website-development opportunity with 18 established 5-star Google reviews."
-            </p>
-            <div className="pt-2 flex items-center justify-between text-[11px]">
-              <span className="text-slate-400">Web Dev + Voice Search</span>
-              {leads.find((l) => l.lead_id === 'MCA-001') && (
-                <button
-                  onClick={() => onSelectLead(leads.find((l) => l.lead_id === 'MCA-001')!)}
-                  className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-0.5"
-                >
-                  <span>Review Lead</span>
-                  <ChevronRight className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Recommendation 3: Pilot Plumbing */}
-          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/60 hover:border-indigo-500/40 transition-all space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">
-                Reputation Growth
-              </span>
-              <span className="text-xs font-mono font-bold text-emerald-400">$1,800/mo</span>
-            </div>
-            <div className="text-xs font-bold text-white">Pilot Plumbing and Drain</div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              "Pilot Plumbing and Drain has only 4 reviews and may be a strong reputation-management opportunity to complement their 87/100 website speed."
-            </p>
-            <div className="pt-2 flex items-center justify-between text-[11px]">
-              <span className="text-slate-400">Review Booster</span>
-              {leads.find((l) => l.lead_id === 'MCA-003') && (
-                <button
-                  onClick={() => onSelectLead(leads.find((l) => l.lead_id === 'MCA-003')!)}
-                  className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-0.5"
-                >
-                  <span>Review Lead</span>
-                  <ChevronRight className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          </div>
+          ))}
         </div>
+        )}
       </div>
 
       {/* Two-Column Section: Today's Priority Leads & Pipeline Overview */}

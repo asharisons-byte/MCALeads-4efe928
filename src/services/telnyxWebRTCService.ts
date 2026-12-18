@@ -3,7 +3,6 @@ import {
   getAuthoritativeFromNumber,
   getAuthoritativeConnectionId,
   getAuthoritativeSipUsername,
-  TELNYX_CONSTANTS,
 } from '../config/telnyxConfig';
 import { getAuthHeaders } from '../lib/authHeaders';
 
@@ -483,7 +482,7 @@ export const TelnyxWebRTCService = {
     }
 
     if (!/^\+[1-9]\d{6,14}$/.test(normalizedDest)) {
-      const err = `Invalid destination number "${destinationNumber}". Expected valid E.164 format (e.g. ${TELNYX_CONSTANTS.FROM_NUMBER}).`;
+      const err = `Invalid destination number "${destinationNumber}". Expected valid E.164 format (e.g. +12125550123).`;
       console.error('[MCA-TELNYX] ' + err);
       this.diagnosticCallback?.({
         stage: 'call:failed',
@@ -495,7 +494,7 @@ export const TelnyxWebRTCService = {
 
     // Sanitize and normalize caller number
     const defaultCaller = getAuthoritativeFromNumber();
-    const rawCaller = (callerNumber || this.cachedCallerNumber || defaultCaller)
+    const rawCaller = (callerNumber || this.cachedCallerNumber || defaultCaller || '')
       .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E]/g, '')
       .trim();
     const callerDigits = rawCaller.replace(/\D/g, '');

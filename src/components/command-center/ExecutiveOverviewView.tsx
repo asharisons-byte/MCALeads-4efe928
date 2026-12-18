@@ -65,7 +65,7 @@ export const ExecutiveOverviewView: React.FC<ExecutiveOverviewViewProps> = ({
       .filter((l) => l.is_hot_target && l.pipeline_stage !== 'Archived')
       .sort((a, b) => (b.lead_score || 0) - (a.lead_score || 0));
     const active = clients.filter((c) => c.status === 'Active' || c.status === 'Onboarding');
-    const mrr = clients.reduce((s, c) => s + (c.actual_mrr || 0), 0);
+    const mrr = clients.filter((c) => c.status !== 'Churned').reduce((s, c) => s + (c.actual_mrr || 0), 0);
     const atRisk = clients.filter((c) => c.status === 'At Risk');
     const renewals = clients
       .map((c) => ({ c, days: daysUntilRenewal(c) }))

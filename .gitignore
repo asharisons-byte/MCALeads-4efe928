@@ -16,9 +16,12 @@ node_modules/
 .env
 .env.local
 .env.*
+!.env.example
 firebase-applet-config.json
 
 # Editors
 .vscode/
 .idea/
 ```
+# Server bundle (never public)
+dist-server/

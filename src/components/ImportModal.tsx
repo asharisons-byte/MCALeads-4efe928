@@ -1212,7 +1212,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-400">
-                  <span>Estimated Total Pipeline MRR:</span>
+                  <span>Estimated Potential MRR (imported rows):</span>
                   <span className="font-bold text-emerald-400">
                     $
                     {importedLeads

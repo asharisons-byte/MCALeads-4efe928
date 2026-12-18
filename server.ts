@@ -17,6 +17,10 @@ import {
   ActiveDbUser,
 } from './src/middleware/auth.js';
 import { requireTelnyxWebhookSignature } from './src/utils/telnyxWebhookAuth.js';
+import { securityHeaders, routeRateLimits } from './src/middleware/security.js';
+import { getDatabaseDetails } from './src/db/index.js';
+import { runWithServiceContext } from './src/db/rls.js';
+import { getFirebaseProjectId } from './src/middleware/auth.js';
 import { handleTelnyxVoiceWebhook } from './src/services/telnyxVoiceWebhook.js';
 import {
   initDatabaseDefaults,
@@ -30,6 +34,9 @@ import {
   finalizeDbSmsSendAttempt,
   getDbSmsSendAttemptById,
   isPhoneInSmsOptOuts,
+  checkOutboundConsentGate,
+  recordContactConsent,
+  getContactConsentStatus,
   checkOutboundRecipientGuard,
   withSmsRecipientLock,
   normalizePhoneToE164,
@@ -49,7 +56,6 @@ import {
   getAuthoritativeVoiceApiAppId,
   getAuthoritativeWebRtcToken,
   getAuthoritativeOutboundVoiceProfile,
-  TELNYX_CONSTANTS,
 } from './src/config/telnyxConfig.js';
 import {
   sendTelnyxSms,
@@ -194,6 +200,24 @@ async function generateAiContent(
 
 export const app = express();
 const PORT = 3000;
+app.disable('x-powered-by');
+// Behind Vercel's proxy: req.ip must reflect the client for rate limiting.
+app.set('trust proxy', 1);
+app.use(securityHeaders);
+app.use(routeRateLimits);
+// MCA-009: server bundle, sourcemaps and sample lead data are never public.
+app.use((req, res, next) => {
+  const p = (req.path || '').toLowerCase();
+  if (
+    p === '/server.mjs' ||
+    p.endsWith('.map') ||
+    p === '/repaired_leads.csv' ||
+    p.startsWith('/dist-server/')
+  ) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  return next();
+});
 
 app.use((req, res, next) => {
   const rawUrl = String(req.originalUrl || req.url || '');
@@ -302,10 +326,50 @@ function getGemini(): GoogleGenAI | null {
   return geminiClient;
 }
 
-// Health check endpoint
+// Health check endpoint (MCA-021: honest readiness, no secret values).
+// Liveness stays HTTP 200; `status: 'degraded'` + `degraded: true` when the
+// in-memory fallback is active or a core provider is unconfigured.
+// `?strict=1` returns 503 when degraded, for monitors that alert on status.
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
+  const dbDetails = getDatabaseDetails();
+  const databaseMode = dbDetails.configured ? 'postgres' : 'in-memory';
+  const providers = {
+    database: dbDetails.configured,
+    firebase: Boolean(getFirebaseProjectId()),
+    telnyx: Boolean(process.env.TELNYX_API_KEY?.trim()),
+    gemini: Boolean(
+      process.env.GEMINI_API_KEY?.trim() ||
+        process.env.GEMINI_API?.trim() ||
+        process.env.GEMINI_KEY?.trim() ||
+        process.env.GOOGLE_API_KEY?.trim() ||
+        process.env.GOOGLE_GENERATIVE_AI_KEY?.trim() ||
+        process.env.AI_STUDIO_API_KEY?.trim()
+    ),
+    sophiaAiBackend: Boolean(
+      process.env.AI_BACKEND_URL?.trim() || process.env.VITE_AI_BACKEND_URL?.trim()
+    ),
+  };
+  const degraded = databaseMode === 'in-memory' || !providers.firebase;
+  if (degraded) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'health_degraded',
+        databaseMode,
+        providers,
+      })
+    );
+  }
+  const strict = req.query.strict === '1' || req.query.strict === 'true';
+  res.status(degraded && strict ? 503 : 200).json({
+    status: degraded ? 'degraded' : 'ok',
+    degraded,
+    database: {
+      mode: databaseMode,
+      provider: dbDetails.provider,
+      configured: dbDetails.configured,
+    },
+    providers,
     timestamp: new Date().toISOString(),
   });
 });
@@ -363,6 +427,12 @@ function extractTelnyxErrorCode(message: any, dataObj?: any, payload?: any): str
 }
 
 async function handleTelnyxSmsWebhook(req: express.Request, res: express.Response) {
+  // Provider webhook: service RLS context (pre-routing bookkeeping;
+  // tenant rows org-stamped from matched lead, app filtering preserved).
+  return runWithServiceContext(() => handleTelnyxSmsWebhookInner(req, res));
+}
+
+async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Response) {
   try {
     let payload: any = req.body;
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -1232,28 +1302,33 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
       return await withSmsRecipientLock(phoneE164, async (): Promise<OutboundSmsDispatchResult> => {
         const timestamp = new Date().toISOString();
 
-        const optOutCheck = await isPhoneInSmsOptOuts(phoneE164, dbUser.organizationId);
-        const leadOptedOut =
-          Boolean(targetLead?.doNotContact) ||
-          targetLead?.rawPayload?.sms_opt_out === true ||
-          String(targetLead?.rawPayload?.sms_opt_out || '').toLowerCase() === 'true';
-
-        if (optOutCheck.optedOut || leadOptedOut) {
-          const msg = 'Recipient has opted out of SMS.';
+        // Compliance gate (batch 3): suppression wins, then consent
+        // registry / lead-record evidence / prior-inbound exemption.
+        // Unknown consent fails closed for marketing SMS.
+        const gate = await checkOutboundConsentGate({
+          phone: phoneE164,
+          organizationId: dbUser.organizationId,
+          channel: 'sms',
+          lead: targetLead,
+        });
+        if (!gate.allowed) {
+          const msg = gate.reason || 'Recipient has not consented to SMS.';
+          const httpStatus = gate.code === 'OPTED_OUT' ? 409 : 403;
           await finalizeDbSmsSendAttempt(attemptId, {
             status: 'FAILED',
-            httpStatus: 409,
-            errorCode: 'OPTED_OUT',
+            httpStatus,
+            errorCode: gate.code || 'CONSENT_REQUIRED',
             errorMessage: msg,
           });
           return {
-            httpStatus: 409,
+            httpStatus,
             body: {
               success: false,
               status: 'FAILED',
               error: msg,
-              code: 'OPTED_OUT',
-              httpStatus: 409,
+              code: gate.code || 'CONSENT_REQUIRED',
+              consentStatus: gate.consentStatus,
+              httpStatus,
               batchId: batchId || undefined,
             },
           };
@@ -1471,6 +1546,47 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 // Abstracts messaging provider (e.g. Telnyx) securely without exposing backend credentials to frontend
 app.post('/api/sms/send', requireActiveUser, executeOutboundSmsDispatch);
 
+// Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
+// Recording consent is an explicit operator action with source/date; the
+// send gate fails closed when no granted record exists.
+app.post('/api/consents', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  const dbUser = req.dbUser!;
+  const body = req.body || {};
+  const phone = String(body.phone || '').trim();
+  const source = String(body.source || '').trim();
+  if (!phone || !source) {
+    return res.status(400).json({ error: 'phone and source are required', code: 'CONSENT_BAD_REQUEST' });
+  }
+  const ok = await recordContactConsent({
+    phone,
+    organizationId: dbUser.organizationId,
+    leadId: body.leadId ? Number(body.leadId) : null,
+    channel: body.channel ? String(body.channel) : 'sms',
+    status: body.status === 'revoked' ? 'revoked' : 'granted',
+    source,
+    method: body.method ? String(body.method) : null,
+    scope: body.scope ? String(body.scope) : null,
+    proof: body.proof ? String(body.proof) : null,
+    capturedAt: body.capturedAt ? new Date(body.capturedAt) : undefined,
+    expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
+  });
+  if (!ok) return res.status(400).json({ error: 'Invalid phone number', code: 'CONSENT_BAD_PHONE' });
+  return res.json({ success: true });
+});
+
+app.get('/api/consents/status', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  const dbUser = req.dbUser!;
+  const phone = String(req.query.phone || '').trim();
+  if (!phone) return res.status(400).json({ error: 'phone is required' });
+  const status = await getContactConsentStatus(
+    phone,
+    dbUser.organizationId,
+    String(req.query.channel || 'sms')
+  );
+  return res.json({ success: true, ...status });
+});
+
+
 // =======================================================
 // PHASE 3A: SOPHIA DAILY BRIEFING & EXECUTIVE INSIGHTS
 // =======================================================
@@ -1577,7 +1693,7 @@ function generateDeterministicCallStrategy(lead: any): any {
   const rating = lead.gmb_rating ? `${lead.gmb_rating} stars (${lead.gmb_review_count || 0} reviews)` : 'Unlisted or No GMB';
   const gaps = (lead.marketing_gaps || lead.gaps || []).join(', ') || 'Low local search visibility';
   const service = lead.recommended_service || 'Google Business Profile & Website Optimization';
-  const retainer = Number(lead.estimated_retainer) || 2000;
+  const retainer = Number(lead.estimated_retainer) || 0;
 
   return {
     objective: `Introduce Sophia from Marketing Charm Agency and secure a 10-minute digital audit walk-through for ${businessName}.`,
@@ -1903,7 +2019,7 @@ LEAD FACTUAL DATA (Grounded truth — DO NOT INVENT MISSING FACTS):
 - Marketing Gaps Detected: ${gaps}
 - Lead Score: ${lead.lead_score || 70}/100
 - Recommended Service: ${lead.recommended_service || 'Local Search & Website Optimization'}
-- Estimated Retainer: $${lead.estimated_retainer || 2000}/mo
+- Estimated Retainer: ${lead.estimated_retainer ? `$${Number(lead.estimated_retainer).toLocaleString()}/mo` : 'Not recorded'}
 - Primary Opportunity Angle: ${lead.opportunity_angle || 'Local search visibility'}
 
 CRITICAL RULES:
@@ -1934,7 +2050,7 @@ CRITICAL RULES:
     "rating": "${lead.gmb_rating || ''}",
     "reviews": "${lead.gmb_review_count || ''}",
     "recommended_service": "${lead.recommended_service || 'Local Search'}",
-    "estimated_retainer": ${Number(lead.estimated_retainer) || 2000},
+    "estimated_retainer": ${Number(lead.estimated_retainer) || 0},
     "known_gaps": ${JSON.stringify(lead.marketing_gaps || [])}
   }
 }`;
@@ -2595,13 +2711,13 @@ When answering questions:
       });
     }
 
-    const totalLeads = leadsSummary?.total_leads || leadsSummary?.total || 202;
-    const hotCount = leadsSummary?.hot_targets || leadsSummary?.hot || 110;
-    const mrr = leadsSummary?.potential_mrr || leadsSummary?.pipelineMRR || 394200;
+    const totalLeads = Number(leadsSummary?.total_leads ?? leadsSummary?.total ?? 0) || 0;
+    const hotCount = Number(leadsSummary?.hot_targets ?? leadsSummary?.hot ?? 0) || 0;
+    const mrr = Number(leadsSummary?.potential_mrr ?? leadsSummary?.pipelineMRR ?? 0) || 0;
     const sampleLeads = leadsSummary?.top_leads || leadsSummary?.sampleLeads || [];
 
     const contextBlock = `CRM Context:
-Total Leads: ${totalLeads} Oregon CCB Contractors
+Total Leads: ${totalLeads}
 Hot Targets: ${hotCount}
 Potential Pipeline MRR: $${mrr.toLocaleString()}/month
 Top Ranked Leads: ${JSON.stringify(sampleLeads)}
@@ -2724,57 +2840,57 @@ function generateDeterministicAnalysis(lead: any) {
 function generateSophiaFallbackReply(message: string = '', leadsSummary: any, activeLead: any): string {
   const query = message.toLowerCase();
   const sampleLeads = leadsSummary?.sampleLeads || leadsSummary?.top_leads || [];
-  const totalLeads = leadsSummary?.total_leads || leadsSummary?.total || 202;
-  const hotTargets = leadsSummary?.hot_targets || leadsSummary?.hot || 110;
-  const pipelineMRR = leadsSummary?.potential_mrr || leadsSummary?.pipelineMRR || 394200;
+  const totalLeads = Number(leadsSummary?.total_leads ?? leadsSummary?.total ?? 0) || 0;
+  const hotTargets = Number(leadsSummary?.hot_targets ?? leadsSummary?.hot ?? 0) || 0;
+  const pipelineMRR = Number(leadsSummary?.potential_mrr ?? leadsSummary?.pipelineMRR ?? 0) || 0;
 
   if (activeLead) {
     const orig = activeLead.original_data || {};
     return `For **${activeLead.business_name}** (CCB #${orig.licenseNumber || activeLead.lead_id}):
-- **Trade & Location**: ${activeLead.niche || 'Contractor'} • ${activeLead.city || 'Oregon'}, OR
-- **Lead Score**: ${activeLead.lead_score || 85}/100
+- **Trade & Location**: ${activeLead.niche || 'Not recorded'} • ${activeLead.city || 'Location not recorded'}${activeLead.state ? `, ${activeLead.state}` : ''}
+- **Lead Score**: ${activeLead.lead_score ?? 'Not recorded'}${activeLead.lead_score != null ? '/100' : ''}
 - **CCB / GMB Status**: ${orig.status || activeLead.gmb_status || 'Active'}
-- **Identified Gaps**: ${activeLead.gaps?.join(', ') || 'No Website, No GMB, No Ads'}
-- **Recommended Service**: ${activeLead.recommended_service || 'Local Growth Package'}
-- **Estimated Retainer**: $${(activeLead.estimated_retainer || 1800).toLocaleString()}/mo
-- **Projected Revenue Lift**: ${activeLead.estimated_revenue_lift || '$4,000–$10,000/mo'}
+- **Identified Gaps**: ${activeLead.gaps?.join(', ') || 'Not recorded'}
+- **Recommended Service**: ${activeLead.recommended_service || 'Not recorded'}
+- **Estimated Retainer**: ${activeLead.estimated_retainer ? `$${Number(activeLead.estimated_retainer).toLocaleString()}/mo` : 'Not recorded'}
+- **Projected Revenue Lift**: ${activeLead.estimated_revenue_lift || 'Not recorded'}
 
-**Outreach Angle**: ${activeLead.opportunity_angle || 'Fast-Start Contractor Package'}
+**Outreach Angle**: ${activeLead.opportunity_angle || 'Not recorded'}
 
 — Sophia, Marketing Charm Agency`;
   }
 
   if (totalLeads === 0) {
-    return `Your CRM currently has no leads loaded. Please click **"Reload Attached CCB Leads"** in the Import Center or dashboard to restore your 202 Oregon CCB contractor dataset.\n\n— Sophia, Marketing Charm Agency`;
+    return `Your CRM currently has no leads loaded. Import leads or add one manually to get started.\n\n— Sophia, Marketing Charm Agency`;
   }
 
   if (query.includes('no website') || query.includes('missing website')) {
-    return `In your Oregon CCB dataset of ${totalLeads} contractors, **110 leads have No Website** (including 87 newly registered contractors with no Google presence and 23 with Google Maps listings but no site). These represent immediate high-margin website & quote funnel sales opportunities.\n\n— Sophia, Marketing Charm Agency`;
+    return `I do not have a verified no-website count in the summary provided. Open Leads and filter by website status to see the current records.\n\n— Sophia, Marketing Charm Agency`;
   }
 
   if (query.includes('new') || query.includes('registration') || query.includes('license')) {
-    return `There are **87 brand new Oregon CCB registrants** who have neither a Google Business Profile nor a website. These are prime candidates for our **"New Contractor Launch: GBP + Website Setup"** package at $1,800–$2,200/mo.\n\n— Sophia, Marketing Charm Agency`;
+    return `I do not have a verified new-registration count in the summary provided. Open Leads and filter by source or created date to see the current records.\n\n— Sophia, Marketing Charm Agency`;
   }
 
   if (sampleLeads.length > 0 && (query.includes('who') || query.includes('contact') || query.includes('call') || query.includes('prioritize') || query.includes('top'))) {
     const topLead = sampleLeads[0];
-    return `Based on current scoring, your top priority lead is **${topLead.name || topLead.business_name}** (Score: ${topLead.score || topLead.lead_score || 94}/100) in ${topLead.city || 'Oregon'}.
+    return `Based on current scoring, your top priority lead is **${topLead.name || topLead.business_name}** (Score: ${topLead.score ?? topLead.lead_score ?? 'Not recorded'}${(topLead.score ?? topLead.lead_score) != null ? '/100' : ''}) in ${topLead.city || 'Location not recorded'}.
 
-- **Trade**: ${topLead.niche || 'Contractor'}
-- **Key Gaps**: ${(topLead.gaps || []).join(', ') || 'No Website, Thin Reviews'}
-- **Recommended Service**: ${topLead.service || topLead.recommended_service || 'Website & Google Maps Funnel'}
-- **Estimated Retainer**: $${(topLead.retainer || topLead.estimated_retainer || 2000).toLocaleString()}/mo
+- **Trade**: ${topLead.niche || 'Not recorded'}
+- **Key Gaps**: ${(topLead.gaps || []).join(', ') || 'Not recorded'}
+- **Recommended Service**: ${topLead.service || topLead.recommended_service || 'Not recorded'}
+- **Estimated Retainer**: ${(topLead.retainer || topLead.estimated_retainer) ? `$${Number(topLead.retainer || topLead.estimated_retainer).toLocaleString()}/mo` : 'Not recorded'}
 
 — Sophia, Marketing Charm Agency`;
   }
 
-  return `I have analyzed your **${totalLeads} Oregon CCB contractor leads** across Multnomah, Deschutes, Clackamas, Jefferson, and Lane counties. 
+  return `I have analyzed your **${totalLeads} leads** in the current CRM summary. 
 
-- **Hot Targets**: ${hotTargets} contractors (score ≥ 85 with multiple gaps)
+- **Hot Targets**: ${hotTargets}
 - **Pipeline Retainer Potential**: $${pipelineMRR.toLocaleString()}/month
-- **Key Opportunities**: 87 new CCB licensees needing GBP + Web Launch, and 23 contractors with active Google Maps traffic but zero website.
+- **Key Opportunities**: Review the highest-scored current leads and their recorded gaps before outreach.
 
-How can I assist you with specific contractor outreach scripts or segmentation?
+How can I assist you with specific outreach scripts or segmentation?
 
 — Sophia, Marketing Charm Agency`;
 }
@@ -3649,14 +3765,14 @@ app.get('/api/telnyx/health', requireActiveUser, (req, res) => {
     res.json({
       status: isFullyConfigured ? 'healthy' : 'partially_configured',
       account: {
-        numberLabel: TELNYX_CONSTANTS.NUMBER_LABEL,
+        numberLabel: process.env.TELNYX_NUMBER_LABEL || null,
         fromNumber,
-        connectionName: TELNYX_CONSTANTS.SIP_CONNECTION_NAME,
+        connectionName: process.env.TELNYX_CONNECTION_NAME || null,
         connectionId,
         sipUsername,
         outboundVoiceProfile: getAuthoritativeOutboundVoiceProfile(),
         messagingProfileId,
-        voiceApiApplicationName: TELNYX_CONSTANTS.VOICE_API_APPLICATION_NAME,
+        voiceApiApplicationName: process.env.TELNYX_VOICE_API_APPLICATION_NAME || null,
         voiceApiApplicationId: voiceApiAppId,
       },
       credentials: {
@@ -3913,13 +4029,13 @@ app.post(
 You are speaking directly to Ahmed, the agency owner and executive principal.
 
 AGENCY CONTEXT & LIVE METRICS:
-- Confirmed MRR: $${context?.confirmedMRR || 8400}/month
-- Active Retainer Clients: ${context?.activeClientsCount || 3}
-- Total Leads Discovered: ${context?.totalLeads || 202}
-- Hot Prospect Targets: ${context?.hotLeadsCount || 110}
+- Confirmed MRR: $${Number(context?.confirmedMRR ?? 0) || 0}/month
+- Active Retainer Clients: ${Number(context?.activeClientsCount ?? 0) || 0}
+- Total Leads Discovered: ${Number(context?.totalLeads ?? 0) || 0}
+- Hot Prospect Targets: ${Number(context?.hotLeadsCount ?? 0) || 0}
 - At-Risk Account: ${context?.atRiskClientName || 'None'}
-- Overdue Follow-Up Tasks: ${context?.overdueFollowUpsCount || 0}
-- Top Hot Targets: ${(context?.topHotLeads || []).join('; ') || 'High value contractors'}
+- Overdue Follow-Up Tasks: ${Number(context?.overdueFollowUpsCount ?? 0) || 0}
+- Top Hot Targets: ${(context?.topHotLeads || []).join('; ') || 'None recorded'}
 
 OWNER QUESTION: "${question}"
 
@@ -3963,12 +4079,12 @@ app.post(
 Generate an authoritative ${type || 'Daily Briefing'} for agency owner Ahmed.
 
 LIVE TELEMETRY:
-- Confirmed MRR: $${metrics?.confirmedMRR || 8400}
-- Pipeline MRR: $${metrics?.pipelineMRR || 38200}
-- Active Retainers: ${metrics?.activeClients || 3}
-- Hot Leads: ${metrics?.hotLeads || 110}
-- At-Risk Clients: ${metrics?.atRiskClients || 1}
-- Renewals within 30 Days: ${metrics?.renewals30d || 1}
+- Confirmed MRR: $${Number(metrics?.confirmedMRR ?? 0) || 0}
+- Pipeline MRR: $${Number(metrics?.pipelineMRR ?? 0) || 0}
+- Active Retainers: ${Number(metrics?.activeClients ?? 0) || 0}
+- Hot Leads: ${Number(metrics?.hotLeads ?? 0) || 0}
+- At-Risk Clients: ${Number(metrics?.atRiskClients ?? 0) || 0}
+- Renewals within 30 Days: ${Number(metrics?.renewals30d ?? 0) || 0}
 
 Output strict JSON:
 {
@@ -4044,7 +4160,7 @@ function generateDeterministicTalkingPoints(lead: any) {
   const gaps = lead.marketing_gaps || [];
 
   return {
-    lead_context: `${businessName} is an established ${niche} provider in ${city} (Lead Score: ${lead.lead_score || 85}/100, Est Retainer: $${lead.estimated_retainer || 2200}/mo).`,
+    lead_context: `${businessName} is a ${niche} provider in ${city} (Lead Score: ${lead.lead_score ?? 'Not recorded'}${lead.lead_score != null ? '/100' : ''}, Est Retainer: ${lead.estimated_retainer ? `$${Number(lead.estimated_retainer).toLocaleString()}/mo` : 'Not recorded'}).`,
     talking_points: [
       `Acknowledge their strong reputation in ${city} (${lead.gmb_rating ? lead.gmb_rating + ' stars' : 'local service footprint'}).`,
       `Highlight primary marketing gap: ${gaps.length > 0 ? gaps.slice(0, 2).join(' and ') : 'unclaimed local search rank'}.`,
@@ -4122,7 +4238,7 @@ GROUNDED CRM FACTS (DO NOT INVENT MISSING FACTS):
 - Detected Gaps: ${gaps}
 - Current Opportunity Score: ${currentIntelligence?.opportunity_score || lead.lead_score || 75}/100
 - Recommended Primary Service: ${lead.recommended_service || 'Website Development & Local SEO'}
-- Estimated Monthly Retainer: $${lead.estimated_retainer || 2200}/month
+- Estimated Monthly Retainer: ${lead.estimated_retainer ? `$${Number(lead.estimated_retainer).toLocaleString()}/month` : 'Not recorded'}
 
 CRITICAL DIRECTIVES:
 1. EVIDENCE-FIRST: Strictly distinguish VERIFIED FACT, AI INTERPRETATION, and RECOMMENDATION.
@@ -4349,7 +4465,7 @@ Return a JSON object conforming strictly to this structure:
   "title": "${lead.business_name} — Client Acquisition Proposal",
   "services": ${JSON.stringify(services || [])},
   "pricing": ${JSON.stringify(pricing || {})},
-  "monthly_retainer": ${pricing?.monthly_retainer || 2000},
+  "monthly_retainer": ${Number(pricing?.monthly_retainer ?? 0) || 0},
   "setup_fee": ${pricing?.setup_fee || 500},
   "contract_length": "${pricing?.contract_length_months || 6} Months",
   "content": {
@@ -4432,12 +4548,12 @@ Return a JSON object conforming strictly to this structure:
 // ============================================================================
 
 const aiWorkforceRuntimeStats = {
-  totalTasksProcessed: 142,
+  totalTasksProcessed: 0,
   modelBreakdown: {
-    'gemini-3.8-flash': 130,
-    'gemini-3.1-flash-lite': 12,
+    'gemini-3.8-flash': 0,
+    'gemini-3.1-flash-lite': 0,
   } as Record<string, number>,
-  totalTokensProcessed: 89400,
+  totalTokensProcessed: 0,
   failuresCount: 0,
 };
 
@@ -4672,6 +4788,219 @@ Provide a clear, client-friendly explanation:`;
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// AI call dialling — server-side proxy to the Sophia voice backend.
+//   POST /api/ai-calls/start            (browser, CRM auth) — idempotent dial
+//   GET  /api/ai-calls/:cid/status      (browser, CRM auth)
+//   POST /api/ai-calls/:cid/hangup      (browser, CRM auth)
+//   GET  /api/ai-calls/health           (browser, CRM auth)
+// The browser must never call the voice backend directly: it has no CRM auth
+// or shared secret, and sending lead PII from the browser bypasses both.
+// Fail closed: no AI_BACKEND_URL configured => 503, never a production
+// fallback URL and never a simulated call. An ambiguous dial outcome (network
+// error, timeout, 5xx, or a 2xx without a callControlId) keeps the in-flight
+// guard so the same lead cannot be dialled again until the guard expires or
+// the call is confirmed ended — this is the double-dial prevention.
+// ─────────────────────────────────────────────────────────────────────────────
+const AI_CALL_GUARD_TTL_MS = 15 * 60 * 1000;
+const AI_CALL_ENDED_STATUSES = new Set([
+  'ended', 'completed', 'hangup', 'failed', 'no_answer', 'voicemail', 'busy', 'cancelled', 'canceled',
+]);
+
+interface AiCallGuardEntry {
+  idempotencyKey: string;
+  callControlId?: string;
+  state: 'dialing' | 'active' | 'ambiguous';
+  startedAt: number;
+  result?: { http: number; body: any };
+}
+const aiCallGuards = new Map<string, AiCallGuardEntry>();
+
+function resolveAiBackendBase(): string {
+  const raw = process.env.AI_BACKEND_URL || process.env.AI_BACKEND_PUBLIC_URL || '';
+  return raw.trim().replace(/\/$/, '');
+}
+
+function aiCallGuardKey(organizationId: number, leadRef: string): string {
+  return `${organizationId}:${leadRef}`;
+}
+
+function pruneAiCallGuards(now: number): void {
+  for (const [key, entry] of aiCallGuards) {
+    if (now - entry.startedAt > AI_CALL_GUARD_TTL_MS) aiCallGuards.delete(key);
+  }
+}
+
+function clearAiCallGuardByControlId(callControlId: string): void {
+  for (const [key, entry] of aiCallGuards) {
+    if (entry.callControlId === callControlId) aiCallGuards.delete(key);
+  }
+}
+
+async function aiBackendFetch(path: string, init: RequestInit, timeoutMs = 15000): Promise<Response> {
+  const base = resolveAiBackendBase();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (process.env.WEBAPP_SECRET) headers['X-MCA-Secret'] = process.env.WEBAPP_SECRET;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(`${base}${path}`, { ...init, headers, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/ai-calls/health', requireActiveUser, async (_req: AuthRequest, res: express.Response) => {
+  if (!resolveAiBackendBase()) {
+    return res.status(503).json({ ok: false, error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
+  }
+  try {
+    const r = await aiBackendFetch('/health', { method: 'GET' }, 6000);
+    if (r.ok || r.status < 500) return res.json({ ok: true });
+    return res.status(502).json({ ok: false, error: `AI calling backend health check returned ${r.status}`, code: 'AI_BACKEND_UNHEALTHY' });
+  } catch (err: any) {
+    return res.status(502).json({ ok: false, error: `AI calling backend unreachable: ${err?.message || err}`, code: 'AI_BACKEND_UNREACHABLE' });
+  }
+});
+
+app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  const dbUser = req.dbUser!;
+  const body = req.body || {};
+  const leadRef = String(body.serialNo || body.leadId || body.leadPhone || '');
+  const idempotencyKey = String(body.idempotencyKey || '');
+  if (!leadRef || !body.leadPhone) {
+    return res.status(400).json({ error: 'leadId/serialNo and leadPhone are required', code: 'AI_CALL_BAD_REQUEST' });
+  }
+  if (!idempotencyKey) {
+    return res.status(400).json({ error: 'idempotencyKey is required', code: 'AI_CALL_IDEMPOTENCY_KEY_REQUIRED' });
+  }
+  if (!(await checkLeadAccessIfPersisted(dbUser, body.serialNo || body.leadId))) {
+    return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+  }
+  const callGate = await checkOutboundConsentGate({
+    phone: String(body.leadPhone),
+    organizationId: dbUser.organizationId,
+    channel: 'voice',
+  });
+  // Voice consent may be recorded under sms scope by operators; accept a
+  // granted sms record as evidence for the call gate as well.
+  const smsGate =
+    callGate.allowed || callGate.code === 'OPTED_OUT'
+      ? callGate
+      : await checkOutboundConsentGate({
+          phone: String(body.leadPhone),
+          organizationId: dbUser.organizationId,
+          channel: 'sms',
+        });
+  if (!smsGate.allowed) {
+    return res.status(smsGate.code === 'OPTED_OUT' ? 409 : 403).json({
+      error: smsGate.reason || 'No consent record for this recipient.',
+      code: smsGate.code || 'CONSENT_REQUIRED',
+      consentStatus: smsGate.consentStatus,
+    });
+  }
+  if (!resolveAiBackendBase()) {
+    return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
+  }
+
+  const now = Date.now();
+  pruneAiCallGuards(now);
+  const guardKey = aiCallGuardKey(dbUser.organizationId, leadRef);
+  const existing = aiCallGuards.get(guardKey);
+  if (existing) {
+    if (existing.idempotencyKey === idempotencyKey && existing.result) {
+      // Same attempt retried by the client: return the original outcome, never redial.
+      return res.status(existing.result.http).json(existing.result.body);
+    }
+    return res.status(409).json({
+      error: 'An AI call for this lead is already in progress or its outcome is unconfirmed. Wait for it to end before dialling again.',
+      code: 'AI_CALL_ALREADY_IN_PROGRESS',
+      callControlId: existing.callControlId || null,
+    });
+  }
+
+  const entry: AiCallGuardEntry = { idempotencyKey, state: 'dialing', startedAt: now };
+  aiCallGuards.set(guardKey, entry);
+
+  const { idempotencyKey: _omit, ...dialPayload } = body;
+  try {
+    const r = await aiBackendFetch('/api/outbound/call', {
+      method: 'POST',
+      body: JSON.stringify(dialPayload),
+    });
+    const data: any = await r.json().catch(() => ({}));
+    if (r.ok && (data.callControlId || data.call_control_id)) {
+      entry.state = 'active';
+      entry.callControlId = String(data.callControlId || data.call_control_id);
+      entry.result = { http: 200, body: { success: true, callControlId: entry.callControlId } };
+      return res.json(entry.result.body);
+    }
+    if (r.status >= 400 && r.status < 500) {
+      // Backend explicitly rejected the dial: no call was placed, guard can clear.
+      aiCallGuards.delete(guardKey);
+      return res.status(502).json({
+        error: data.error || data.message || `AI calling backend rejected the call (${r.status})`,
+        code: 'AI_CALL_REJECTED',
+      });
+    }
+    // 5xx or 2xx without a callControlId: the call may have been placed.
+    entry.state = 'ambiguous';
+    entry.result = {
+      http: 502,
+      body: {
+        error: 'AI call outcome unconfirmed: backend response did not confirm placement. Not retrying automatically to avoid double-dialling.',
+        code: 'AI_CALL_AMBIGUOUS',
+      },
+    };
+    return res.status(502).json(entry.result.body);
+  } catch (err: any) {
+    // Network error / timeout: the request may have reached the backend.
+    entry.state = 'ambiguous';
+    entry.result = {
+      http: 502,
+      body: {
+        error: `AI call outcome unconfirmed: ${err?.message || err}. Not retrying automatically to avoid double-dialling.`,
+        code: 'AI_CALL_AMBIGUOUS',
+      },
+    };
+    return res.status(502).json(entry.result.body);
+  }
+});
+
+app.get('/api/ai-calls/:cid/status', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  if (!resolveAiBackendBase()) {
+    return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
+  }
+  try {
+    const r = await aiBackendFetch(`/api/call/${encodeURIComponent(req.params.cid)}/status`, { method: 'GET' }, 10000);
+    const data: any = await r.json().catch(() => ({}));
+    const status = String(data.status || '').toLowerCase();
+    if (AI_CALL_ENDED_STATUSES.has(status) || data.ended === true) {
+      clearAiCallGuardByControlId(req.params.cid);
+    }
+    return res.status(r.ok ? 200 : r.status).json(data);
+  } catch (err: any) {
+    return res.status(502).json({ error: `AI call status unavailable: ${err?.message || err}`, code: 'AI_BACKEND_UNREACHABLE' });
+  }
+});
+
+app.post('/api/ai-calls/:cid/hangup', requireActiveUser, async (req: AuthRequest, res: express.Response) => {
+  if (!resolveAiBackendBase()) {
+    return res.status(503).json({ error: 'AI calling backend is not configured', code: 'AI_BACKEND_NOT_CONFIGURED' });
+  }
+  try {
+    const r = await aiBackendFetch('/api/hangup', {
+      method: 'POST',
+      body: JSON.stringify({ callControlId: req.params.cid }),
+    }, 10000);
+    const data: any = await r.json().catch(() => ({}));
+    if (r.ok) clearAiCallGuardByControlId(req.params.cid);
+    return res.status(r.ok ? 200 : r.status).json(data);
+  } catch (err: any) {
+    return res.status(502).json({ error: `AI call hangup failed: ${err?.message || err}`, code: 'AI_BACKEND_UNREACHABLE' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AI call persistence.
 //   POST /api/call-callback            (browser modal)       — no secret
 //   POST /api/call-callback/webhook    (Python voice agent)  — requires X-MCA-Secret
@@ -4716,6 +5045,11 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
   
   if ((!leadId && !serialNo) || !leadPhone) {
     return { http: 400, body: { error: 'leadId/serialNo and leadPhone are required' } };
+  }
+  // Simulated calls must never be persisted as real outcomes. The removed
+  // browser simulation paths minted IDs with these prefixes.
+  if (/^(sophia_call_|bulk_call_)/.test(String(callControlId || ''))) {
+    return { http: 400, body: { error: 'Simulated AI call results cannot be saved', code: 'SIMULATED_CALL_REJECTED' } };
   }
 
   const { db } = await import('./src/db/index.js');
@@ -4786,6 +5120,14 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
 
   if (!numericLeadId) return { http: 200, body: { status: 'skipped', reason: 'lead-not-found' } };
 
+  const leadOrgRows = await db
+    .select({ organizationId: schema.leads.organizationId })
+    .from(schema.leads)
+    .where(eq(schema.leads.id, numericLeadId))
+    .limit(1)
+    .catch(() => [] as Array<{ organizationId: number }>);
+  const leadOrganizationId = Number(leadOrgRows[0]?.organizationId ?? callerUser?.organizationId ?? 1);
+
   if (callerUser) {
     const matchedLead = await getDbLeadById(numericLeadId).catch(() => null);
     if (!matchedLead || !canUserAccessLead(callerUser, matchedLead)) {
@@ -4848,6 +5190,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
     if (fromAgent) {
       try {
         await db.insert(schema.activities).values({
+          organizationId: leadOrganizationId,
           leadId: numericLeadId,
           activityType: 'ai_call_made',
           title: `AI Call Update — ${label}`,
@@ -4875,6 +5218,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
 
   console.log('[saveAiCall] Inserting call row | externalCallId:', callControlId, '| leadId:', numericLeadId);
   const [created] = await db.insert(schema.calls).values({
+    organizationId: leadOrganizationId,
     leadId: numericLeadId, phone: leadPhone, contactPhone: leadPhone, direction: 'Outbound',
     provider: callControlId ? 'Telnyx-Sophia' : 'Sophia-Simulation', externalCallId: callControlId || null,
     status, durationSeconds: dur, transcript: fullTranscript || null,
@@ -4886,6 +5230,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
 
   if (callRow && t.length > 0) {
     await db.insert(schema.callTranscripts).values(t.map((x, i) => ({
+      organizationId: leadOrganizationId,
       callId: callRow.id, speaker: x.role === 'assistant' ? `${agentName} (AI)` : 'Contractor',
       text: x.content, timestampSeconds: String(i * 15), confidence: '0.95',
     })));
@@ -4893,6 +5238,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
   if (callRow) {
     try {
       await db.insert(schema.callSummaries).values({
+        organizationId: leadOrganizationId,
         callId: callRow.id, agentId: 'sophia', summary: aiSummary, outcome: label,
         sentiment: ['hot', 'qualified', 'interested', 'video_requested'].includes(cat) ? 'POSITIVE' : 'NEUTRAL',
         nextSteps, followUpDate: callbackWhen || null,
@@ -4903,6 +5249,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
       if (leadResult.length > 0 && leadResult[0].stage === 'New Lead') {
         await db.update(schema.leads).set({ leadStatus: 'Contacted', updatedAt: new Date() }).where(eq(schema.leads.id, numericLeadId));
         await db.insert(schema.activities).values({
+          organizationId: leadOrganizationId,
           leadId: numericLeadId,
           activityType: 'pipeline_stage_changed',
           title: 'Stage Changed to Contacted',
@@ -4915,6 +5262,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
       // Log the call completion activity
       try {
         await db.insert(schema.activities).values({
+          organizationId: leadOrganizationId,
           leadId: numericLeadId,
           activityType: 'ai_call_made',
           title: `AI Call — ${label}`,
@@ -5025,7 +5373,7 @@ app.post('/api/call-callback/webhook', async (req: express.Request, res: express
     b.turns = b.turns || b.transcript_turns;
     b.outcome = b.outcome || b.call_outcome;
     b.duration = b.duration ?? b.duration_seconds;
-    const r = await saveAiCall(b);
+    const r = await runWithServiceContext(() => saveAiCall(b));
     return res.status(r.http).json(r.body);
   } catch (error: any) {
     console.error('[call-callback/webhook] Error:', error);
@@ -5036,6 +5384,7 @@ app.post('/api/call-callback/webhook', async (req: express.Request, res: express
 // Recording link from the voice agent (arrives AFTER hangup). 503 => agent retries (call row not saved yet).
 app.post('/api/call-callback/recording', async (req: express.Request, res: express.Response) => {
   if (!checkAgentSecret(req)) return res.status(401).json({ error: 'Unauthorized' });
+  return runWithServiceContext(async () => {
   try {
     const { callControlId, callSessionId, callLegId, recordingUrl = '' } = req.body || {};
     const cid = callControlId || '';
@@ -5072,6 +5421,7 @@ app.post('/api/call-callback/recording', async (req: express.Request, res: expre
     console.error('[call-callback/recording] Error:', error);
     return res.status(500).json({ error: error.message || 'Internal server error' });
   }
+  });
 });
 
 // Ensure unknown /api/* routes return JSON 404 instead of falling through to SPA HTML
@@ -5128,7 +5478,9 @@ if (
     });
     const autoArchiveTimer = setInterval(() => {
       import('./src/db/repository.js')
-        .then(({ runAutoArchiveNoReplySmsIfDue }) => runAutoArchiveNoReplySmsIfDue())
+        .then(({ runAutoArchiveNoReplySmsIfDue }) =>
+          runWithServiceContext(() => runAutoArchiveNoReplySmsIfDue())
+        )
         .catch((err) => {
           console.warn('[Auto-Archive SMS Timer Warning]:', err?.message);
         });

@@ -348,7 +348,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">Est. Retainer</span>
                 <span className="text-emerald-400 font-bold">
-                  ${(lead.estimated_retainer || 1800).toLocaleString()}/mo
+                  ${(lead.estimated_retainer || 0).toLocaleString()}/mo
                 </span>
               </div>
             </div>

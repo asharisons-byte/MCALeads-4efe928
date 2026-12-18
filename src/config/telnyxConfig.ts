@@ -1,27 +1,20 @@
 /**
- * Authoritative Telnyx Configuration & Migration Source of Truth
+ * Telnyx configuration — environment-driven, fail closed.
  *
- * New Telnyx Account Identifiers:
- * - Phone Number: +18333130053 (Label: MCA SMS)
- * - Telnyx 10DLC Messaging Profile ID: 4001a17e-bedb-4ebf-95cc-285718f2789d
- * - WebRTC SIP Connection: MCA Webrtc (ID: 3083124305622468466)
- * - WebRTC SIP Username: mcasip
- * - Outbound Voice Profile: MCAVoice1
- * - Voice API Application: MCA AI Voice Outreach (ID: 3080171328876053986)
+ * Sprint 1 P0 (batch 3): no production identity is hardcoded. Every Telnyx
+ * identifier (from-number, messaging profile, SIP connection/username, voice
+ * application/profile) comes from environment variables. When a value is not
+ * configured the getters return null and callers must treat the feature as
+ * unavailable — never fall back to a production default. This keeps staging
+ * physically unable to send from the production number/profile.
+ *
+ * Required env (set per environment in Vercel):
+ * - TELNYX_FROM_NUMBER (or VITE_TELNYX_FROM_NUMBER for client display)
+ * - TELNYX_MESSAGING_PROFILE_ID
+ * - TELNYX_CONNECTION_ID, TELNYX_SIP_USERNAME (or TELNYX_WEBRTC_SIP_USERNAME)
+ * - TELNYX_VOICE_API_APPLICATION_ID (or TELNYX_VOICE_APPLICATION_ID)
+ * - TELNYX_OUTBOUND_VOICE_PROFILE
  */
-
-export const TELNYX_CONSTANTS = {
-  FROM_NUMBER: '+18333130053',
-  FROM_NUMBER_FORMATTED: '(833) 313-0053',
-  NUMBER_LABEL: 'MCA SMS',
-  MESSAGING_PROFILE_ID: '4001a17e-bedb-4ebf-95cc-285718f2789d',
-  SIP_CONNECTION_NAME: 'MCA Webrtc',
-  SIP_CONNECTION_ID: '3083124305622468466',
-  SIP_USERNAME: 'mcasip',
-  OUTBOUND_VOICE_PROFILE: 'MCAVoice1',
-  VOICE_API_APPLICATION_NAME: 'MCA AI Voice Outreach',
-  VOICE_API_APPLICATION_ID: '3080171328876053986',
-} as const;
 
 const PLACEHOLDER_NUMBERS = [
   '+15035550199',
@@ -65,7 +58,7 @@ function stripWrappingQuotes(value: string): string {
   return value.trim().replace(/^['"]+|['"]+$/g, '').trim();
 }
 
-export function normalizeTelnyxPhoneE164(raw?: string): string | null {
+export function normalizeTelnyxPhoneE164(raw?: string | null): string | null {
   if (!raw) return null;
   const cleaned = stripWrappingQuotes(raw);
   if (!cleaned) return null;
@@ -94,71 +87,76 @@ function isPlaceholderOrDeprecatedPhone(raw: string, normalized: string | null):
 }
 
 /**
- * Resolves the active Telnyx Caller ID / SMS From Number.
- * Authoritatively pinned to TELNYX_CONSTANTS.FROM_NUMBER (+18333130053) with no env overrides.
+ * Resolves the configured Telnyx Caller ID / SMS From Number from env.
+ * Returns null when unconfigured, placeholder, or deprecated — callers must
+ * fail closed (feature unavailable), never substitute a production number.
  */
-export function getAuthoritativeFromNumber(): string {
-  return TELNYX_CONSTANTS.FROM_NUMBER;
+export function getAuthoritativeFromNumber(): string | null {
+  const envVal = getEnv('TELNYX_FROM_NUMBER') || getEnv('VITE_TELNYX_FROM_NUMBER');
+  if (!envVal) return null;
+  const cleaned = stripWrappingQuotes(envVal);
+  const normalized = normalizeTelnyxPhoneE164(cleaned);
+  if (!normalized || isPlaceholderOrDeprecatedPhone(cleaned, normalized)) return null;
+  return normalized;
 }
 
 /**
- * Resolves the active Telnyx WebRTC SIP Connection ID.
- * Automatically discards deprecated connection IDs.
+ * Resolves the configured Telnyx WebRTC SIP Connection ID from env.
+ * Returns null when unconfigured or deprecated.
  */
-export function getAuthoritativeConnectionId(): string {
+export function getAuthoritativeConnectionId(): string | null {
   const envVal = getEnv('TELNYX_CONNECTION_ID');
-  if (envVal) {
-    const cleaned = stripWrappingQuotes(envVal);
-    if (cleaned && !DEPRECATED_TELNYX.OLD_CONNECTIONS.includes(cleaned as any)) {
-      return cleaned;
-    }
-  }
-  return TELNYX_CONSTANTS.SIP_CONNECTION_ID;
+  if (!envVal) return null;
+  const cleaned = stripWrappingQuotes(envVal);
+  if (!cleaned || DEPRECATED_TELNYX.OLD_CONNECTIONS.includes(cleaned as any)) return null;
+  return cleaned;
 }
 
 /**
- * Resolves the active WebRTC SIP Username.
- * Automatically discards deprecated usernames.
+ * Resolves the configured WebRTC SIP Username from env.
+ * Returns null when unconfigured or deprecated.
  */
-export function getAuthoritativeSipUsername(): string {
+export function getAuthoritativeSipUsername(): string | null {
   const envVal = getEnv('TELNYX_SIP_USERNAME') || getEnv('TELNYX_WEBRTC_SIP_USERNAME');
-  if (envVal) {
-    const cleaned = stripWrappingQuotes(envVal);
-    if (cleaned && !DEPRECATED_TELNYX.OLD_SIP_USERNAMES.includes(cleaned as any)) {
-      return cleaned;
-    }
-  }
-  return TELNYX_CONSTANTS.SIP_USERNAME;
+  if (!envVal) return null;
+  const cleaned = stripWrappingQuotes(envVal);
+  if (!cleaned || DEPRECATED_TELNYX.OLD_SIP_USERNAMES.includes(cleaned as any)) return null;
+  return cleaned;
 }
 
 /**
- * Resolves the active Telnyx 10DLC Messaging Profile ID from config.
+ * Resolves the configured Telnyx Messaging Profile ID from env.
+ * Returns null when unconfigured.
  */
-export function getAuthoritativeMessagingProfileId(): string {
-  return TELNYX_CONSTANTS.MESSAGING_PROFILE_ID;
+export function getAuthoritativeMessagingProfileId(): string | null {
+  const envVal = getEnv('TELNYX_MESSAGING_PROFILE_ID');
+  const cleaned = envVal ? stripWrappingQuotes(envVal) : '';
+  return cleaned || null;
 }
 
 /**
- * Resolves the active Telnyx Voice API Application ID.
+ * Resolves the configured Telnyx Voice API Application ID from env.
  * Supports both TELNYX_VOICE_API_APPLICATION_ID and TELNYX_VOICE_APPLICATION_ID.
+ * Returns null when unconfigured.
  */
-export function getAuthoritativeVoiceApiAppId(): string {
+export function getAuthoritativeVoiceApiAppId(): string | null {
   const envVal =
     getEnv('TELNYX_VOICE_API_APPLICATION_ID') || getEnv('TELNYX_VOICE_APPLICATION_ID');
   const cleaned = envVal ? stripWrappingQuotes(envVal) : '';
-  return cleaned || TELNYX_CONSTANTS.VOICE_API_APPLICATION_ID;
+  return cleaned || null;
 }
 
 /**
- * Resolves the active Telnyx Outbound Voice Profile.
+ * Resolves the configured Telnyx Outbound Voice Profile from env.
+ * Returns null when unconfigured.
  */
-export function getAuthoritativeOutboundVoiceProfile(): string {
+export function getAuthoritativeOutboundVoiceProfile(): string | null {
   const envVal = getEnv('TELNYX_OUTBOUND_VOICE_PROFILE');
-  return envVal && envVal.trim() ? envVal.trim() : TELNYX_CONSTANTS.OUTBOUND_VOICE_PROFILE;
+  return envVal && envVal.trim() ? envVal.trim() : null;
 }
 
 /**
- * Resolves the active Telnyx WebRTC JWT Token (login_token).
+ * Resolves the configured Telnyx WebRTC JWT Token (login_token).
  * Discards old connection IDs or invalid non-JWT tokens.
  */
 export function getAuthoritativeWebRtcToken(): string | undefined {
@@ -166,10 +164,10 @@ export function getAuthoritativeWebRtcToken(): string | undefined {
   if (!envVal) return undefined;
   const trimmed = envVal.trim();
   if (DEPRECATED_TELNYX.OLD_CONNECTIONS.includes(trimmed as any)) return undefined;
-  if (trimmed === TELNYX_CONSTANTS.SIP_CONNECTION_ID) return undefined;
+  const connectionId = getAuthoritativeConnectionId();
+  if (connectionId && trimmed === connectionId) return undefined;
   if (trimmed.startsWith('eyJ') && trimmed.split('.').length === 3) {
     return trimmed;
   }
   return undefined;
 }
-

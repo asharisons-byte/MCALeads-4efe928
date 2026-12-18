@@ -1,13 +1,15 @@
 import { Request, Response, NextFunction } from 'express';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { resolveDbUserByAuth } from '../db/repository.js';
+import { runWithOrganizationContext } from '../db/rls.js';
 import { normalizeAppRole } from '../utils/roleUtils.js';
 
-export function getFirebaseProjectId(): string {
+export function getFirebaseProjectId(): string | null {
   const fromEnv =
     process.env.FIREBASE_PROJECT_ID?.trim() ||
     process.env.VITE_FIREBASE_PROJECT_ID?.trim();
-  return fromEnv || 'mcaleads';
+  // Fail closed: never fall back to a hardcoded production project.
+  return fromEnv || null;
 }
 
 const JWKS = createRemoteJWKSet(
@@ -61,6 +63,7 @@ export const verifyFirebaseToken = async (
   }
   if (token.split('.').length !== 3) return null;
   const projectId = getFirebaseProjectId();
+  if (!projectId) return null;
   try {
     const { payload } = await jwtVerify(token, JWKS, {
       issuer: `https://securetoken.google.com/${projectId}`,
@@ -92,6 +95,12 @@ export const requireAuth = async (
   const token = authHeader.slice('Bearer '.length).trim();
   if (!token) {
     return res.status(401).json({ error: 'Unauthorized: Malformed token' });
+  }
+  if (!testTokenVerifier && !getFirebaseProjectId()) {
+    return res.status(503).json({
+      error: 'Authentication is not configured in this environment',
+      code: 'AUTH_NOT_CONFIGURED',
+    });
   }
 
   const user = await verifyFirebaseToken(token);
@@ -127,6 +136,14 @@ export const requireActiveUser = async (
           code: 'ACCOUNT_INACTIVE',
         });
       }
+      const organizationId =
+        dbUser.organizationId != null ? Number(dbUser.organizationId) : NaN;
+      if (!Number.isInteger(organizationId) || organizationId <= 0) {
+        return res.status(403).json({
+          error: 'Access Denied: Your account is not assigned to an organisation.',
+          code: 'NO_ORGANIZATION',
+        });
+      }
       const canonicalRole = normalizeAppRole(dbUser.role) || dbUser.role;
       req.dbUser = {
         id: dbUser.id,
@@ -136,9 +153,17 @@ export const requireActiveUser = async (
         role: dbUser.role,
         canonicalRole,
         status: dbUser.status,
-        organizationId: dbUser.organizationId != null ? Number(dbUser.organizationId) : 1,
+        organizationId,
       };
-      return next();
+      // Carry tenant context for RLS (MCA-005): the RLS-aware pool wraps
+      // each pooled query in a short transaction with
+      // set_config('app.current_organization_id', org, true), and explicit
+      // transactions bind the same context on BEGIN. Deliberately NOT one
+      // transaction for the whole request: that would hide SMS
+      // reservations from concurrent requests and hold locks/connections
+      // across external provider calls. App-level org filtering remains
+      // in place as the primary control.
+      return runWithOrganizationContext(organizationId, () => next());
     } catch (err) {
       console.error('[Auth] Failed resolving active CRM user:', err);
       return res.status(500).json({ error: 'Authentication verification failed' });

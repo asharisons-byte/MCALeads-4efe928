@@ -19,8 +19,10 @@ import {
 import {
   prepareBulkConfirmContactRecipients,
 } from '../src/services/messagingService.js';
-import { TELNYX_CONSTANTS } from '../src/config/telnyxConfig.js';
-import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
+process.env.TELNYX_FROM_NUMBER = '+18333130053';
+process.env.TELNYX_MESSAGING_PROFILE_ID = 'test-messaging-profile-id';
+const TEST_FROM_NUMBER = '+18333130053';
+import { setupTestAuth, setupTestTelnyxWebhookKeys, seedTestConsent } from './helpers/testAuthHelper.js';
 import { Lead } from '../src/types.js';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
@@ -78,6 +80,7 @@ function makeMockLead(overrides: Partial<Lead> & { lead_id: string }): Lead {
 
 test('1. Duplicate idempotencyKey (sequential and concurrent) returns duplicate without re-calling Telnyx; missing key returns 400', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const prevApiKey = process.env.TELNYX_API_KEY;
@@ -179,6 +182,7 @@ test('1. Duplicate idempotencyKey (sequential and concurrent) returns duplicate 
 
 test('2. Two simultaneous sends with different idempotencyKeys to same phone serialize so only 1 hits Telnyx', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const prevApiKey = process.env.TELNYX_API_KEY;
@@ -315,6 +319,7 @@ test('3. Bulk pre-send dedupe filters duplicate phones, already-contacted, opted
 
 test('4. Timeout (AbortError) and 5xx finalize sms_send_attempts as UNKNOWN with 0 sms_messages rows and 0 retries', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const prevApiKey = process.env.TELNYX_API_KEY;
@@ -402,6 +407,7 @@ test('4. Timeout (AbortError) and 5xx finalize sms_send_attempts as UNKNOWN with
 
 test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend when only FAILED/TIMEOUT outbound exists (and reconcile ignores FAILED/TIMEOUT)', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const prevApiKey = process.env.TELNYX_API_KEY;
@@ -494,6 +500,7 @@ test('5. Confirm Contact blocks repeat after SENT/DELIVERED, but allows resend w
 
 test('6. Telnyx 4xx failure leaves 0 sms_messages rows (never msg_telnyx_*) and records error_code/message in sms_send_attempts', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const prevApiKey = process.env.TELNYX_API_KEY;
@@ -557,7 +564,7 @@ test('6. Telnyx 4xx failure leaves 0 sms_messages rows (never msg_telnyx_*) and 
     assert.equal(attempts[0].httpStatus, 422);
     assert.equal(attempts[0].errorCode, '40300');
     assert.match(String(attempts[0].errorMessage || ''), /Destination landline/);
-    assert.equal(attempts[0].fromNumber, TELNYX_CONSTANTS.FROM_NUMBER);
+    assert.equal(attempts[0].fromNumber, TEST_FROM_NUMBER);
   } finally {
     globalThis.fetch = originalFetch;
     if (prevApiKey === undefined) delete process.env.TELNYX_API_KEY;
@@ -570,6 +577,7 @@ test('6. Telnyx 4xx failure leaves 0 sms_messages rows (never msg_telnyx_*) and 
 
 test('7. STOP/"stop texting" webhooks record sms_opt_outs and block sends; delivery webhooks update DELIVERED/FAILED/TIMEOUT with error_code and never downgrade DELIVERED', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+17135550101", "+17135550202", "+17135550303", "+17135550404", "+17135550505", "+17135550606", "+17135550707", "+17135550808", "+17135550909", "+17135551010", "+17135551111", "+17136416738"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
   const signer = setupTestTelnyxWebhookKeys();
@@ -628,7 +636,7 @@ test('7. STOP/"stop texting" webhooks record sms_opt_outs and block sends; deliv
           id: 'inbound_stop_texting_1',
           direction: 'inbound',
           from: { phone_number: '+17135551010' },
-          to: [{ phone_number: TELNYX_CONSTANTS.FROM_NUMBER }],
+          to: [{ phone_number: TEST_FROM_NUMBER }],
           text: 'Please stop texting me',
         },
       },

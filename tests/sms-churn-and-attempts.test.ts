@@ -22,7 +22,9 @@ import {
   SHARED_SMS_POLL_INTERVAL_MS,
   subscribeSharedSmsPoller,
 } from '../src/services/messagingService.js';
-import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
+import { setupTestAuth, setupTestTelnyxWebhookKeys, seedTestConsent } from './helpers/testAuthHelper.js';
+process.env.TELNYX_FROM_NUMBER = '+18333130053';
+process.env.TELNYX_MESSAGING_PROFILE_ID = 'test-messaging-profile-id';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -35,6 +37,7 @@ async function startTestServer(): Promise<{ server: http.Server; baseUrl: string
 
 test('SSE removal, shared poller wiring, indexes, and cron security checks', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035550000", "+15035554001", "+15035556677", "+15035557123", "+15035558801", "+15035558802", "+15035558803"]);
   const root = process.cwd();
 
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
@@ -82,6 +85,7 @@ test('SSE removal, shared poller wiring, indexes, and cron security checks', asy
 
 test('HTTP endpoints: /api/events removed (404), single /api/* log line, cron secret, /api/sms/messages limits & filters', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035550000", "+15035554001", "+15035556677", "+15035557123", "+15035558801", "+15035558802", "+15035558803"]);
   const auth = setupTestAuth();
   const prevCronSecret = process.env.CRON_SECRET;
   process.env.CRON_SECRET = 'test-cron-secret-123';
@@ -182,6 +186,7 @@ test('HTTP endpoints: /api/events removed (404), single /api/* log line, cron se
 
 test('Failures are not messages: failed sends log to sms_send_attempts with batch_id and stay out of sms_messages', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035550000", "+15035554001", "+15035556677", "+15035557123", "+15035558801", "+15035558802", "+15035558803"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
 
@@ -215,7 +220,7 @@ test('Failures are not messages: failed sends log to sms_send_attempts with batc
 
     // Case 2: Telnyx 429 rate-limit with Retry-After preserves 429 + Retry-After header & logs sms_send_attempts
     process.env.TELNYX_API_KEY = 'test-key';
-    delete process.env.TELNYX_FROM_NUMBER;
+    process.env.TELNYX_FROM_NUMBER = '+18333130053';
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -400,6 +405,7 @@ test('BulkQueueController pauses after 5 consecutive failures, preserves error, 
 
 test('/api/sms/webhook returns 200 immediately before slow follow-up completes', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035550000", "+15035554001", "+15035556677", "+15035557123", "+15035558801", "+15035558802", "+15035558803"]);
   const signer = setupTestTelnyxWebhookKeys();
   const { server, baseUrl } = await startTestServer();
   try {
@@ -434,8 +440,8 @@ test('/api/sms/webhook returns 200 immediately before slow follow-up completes',
   }
 });
 
-test('Shared SMS poller runs every 60s, skips when document.hidden, and refreshes on visibilitychange', async () => {
-  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 60_000);
+test('Shared SMS poller runs every 15s, skips when document.hidden, and refreshes on visibilitychange', async () => {
+  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 15_000);
   resetSharedSmsPollerForTest();
 
   const origDoc = (globalThis as any).document;

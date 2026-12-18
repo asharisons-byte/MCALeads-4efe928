@@ -5,13 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "tsx dev.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist/server.mjs",
-    "start": "node dist/server.mjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist-server/server.mjs",
+    "start": "node dist-server/server.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
@@ -64,5 +65,9 @@
     "esbuild": true,
     "@firebase/util": true,
     "protobufjs": true
-  }
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "packageManager": "npm@10.9.4"
 }

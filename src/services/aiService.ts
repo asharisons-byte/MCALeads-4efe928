@@ -232,7 +232,7 @@ export function buildDeterministicCallStrategy(lead: Lead): SophiaCallStrategy {
     },
     {
       objection: 'How much does this cost?',
-      counter: `Our local growth retainers are tailored to your territory and typically range around $${lead.estimated_retainer || 2000}/month with no long-term lock-in. Just one or two closed ${niche} jobs typically covers the entire investment.`,
+      counter: lead.estimated_retainer ? `Our local growth retainers are tailored to your territory and typically range around $${Number(lead.estimated_retainer).toLocaleString()}/month with no long-term lock-in. Just one or two closed ${niche} jobs typically covers the entire investment.` : `Our local growth retainers are tailored to your territory and scope, with no long-term lock-in. I can share exact pricing after reviewing what you need.`,
     },
     {
       objection: 'Are you an AI?',
@@ -258,7 +258,7 @@ export function buildDeterministicCallStrategy(lead: Lead): SophiaCallStrategy {
       rating: lead.gmb_rating,
       reviews: lead.gmb_review_count,
       recommended_service: primaryService,
-      estimated_retainer: lead.estimated_retainer || 2000,
+      estimated_retainer: lead.estimated_retainer || 0,
       known_gaps: gaps,
     },
   };
@@ -320,7 +320,7 @@ function generateSimulatedConversationTurn(
 
   if (u.includes('cost') || u.includes('price') || u.includes('pricing') || u.includes('how much')) {
     return {
-      reply: `Our client retainers for ${niche} companies in Oregon typically range around $${lead.estimated_retainer || 2000} a month with no long-term lock-in. Just one or two closed jobs usually covers the entire fee. Would you be open to taking a look at our keyword audit first?`,
+      reply: lead.estimated_retainer ? `Our client retainers for ${niche} companies typically range around $${Number(lead.estimated_retainer).toLocaleString()} a month with no long-term lock-in. Just one or two closed jobs usually covers the entire fee. Would you be open to taking a look at our keyword audit first?` : `Our client retainers for ${niche} companies are tailored to scope, with no long-term lock-in. Would you be open to taking a look at our keyword audit first so I can price it accurately?`,
       intent: 'Price Concern',
       event_note: 'Prospect asked about pricing. Sophia quoted verified estimate and tied it to job ROI.',
     };

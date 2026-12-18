@@ -4,7 +4,7 @@
  * and external service diagnostics.
  */
 
-import { TELNYX_CONSTANTS } from '../config/telnyxConfig';
+import { getAuthoritativeFromNumber } from '../config/telnyxConfig';
 import { authFetch } from '../lib/authHeaders';
 
 export interface IntegrationItem {
@@ -93,63 +93,26 @@ export async function fetchIntegrationsStatus(): Promise<IntegrationsStatusRespo
     }
     return await res.json();
   } catch (err: any) {
-    console.warn('Using client fallback for integration status:', err.message);
+    // Honest failure: never fabricate CONNECTED/live status client-side.
+    console.warn('Integration status unavailable:', err.message);
+    const unavailable = (name: string, category: string): IntegrationItem => ({
+      name,
+      category,
+      status: 'DEGRADED',
+      isLive: false,
+      mode: 'Status unavailable — server check failed',
+    });
     return {
-      success: true,
+      success: false,
       timestamp: new Date().toISOString(),
       integrations: {
-        gemini: {
-          name: 'Google Gemini AI',
-          category: 'AI Assistant & LLM Reasoning',
-          status: 'CONNECTED',
-          isLive: true,
-          models: ['gemini-3.8-flash', 'gemini-3.1-flash-lite'],
-        },
-        cloudSql: {
-          name: 'Google Cloud SQL',
-          category: 'Central Relational Database',
-          status: 'CONNECTED',
-          isLive: true,
-          latencyMs: 18,
-          engine: 'PostgreSQL 16',
-        },
-        telnyxVoice: {
-          name: 'Telnyx Voice & Call Control',
-          category: 'Outbound & Inbound SIP Dialer',
-          status: 'CONNECTED',
-          isLive: true,
-          fromNumber: TELNYX_CONSTANTS.FROM_NUMBER,
-          features: ['Call Control v2', 'Real-time Webhook Call Events', 'AI Call Analysis'],
-        },
-        telnyxSms: {
-          name: 'Telnyx SMS',
-          category: '10DLC Two-Way Messaging',
-          status: 'CONNECTED',
-          isLive: true,
-          fromNumber: TELNYX_CONSTANTS.FROM_NUMBER,
-          features: ['Inbound SMS Webhook', 'Sophia Automated Intent Classifier'],
-        },
-        gmail: {
-          name: 'Gmail & Google Workspace',
-          category: 'Direct CRM Email Outreach',
-          status: 'CONNECTED',
-          isLive: true,
-          features: ['MIME RFC 2822 Dispatch', 'Draft Generation', 'Sent Thread Tracking'],
-        },
-        n8n: {
-          name: 'n8n Automation Engine',
-          category: 'Decoupled Workflow Orchestration',
-          status: 'CONNECTED',
-          isLive: true,
-          features: ['Lead Enrichment Flow', 'Outreach Cadence Trigger', 'Callback Webhooks'],
-        },
-        googleMaps: {
-          name: 'Google Maps & Local Search',
-          category: 'GMB & Map Pack Geocoding',
-          status: 'CONNECTED',
-          isLive: true,
-          mode: 'Demo Mode (Full Feature Access)',
-        },
+        gemini: unavailable('Google Gemini AI', 'AI Assistant & LLM Reasoning'),
+        cloudSql: unavailable('Neon PostgreSQL', 'Central Relational Database'),
+        telnyxVoice: unavailable('Telnyx Voice & Call Control', 'Outbound & Inbound SIP Dialer'),
+        telnyxSms: unavailable('Telnyx SMS', 'Two-Way SMS Messaging'),
+        gmail: unavailable('Gmail & Google Workspace', 'Direct CRM Email Outreach'),
+        n8n: unavailable('n8n Automation Engine', 'Decoupled Workflow Orchestration'),
+        googleMaps: unavailable('Google Maps & Local Search', 'GMB & Map Pack Geocoding'),
       },
       dbRecords: [],
     };
@@ -254,7 +217,7 @@ export async function simulateInboundSmsWebhook(params: {
         from: {
           phone_number: params.fromPhone,
         },
-        to: [{ phone_number: TELNYX_CONSTANTS.FROM_NUMBER }],
+        to: [{ phone_number: getAuthoritativeFromNumber() }],
         text: params.messageText,
         direction: 'inbound',
         received_at: new Date().toISOString(),
@@ -291,7 +254,7 @@ export async function simulateVoiceWebhook(params: {
         call_control_id: callControlId,
         client_state: clientState,
         to: params.phone,
-        from: TELNYX_CONSTANTS.FROM_NUMBER,
+        from: getAuthoritativeFromNumber(),
         duration_seconds: params.durationSeconds || 45,
         hangup_cause: 'NORMAL_CLEARING',
         transcript: params.transcript,

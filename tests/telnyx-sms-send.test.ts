@@ -5,14 +5,18 @@ import {
   sendTelnyxSms,
   clearTelnyxSmsSenderCache,
 } from '../src/services/telnyxSmsSender.js';
-import { TELNYX_CONSTANTS } from '../src/config/telnyxConfig.js';
+// Batch 3: Telnyx identity is env-configured (no hardcoded production values).
+process.env.TELNYX_FROM_NUMBER = '+18333130053';
+process.env.TELNYX_MESSAGING_PROFILE_ID = 'test-messaging-profile-id';
+const TEST_FROM_NUMBER = '+18333130053';
+const TEST_PROFILE_ID = 'test-messaging-profile-id';
 import { app } from '../server.js';
 import {
   __resetInMemorySmsTestState,
   createDbLead,
   getDbLeadById,
 } from '../src/db/repository.js';
-import { setupTestAuth, setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
+import { setupTestAuth, setupTestTelnyxWebhookKeys, seedTestConsent } from './helpers/testAuthHelper.js';
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -71,11 +75,11 @@ test('Telnyx 403 error 10010 fails fast from +18333130053 without account auto-d
   assert.equal(res.outcome, 'FAILED');
   assert.equal(res.httpStatus, 403);
   assert.equal(res.telnyxErrorCode, '10010');
-  assert.equal(res.fromNumber, TELNYX_CONSTANTS.FROM_NUMBER);
+  assert.equal(res.fromNumber, TEST_FROM_NUMBER);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://api.telnyx.com/v2/messages');
-  assert.equal(calls[0].body.from, TELNYX_CONSTANTS.FROM_NUMBER);
-  assert.equal(calls[0].body.messaging_profile_id, TELNYX_CONSTANTS.MESSAGING_PROFILE_ID);
+  assert.equal(calls[0].body.from, TEST_FROM_NUMBER);
+  assert.equal(calls[0].body.messaging_profile_id, TEST_PROFILE_ID);
 });
 
 test('sendTelnyxSms rejects non-allowlisted sender numbers with 400 INVALID_SENDER before calling Telnyx', async () => {
@@ -104,6 +108,7 @@ test('sendTelnyxSms rejects non-allowlisted sender numbers with 400 INVALID_SEND
 
 test('API routes return JSON (never HTML) for unknown /api paths, malformed JSON, and rejected /api/sms/send', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+14052853816", "+15035550199", "+15037771234", "+17135550199", "+17136416738", "+18325550198"]);
   clearTelnyxSmsSenderCache();
   const auth = setupTestAuth();
 
@@ -243,8 +248,8 @@ test('Outbound Telnyx sender enforces authoritative profile & sender without pro
   const profileMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     profileAttempts += 1;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    assert.equal(body?.from, TELNYX_CONSTANTS.FROM_NUMBER);
-    assert.equal(body?.messaging_profile_id, TELNYX_CONSTANTS.MESSAGING_PROFILE_ID);
+    assert.equal(body?.from, TEST_FROM_NUMBER);
+    assert.equal(body?.messaging_profile_id, TEST_PROFILE_ID);
     return jsonResponse(403, {
       errors: [
         {
@@ -289,25 +294,30 @@ test('Outbound Telnyx sender enforces authoritative profile & sender without pro
   assert.equal(envAttempted, false);
 });
 
-test('getAuthoritativeFromNumber and getAuthoritativeMessagingProfileId always return TELNYX_CONSTANTS ignoring env overrides', async () => {
+test('Telnyx identity is env-driven and fails closed when unconfigured (batch 3)', async () => {
   const {
     getAuthoritativeFromNumber,
     getAuthoritativeMessagingProfileId,
-    TELNYX_CONSTANTS: CONSTS,
   } = await import('../src/config/telnyxConfig.js');
   const prevFrom = process.env.TELNYX_FROM_NUMBER;
   const prevProf = process.env.TELNYX_MESSAGING_PROFILE_ID;
   try {
     process.env.TELNYX_FROM_NUMBER = '+15037771234';
     process.env.TELNYX_MESSAGING_PROFILE_ID = 'override-profile';
-    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
-    assert.equal(getAuthoritativeMessagingProfileId(), CONSTS.MESSAGING_PROFILE_ID);
+    assert.equal(getAuthoritativeFromNumber(), '+15037771234');
+    assert.equal(getAuthoritativeMessagingProfileId(), 'override-profile');
 
+    // Deprecated / placeholder numbers are rejected, never substituted.
     process.env.TELNYX_FROM_NUMBER = '+14052853816';
-    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
-
+    assert.equal(getAuthoritativeFromNumber(), null);
     process.env.TELNYX_FROM_NUMBER = '+15035550199';
-    assert.equal(getAuthoritativeFromNumber(), CONSTS.FROM_NUMBER);
+    assert.equal(getAuthoritativeFromNumber(), null);
+
+    // Unconfigured = unavailable, not production fallback.
+    delete process.env.TELNYX_FROM_NUMBER;
+    delete process.env.TELNYX_MESSAGING_PROFILE_ID;
+    assert.equal(getAuthoritativeFromNumber(), null);
+    assert.equal(getAuthoritativeMessagingProfileId(), null);
   } finally {
     if (prevFrom === undefined) delete process.env.TELNYX_FROM_NUMBER;
     else process.env.TELNYX_FROM_NUMBER = prevFrom;
@@ -318,6 +328,7 @@ test('getAuthoritativeFromNumber and getAuthoritativeMessagingProfileId always r
 
 test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, application/vnd.api+json, and phone extensions', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+14052853816", "+15035550199", "+15037771234", "+17135550199", "+17136416738", "+18325550198"]);
   const {
     getDbAllSmsMessages,
     getDbUnreadSmsSummary,
@@ -417,7 +428,7 @@ test('Live Telnyx inbound & delivery webhooks work across all 4 aliases, applica
       assert.equal(statusBody.providerStatus, 'delivered');
 
       // Verify unread counts for both leads
-      const adminUser = { id: 1, role: 'super_admin' };
+      const adminUser = { id: 1, role: 'super_admin', organizationId: 1 };
       const unread = await getDbUnreadSmsSummary(adminUser);
       assert.equal(unread.unreadByLead[leadWithExt.leadId]?.unreadCount, 3);
       assert.equal(unread.unreadByLead[leadViaSms.leadId]?.unreadCount, 1);

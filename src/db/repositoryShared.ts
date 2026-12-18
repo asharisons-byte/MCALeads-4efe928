@@ -42,7 +42,10 @@ export function canUserAccessLead(
   lead: { assignedUserId?: number | null; organizationId?: number | null; deletedAt?: any }
 ): boolean {
   if (!lead || lead.deletedAt) return false;
-  const userOrgId = dbUser.organizationId != null ? Number(dbUser.organizationId) : 1;
+  if (dbUser.organizationId == null) return false;
+  const userOrgId = Number(dbUser.organizationId);
+  if (!Number.isInteger(userOrgId) || userOrgId <= 0) return false;
+  // Legacy leads with no organisation predate multi-tenancy and belong to org 1 only.
   const leadOrgId = lead.organizationId != null ? Number(lead.organizationId) : 1;
   if (userOrgId !== leadOrgId) {
     return false;

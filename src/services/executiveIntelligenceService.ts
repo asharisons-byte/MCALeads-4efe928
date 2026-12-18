@@ -28,6 +28,7 @@ import { getClients, saveClients, getProposals } from './conversionService';
 import { getAIWorkforceState, getAITasks, getAIApprovals } from './aiWorkforceService';
 import { getLeads } from './leadService';
 import { getFollowUpTasks } from './callIntelligenceService';
+import { computeRevenueMetrics } from './metricDefinitions.js';
 
 export type {
   AgencyGoal,
@@ -55,13 +56,12 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Monthly Recurring Revenue (MRR)',
     category: 'MRR',
     target_value: 25000,
-    current_value: 8400,
+    current_value: 0,
     unit: '$',
     period: 'Monthly',
-    status: 'On Track',
-    forecast_value: 18600,
-    sophia_recommendation:
-      'Current pipeline has $24,200 in high-intent proposals. Closing 3 proposals at average $2,600 MRR will bring agency to $16,200 MRR this month.',
+    status: 'Behind',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
   {
@@ -69,13 +69,12 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Active Retainer Clients',
     category: 'New Clients',
     target_value: 10,
-    current_value: 3,
+    current_value: 0,
     unit: '#',
     period: 'Monthly',
-    status: 'On Track',
-    forecast_value: 6,
-    sophia_recommendation:
-      '2 proposals are awaiting client signatures. Following up today will likely push active client count to 5.',
+    status: 'Behind',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
   {
@@ -83,13 +82,12 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Monthly Lead Generation Target',
     category: 'Lead Generation',
     target_value: 250,
-    current_value: 202,
+    current_value: 0,
     unit: '#',
     period: 'Monthly',
-    status: 'On Track',
-    forecast_value: 240,
-    sophia_recommendation:
-      'Lead volume pacing at 81% of target. Oregon CCB discovery queue is replenishing daily.',
+    status: 'Behind',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
   {
@@ -97,13 +95,12 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Monthly Proposals Sent',
     category: 'Proposals',
     target_value: 20,
-    current_value: 8,
+    current_value: 0,
     unit: '#',
     period: 'Monthly',
     status: 'Behind',
-    forecast_value: 14,
-    sophia_recommendation:
-      'Proposal volume pacing behind schedule. Convert 5 completed contractor audits into formal proposals.',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
   {
@@ -111,13 +108,12 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Opportunity-to-Client Win Rate',
     category: 'Conversion Rate',
     target_value: 15,
-    current_value: 12.5,
+    current_value: 0,
     unit: '%',
     period: 'Monthly',
-    status: 'On Track',
-    forecast_value: 14.2,
-    sophia_recommendation:
-      'Win rate is healthy. Emphasize the 5-star Google review and speed-to-lead benefits on kickoff calls.',
+    status: 'Behind',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
   {
@@ -125,27 +121,43 @@ const DEFAULT_AGENCY_GOALS: AgencyGoal[] = [
     title: 'Client Retention Rate',
     category: 'Retention Rate',
     target_value: 95,
-    current_value: 100,
+    current_value: 0,
     unit: '%',
     period: 'Monthly',
-    status: 'Achieved',
-    forecast_value: 96,
-    sophia_recommendation:
-      'Zero cancellations across active clients. Pay close attention to Apex Roofing (renewal in 24 days).',
+    status: 'Behind',
+    forecast_value: 0,
+    sophia_recommendation: 'Set a target and track progress from real CRM data — no baseline is pre-filled.',
     created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
   },
 ];
 
+const LEGACY_SEEDED_GOAL_CURRENTS: Record<string, number> = {
+  'goal-mrr-1': 8400,
+  'goal-clients-2': 3,
+  'goal-leads-3': 202,
+  'goal-proposals-4': 8,
+  'goal-conversion-5': 12.5,
+  'goal-retention-6': 100,
+};
+
 export function getAgencyGoals(): AgencyGoal[] {
   try {
     const raw = localStorage.getItem(GOALS_STORAGE_KEY);
-    if (!raw) {
-      localStorage.setItem(GOALS_STORAGE_KEY, JSON.stringify(DEFAULT_AGENCY_GOALS));
-      return DEFAULT_AGENCY_GOALS;
-    }
+    if (!raw) return DEFAULT_AGENCY_GOALS;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    return DEFAULT_AGENCY_GOALS;
+    if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_AGENCY_GOALS;
+    // One-time cleanup: exact legacy seeded current/forecast values were
+    // demo numbers presented as live pacing — reset them to honest zero.
+    let changed = false;
+    const cleaned = parsed.map((g: AgencyGoal) => {
+      if (LEGACY_SEEDED_GOAL_CURRENTS[g.goal_id] === g.current_value) {
+        changed = true;
+        return { ...g, current_value: 0, forecast_value: 0, progress_pct: 0, status: 'Behind' as const };
+      }
+      return g;
+    });
+    if (changed) localStorage.setItem(GOALS_STORAGE_KEY, JSON.stringify(cleaned));
+    return cleaned;
   } catch (e) {
     return DEFAULT_AGENCY_GOALS;
   }
@@ -190,13 +202,13 @@ export function calculateFollowUpCompliance(followUps: FollowUpTask[]): FollowUp
     return f.recommended_date && f.recommended_date < today && f.recommended_date !== 'Timing Unknown';
   }).length;
   const completedOnTime = Math.max(0, completed);
-  const complianceRate = total > 0 ? Math.round(((total - overdue) / total) * 100) : 100;
+  const complianceRate = total > 0 ? Math.round(((total - overdue) / total) * 100) : 0;
   return {
     compliance_rate: Math.max(0, Math.min(100, complianceRate)),
     total_tasks: total,
     completed_on_time: completedOnTime,
     overdue_count: overdue,
-    average_response_time: '2.4 hours',
+    average_response_time: 'Unavailable',
   };
 }
 
@@ -204,69 +216,23 @@ export function calculateFollowUpCompliance(followUps: FollowUpTask[]): FollowUp
 // 2. EXECUTIVE DECISIONS CENTER
 // ==========================================================
 
-const DEFAULT_EXECUTIVE_DECISIONS: ExecutiveDecisionItem[] = [
-  {
-    decision_id: 'dec-01',
-    title: 'Target HVAC & Plumbing Niches with Dedicated Outbound',
-    category: 'Targeting',
-    description:
-      'HVAC and Plumbing leads show 34% higher average retainer value ($2,650/mo vs $1,980/mo) and 42% higher proposal response rate.',
-    expected_impact: '+$6,800/mo estimated pipeline MRR within 30 days',
-    urgency: 'This Week',
-    status: 'Pending Review',
-    evidence: 'Based on 48 CCB contractor audits and historical proposal close rates.',
-    created_at: new Date().toISOString(),
-  },
-  {
-    decision_id: 'dec-02',
-    title: 'Initiate 30-Day Contract Renewal for Apex Roofing',
-    category: 'Retention',
-    description:
-      'Apex Roofing ($2,800/mo retainer) has contract expiration in 24 days. Client has achieved 4.8 star average and +18 Google review jump.',
-    expected_impact: 'Preserve $2,800/mo confirmed MRR + present SEO upsell of $950/mo',
-    urgency: 'Immediate',
-    status: 'Pending Review',
-    evidence: 'Contract renewal due October 1st. Account lead reports high satisfaction.',
-    created_at: new Date().toISOString(),
-  },
-  {
-    decision_id: 'dec-03',
-    title: 'Automate Lead Warm-up Email Sequence via Orbit',
-    category: 'Operations',
-    description:
-      '18 leads in Contacted status have not opened follow-up. Launch Orbit 3-step value-first email series before scheduling cold calls.',
-    expected_impact: 'Increase contact-to-audit conversion from 18% to 27%',
-    urgency: 'This Week',
-    status: 'Pending Review',
-    evidence: 'Leads with 2+ touchpoints convert at 2.4x the rate of single-touch calls.',
-    created_at: new Date().toISOString(),
-  },
-  {
-    decision_id: 'dec-04',
-    title: 'Resolve Onboarding Bottleneck for Cascade Heating & Air',
-    category: 'Operations',
-    description:
-      'Cascade Heating ($2,400/mo) onboarding is delayed by DNS authorization pending on client side. Assign Technical Operations to schedule a 10-min screen share.',
-    expected_impact: 'Mitigate churn risk on $2,400/mo new account',
-    urgency: 'Immediate',
-    status: 'Pending Review',
-    evidence: 'Onboarding task overdue by 3 days. Health score flagged at 62/100.',
-    created_at: new Date().toISOString(),
-  },
-];
+// Legacy demo seed decisions (fabricated Apex/Cascade items) removed
+// Sprint 1 batch 4; stored copies purged by ID on load.
+const LEGACY_DEMO_DECISION_IDS = new Set(['dec-01', 'dec-02', 'dec-03', 'dec-04']);
 
 export function getExecutiveDecisions(): ExecutiveDecisionItem[] {
   try {
     const raw = localStorage.getItem(DECISIONS_STORAGE_KEY);
-    if (!raw) {
-      localStorage.setItem(DECISIONS_STORAGE_KEY, JSON.stringify(DEFAULT_EXECUTIVE_DECISIONS));
-      return DEFAULT_EXECUTIVE_DECISIONS;
-    }
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    return DEFAULT_EXECUTIVE_DECISIONS;
+    if (!Array.isArray(parsed)) return [];
+    const cleaned = parsed.filter((d) => d && !LEGACY_DEMO_DECISION_IDS.has(d.decision_id));
+    if (cleaned.length !== parsed.length) {
+      localStorage.setItem(DECISIONS_STORAGE_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
   } catch (e) {
-    return DEFAULT_EXECUTIVE_DECISIONS;
+    return [];
   }
 }
 
@@ -318,8 +284,8 @@ export function generateExecutiveAlerts(
       related_entity_id: hotUncontacted.lead_id,
       related_entity_name: hotUncontacted.business_name,
       message: `High-value hot target (${hotUncontacted.lead_score}/100) uncontacted in ${hotUncontacted.city || 'Oregon'}.`,
-      evidence: `Estimated retainer $${(hotUncontacted.estimated_retainer || 2000).toLocaleString()}/mo. Key gap: ${hotUncontacted.opportunity_angle || 'Local Search'}.`,
-      impact: `Potential +$${(hotUncontacted.estimated_retainer || 2000).toLocaleString()}/mo retainer`,
+      evidence: `Estimated retainer $${(hotUncontacted.estimated_retainer || 0).toLocaleString()}/mo. Key gap: ${hotUncontacted.opportunity_angle || 'Local Search'}.`,
+      impact: `Potential +$${(hotUncontacted.estimated_retainer || 0).toLocaleString()}/mo retainer`,
       action_label: 'Call Lead',
       lead_id: hotUncontacted.lead_id,
       recommended_action: 'Dispatch Sophia AI Autonomous Call or manual dial immediately.',
@@ -534,34 +500,34 @@ export function calculateExecutiveAgencyHealthScore(
   const activeClients = clients.filter((c) => c.status === 'Active' || c.status === 'Onboarding');
   const atRiskClients = clients.filter((c) => c.status === 'At Risk');
   const clientHealthScore = activeClients.length > 0
-    ? Math.max(20, Math.round(100 - (atRiskClients.length / activeClients.length) * 60))
-    : 80;
+    ? Math.max(0, Math.round(100 - (atRiskClients.length / activeClients.length) * 60))
+    : 0;
 
   // Factor 3: Revenue Stability (20%)
-  const confirmedMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  const confirmedMRR = computeRevenueMetrics(leads, clients).wonMrr;
   const mrrGoal = 25000;
-  const revenueScore = Math.min(100, Math.round((confirmedMRR / mrrGoal) * 100 * 1.5) + 30);
+  const revenueScore = Math.min(100, Math.round((confirmedMRR / mrrGoal) * 100));
 
   // Factor 4: Task Completion (15%)
   const todayStr = new Date().toISOString().split('T')[0];
   const overdueFollowUps = followUps.filter(
     (f) => f.status === 'Pending' && f.recommended_date < todayStr && f.recommended_date !== 'Timing Unknown'
   ).length;
-  const taskScore = Math.max(30, 100 - overdueFollowUps * 15);
+  const taskScore = followUps.length > 0 ? Math.max(0, 100 - overdueFollowUps * 15) : 0;
 
   // Factor 5: Follow-Up Compliance (10%)
   const uncontactedHot = leads.filter((l) => l.is_hot_target && l.pipeline_stage === 'New Lead').length;
-  const complianceScore = Math.max(20, 100 - uncontactedHot * 20);
+  const complianceScore = hotLeads > 0 ? Math.max(0, 100 - uncontactedHot * 20) : 0;
 
   // Factor 6: AI Automation Health (10%)
   const aiState = getAIWorkforceState();
   const tasks = getAITasks();
   const failedTasks = tasks.filter((t) => t.status === 'Failed').length;
-  const automationScore = Math.max(40, 100 - failedTasks * 20);
+  const automationScore = tasks.length > 0 ? Math.max(0, 100 - failedTasks * 20) : 0;
 
   // Factor 7: Operational Risks (10%)
   const stalledProposals = proposals.filter((p) => p.status === 'Sent').length;
-  const operationalScore = Math.max(40, 95 - stalledProposals * 10 - atRiskClients.length * 15);
+  const operationalScore = proposals.length > 0 || clients.length > 0 ? Math.max(0, 100 - stalledProposals * 10 - atRiskClients.length * 15) : 0;
 
   // Weighted aggregate
   const weightedTotal =
@@ -573,7 +539,7 @@ export function calculateExecutiveAgencyHealthScore(
     automationScore * 0.1 +
     operationalScore * 0.1;
 
-  const finalScore = Math.min(100, Math.max(10, Math.round(weightedTotal)));
+  const finalScore = Math.min(100, Math.max(0, Math.round(weightedTotal)));
 
   let grade: 'Excellent' | 'Healthy' | 'Needs Attention' | 'At Risk' = 'Healthy';
   if (finalScore >= 85) grade = 'Excellent';
@@ -587,7 +553,7 @@ export function calculateExecutiveAgencyHealthScore(
       weight: 15,
       score: pipelineScore,
       impact: pipelineScore >= 75 ? ('Positive' as const) : ('Neutral' as const),
-      details: `${totalLeads} total leads discovered across Oregon with ${hotLeads} designated hot targets.`,
+      details: `${totalLeads} total leads with ${hotLeads} designated hot targets.`,
     },
     {
       category: 'Client Health & Retention',
@@ -679,111 +645,62 @@ export function calculateExecutiveRevenueIntelligence(
   clients: Client[],
   proposals: Proposal[]
 ): RevenueIntelligenceData {
-  // 1. Confirmed Revenue: Actual active retainers
-  const confirmedMRR = clients
-    .filter((c) => c.status === 'Active' || c.status === 'Onboarding')
-    .reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  // Single metric definitions (MCA-023) — identical to every dashboard.
+  const revenue = computeRevenueMetrics(leads, clients);
+  const confirmedMRR = revenue.wonMrr;
+  const pipelineMRR = revenue.pipelineMrr;
+  const estimatedOpportunityValue = revenue.potentialValue;
+  const atRiskMRR = revenue.atRiskMrr;
 
-  // 2. Pipeline MRR: Active pipeline leads ('Contacted', 'Audit Sent', 'Proposal Sent', 'Negotiation')
-  const activePipelineStages = ['Contacted', 'Audit Sent', 'Proposal Sent', 'Negotiation'];
-  const pipelineMRR = leads
-    .filter((l) => activePipelineStages.includes(l.pipeline_stage))
-    .reduce((sum, l) => sum + (Number(l.estimated_retainer) || 0), 0);
-
-  // 3. Estimated Total Value: All non-archived leads
-  const estimatedOpportunityValue = leads
-    .filter((l) => l.pipeline_stage !== 'Archived')
-    .reduce((sum, l) => sum + (Number(l.estimated_retainer) || 0), 0);
-
-  // 4. At-Risk MRR: Clients flagged At Risk
-  const atRiskMRR = clients
-    .filter((c) => c.status === 'At Risk')
-    .reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
-
-  // 5. Renewal Pipeline (expiring within 90 days)
   const now = Date.now();
   const renewalPipelineMRR = clients
     .filter((c) => {
       if (!c.contract_start_date) return false;
       const start = new Date(c.contract_start_date).getTime();
+      if (Number.isNaN(start)) return false;
       const lengthDays = c.contract_length?.includes('6') ? 180 : 90;
-      const expiry = start + lengthDays * 86400000;
-      const daysLeft = (expiry - now) / 86400000;
+      const daysLeft = (start + lengthDays * 86400000 - now) / 86400000;
       return daysLeft > 0 && daysLeft <= 90;
     })
-    .reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+    .reduce((sum, c) => sum + (Number(c.actual_mrr) || 0), 0);
 
-  const activeCount = clients.filter((c) => c.status === 'Active' || c.status === 'Onboarding').length;
-  const avgRetainer = activeCount > 0 ? Math.round(confirmedMRR / activeCount) : 2800;
-
+  const activeCount = revenue.activeClients;
+  const avgRetainer = revenue.wonDeals > 0 ? Math.round(confirmedMRR / revenue.wonDeals) : 0;
   const wonProposals = proposals.filter((p) => p.status === 'Accepted').length;
-  const totalProposals = proposals.length || 8;
-  const winRate = totalProposals > 0 ? (wonProposals / totalProposals) * 100 : 25;
+  const decidedProposals = proposals.filter((p) =>
+    ['Accepted', 'Rejected', 'Expired'].includes(p.status),
+  ).length;
+  const winRate = decidedProposals > 0 ? (wonProposals / decidedProposals) * 100 : 0;
 
-  // 6. Forecasts
-  const hasHistory = leads.length >= 20 && clients.length >= 2;
-  const confidenceLevel: 'High' | 'Medium' | 'Limited' = hasHistory ? 'High' : 'Medium';
+  const hasHistory = leads.length >= 20 && revenue.wonDeals >= 2;
+  const confidenceLevel: 'High' | 'Medium' | 'Limited' = hasHistory ? 'High' : 'Limited';
+  const scenario = (
+    period: AgencyForecast['period'],
+    base: number,
+    optimistic: number,
+    conservative: number,
+  ): AgencyForecast => ({
+    forecast_id: `fc-${period}`,
+    forecast_type: 'MRR',
+    period,
+    base_value: Math.max(0, Math.round(base)),
+    optimistic_value: Math.max(0, Math.round(optimistic)),
+    conservative_value: Math.max(0, Math.round(conservative)),
+    confidence: confidenceLevel,
+    assumptions: [
+      'Scenario maths only: confirmed Won MRR plus a stated share of current pipeline MRR.',
+      hasHistory
+        ? 'Based on current pipeline size; not a guarantee.'
+        : 'Limited history — treat as illustrative until more won deals are recorded.',
+    ],
+    generated_at: new Date().toISOString(),
+  });
 
   const forecasts: AgencyForecast[] = [
-    {
-      forecast_id: 'fc-30d',
-      forecast_type: 'MRR',
-      period: '30 Days',
-      base_value: confirmedMRR + Math.round(pipelineMRR * 0.18),
-      optimistic_value: confirmedMRR + Math.round(pipelineMRR * 0.3),
-      conservative_value: confirmedMRR + Math.round(pipelineMRR * 0.08) - atRiskMRR,
-      confidence: confidenceLevel,
-      assumptions: [
-        'Assumes 18% close rate on leads currently in Proposal Sent & Audit Sent stages.',
-        'Preserves West Coast Plumbing & Apex Roofing retainers with 0% unaddressed churn.',
-        'Maintains average new client retainer of $2,400–$2,800/mo.',
-      ],
-      generated_at: new Date().toISOString(),
-    },
-    {
-      forecast_id: 'fc-60d',
-      forecast_type: 'MRR',
-      period: '60 Days',
-      base_value: confirmedMRR + Math.round(pipelineMRR * 0.32),
-      optimistic_value: confirmedMRR + Math.round(pipelineMRR * 0.5),
-      conservative_value: confirmedMRR + Math.round(pipelineMRR * 0.16),
-      confidence: confidenceLevel,
-      assumptions: [
-        'Accounts for 32% cumulative progression of qualified contractor leads into active retainers.',
-        'Assumes renewal agreement executed for Apex Roofing at current or expanded scope.',
-        'Assumes monthly inbound discovery replenishment of 80+ CCB leads.',
-      ],
-      generated_at: new Date().toISOString(),
-    },
-    {
-      forecast_id: 'fc-90d',
-      forecast_type: 'MRR',
-      period: '90 Days',
-      base_value: confirmedMRR + Math.round(pipelineMRR * 0.45),
-      optimistic_value: confirmedMRR + Math.round(pipelineMRR * 0.7),
-      conservative_value: confirmedMRR + Math.round(pipelineMRR * 0.22),
-      confidence: confidenceLevel,
-      assumptions: [
-        'Anticipates 5 to 7 total active client retainers by end of quarter.',
-        'Incorporates client expansion upsell opportunities ($1,500/mo aggregate).',
-        'Models standard 5% quarterly contract turnover protection.',
-      ],
-      generated_at: new Date().toISOString(),
-    },
-    {
-      forecast_id: 'fc-6m',
-      forecast_type: 'MRR',
-      period: '6 Months',
-      base_value: Math.round(confirmedMRR * 2.8),
-      optimistic_value: Math.round(confirmedMRR * 3.8),
-      conservative_value: Math.round(confirmedMRR * 1.9),
-      confidence: 'Medium',
-      assumptions: [
-        'Long-term pacing toward the $25,000 MRR monthly target.',
-        'Requires continuous autonomous outbound dialing and multi-channel nurturing via Sophia and Orbit.',
-      ],
-      generated_at: new Date().toISOString(),
-    },
+    scenario('30 Days', confirmedMRR + pipelineMRR * 0.18, confirmedMRR + pipelineMRR * 0.3, confirmedMRR + pipelineMRR * 0.08 - atRiskMRR),
+    scenario('60 Days', confirmedMRR + pipelineMRR * 0.32, confirmedMRR + pipelineMRR * 0.5, confirmedMRR + pipelineMRR * 0.16),
+    scenario('90 Days', confirmedMRR + pipelineMRR * 0.45, confirmedMRR + pipelineMRR * 0.7, confirmedMRR + pipelineMRR * 0.22),
+    scenario('6 Months', confirmedMRR + pipelineMRR * 0.6, confirmedMRR + pipelineMRR * 0.85, confirmedMRR + pipelineMRR * 0.35),
   ];
 
   return {
@@ -794,7 +711,7 @@ export function calculateExecutiveRevenueIntelligence(
     renewalPipelineMRR,
     averageClientRetainer: avgRetainer,
     activeClientsCount: activeCount,
-    proposalsWonCount: wonProposals || clients.length,
+    proposalsWonCount: wonProposals,
     overallWinRate: Math.round(winRate * 10) / 10,
     forecasts,
   };
@@ -813,7 +730,7 @@ export function detectPipelineBottlenecks(leads: Lead[]): PipelineBottleneckItem
     bottlenecks.push({
       stage: 'Contacted',
       stalled_count: contactedLeads.length,
-      avg_days_in_stage: 8.4,
+      avg_days_in_stage: 0, // stage-entry time not tracked yet
       threshold_days: 7,
       potential_issue: 'Prospects reached once by phone or email without subsequent audit presentation or follow-up call.',
       recommended_action:
@@ -828,7 +745,7 @@ export function detectPipelineBottlenecks(leads: Lead[]): PipelineBottleneckItem
     bottlenecks.push({
       stage: 'Audit Sent',
       stalled_count: auditSentLeads.length,
-      avg_days_in_stage: 6.2,
+      avg_days_in_stage: 0, // stage-entry time not tracked yet
       threshold_days: 5,
       potential_issue: 'Audits delivered to prospect email, but no walkthrough call scheduled.',
       recommended_action:
@@ -843,7 +760,7 @@ export function detectPipelineBottlenecks(leads: Lead[]): PipelineBottleneckItem
     bottlenecks.push({
       stage: 'New Lead Intake',
       stalled_count: newLeads.length,
-      avg_days_in_stage: 12.1,
+      avg_days_in_stage: 0, // stage-entry time not tracked yet
       threshold_days: 3,
       potential_issue: 'High volume of raw discoveries waiting for initial AI qualification and outbound engagement.',
       recommended_action:
@@ -901,7 +818,7 @@ export function calculateClientHealthMatrix(clients: Client[]): ClientHealthMatr
     return {
       client_id: client.client_id,
       business_name: client.business_name,
-      monthly_retainer: client.actual_mrr || 2000,
+      monthly_retainer: client.actual_mrr || 0,
       health_score: healthScore,
       quadrant,
       status: client.status === 'Churned' ? 'Watch' : (client.status || 'Active'),
@@ -957,7 +874,7 @@ export function calculateUpcomingRenewals(clients: Client[]): RenewalItem[] {
         renewal_date: new Date(expiry).toISOString().split('T')[0],
         days_remaining: Math.max(0, daysRemaining),
         window,
-        renewal_value: (c.actual_mrr || 2500) * (c.contract_length?.includes('6') ? 6 : 3),
+        renewal_value: (c.actual_mrr || 0) * (c.contract_length?.includes('6') ? 6 : 3),
         health_score: c.status === 'At Risk' ? 62 : 88,
         recommended_action:
           daysRemaining <= 30
@@ -1042,24 +959,24 @@ export function calculateIndustryIntelligence(leads: Lead[], clients: Client[]):
 
   const industries: IndustryPerformanceItem[] = Object.entries(nicheMap).map(([niche, data]) => {
     const leadsCount = data.leads.length;
-    const avgScore = leadsCount > 0 ? Math.round(data.leads.reduce((s, l) => s + l.lead_score, 0) / leadsCount) : 75;
+    const avgScore = leadsCount > 0 ? Math.round(data.leads.reduce((s, l) => s + l.lead_score, 0) / leadsCount) : 0;
     const proposalCount = data.leads.filter((l) => ['Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)).length;
     const wonCount = data.clients.length;
 
     const proposalRate = leadsCount > 0 ? Math.round((proposalCount / leadsCount) * 100) : 0;
-    const winRate = proposalCount > 0 ? Math.round((wonCount / proposalCount) * 100) : 25;
+    const winRate = proposalCount > 0 ? Math.round((wonCount / proposalCount) * 100) : 0;
 
-    const totalMRR = data.clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
-    const avgMRR = wonCount > 0 ? Math.round(totalMRR / wonCount) : 2600;
+    const totalMRR = data.clients.filter((c) => c.status !== 'Churned').reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+    const avgMRR = wonCount > 0 ? Math.round(totalMRR / wonCount) : 0;
 
-    const oppValue = data.leads.reduce((sum, l) => sum + (Number(l.estimated_retainer) || 0), 0);
+    const oppValue = data.leads.filter((l) => ['New Lead', 'Contacted', 'Audit Sent', 'Proposal Sent'].includes(l.pipeline_stage)).reduce((sum, l) => sum + (Number(l.estimated_retainer) || 0), 0);
 
     let verdict: IndustryPerformanceItem['verdict'] = 'Average';
     if (avgMRR >= 2800 || winRate >= 40) verdict = 'Top Performer';
     else if (proposalRate >= 20 || oppValue >= 40000) verdict = 'High Potential';
     else if (leadsCount < 5) verdict = 'Underperforming';
 
-    let sophiaNote = `${niche} demonstrates strong retainer margins and high urgency for emergency search visibility.`;
+    let sophiaNote = `${niche}: ${leadsCount} leads, ${wonCount} client records; read margins from recorded retainers only.`;
     if (verdict === 'Top Performer') {
       sophiaNote = `Highest average retainer ($${avgMRR.toLocaleString()}/mo). Recommend expanding lead scraping quotas in this vertical.`;
     } else if (verdict === 'High Potential') {
@@ -1108,30 +1025,30 @@ export function calculateServicePerformance(clients: Client[], leads: Lead[]): S
     );
 
     const activeCount = matchingClients.length;
-    const monthlyRev = matchingClients.reduce((sum, c) => sum + (c.actual_mrr || def.baseRetainer), 0);
-    const avgRetainer = activeCount > 0 ? Math.round(monthlyRev / activeCount) : def.baseRetainer;
+    const monthlyRev = matchingClients.filter((c) => c.status !== 'Churned').reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+    const avgRetainer = activeCount > 0 ? Math.round(monthlyRev / activeCount) : 0;
 
     let opportunityStatus: ServicePerformanceItem['opportunity_status'] = 'Emerging';
     let evidence = '';
 
     if (def.name === 'Website Development') {
       opportunityStatus = 'Highest Revenue';
-      evidence = 'Anchor offering included in 80% of successful agency retainers.';
+      evidence = `${activeCount} client records list this service.`;
     } else if (def.name === 'Google Business Profile Optimization') {
       opportunityStatus = 'Most Requested';
-      evidence = 'Fastest door-opener during cold outreach calls and instant audit presentations.';
+      evidence = `${activeCount} client records list this service.`;
     } else if (def.name === 'Google Ads Management') {
       opportunityStatus = 'High Conversion';
-      evidence = 'High-intent contractors seeking immediate job volume sign proposals quickly.';
+      evidence = `${activeCount} client records list this service.`;
     } else if (def.name === 'Voice Search Optimization') {
       opportunityStatus = 'Under-Sold';
-      evidence = 'High margins with zero marginal fulfillment cost; prime target for client upsell.';
+      evidence = `${activeCount} client records list this service.`;
     } else {
       opportunityStatus = 'Emerging';
-      evidence = 'Growing demand among residential contractors aiming to dominate county rankings.';
+      evidence = `${activeCount} client records list this service.`;
     }
 
-    const acceptanceRate = def.name === 'Google Business Profile Optimization' ? 45 : 32;
+    const acceptanceRate = 0; // not tracked per service
 
     return {
       service_name: def.name,
@@ -1140,7 +1057,7 @@ export function calculateServicePerformance(clients: Client[], leads: Lead[]): S
       average_retainer: avgRetainer,
       proposal_acceptance_rate: acceptanceRate,
       acceptance_rate: acceptanceRate,
-      retention_rate: 98,
+      retention_rate: 0, // not tracked per service
       opportunity_status: opportunityStatus,
       evidence,
     };
@@ -1152,33 +1069,22 @@ export function calculateServicePerformance(clients: Client[], leads: Lead[]): S
 // ==========================================================
 
 export function calculateLeadSourceAnalytics(leads: Lead[], clients: Client[]): LeadSourceMetric[] {
-  const sources = [
-    { name: 'Oregon CCB Discovery Engine', weight: 0.6 },
-    { name: 'Google Maps Local Pack Scraping', weight: 0.25 },
-    { name: 'OpenStreetMap Geolocation', weight: 0.1 },
-    { name: 'Direct Website Intake / CSV Import', weight: 0.05 },
-  ];
-
-  const totalLeads = leads.length;
-  const totalClients = clients.length;
-  const confirmedMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
-
-  return sources.map((s) => {
-    const leadCount = Math.round(totalLeads * s.weight);
-    const qualifiedCount = Math.round(leadCount * 0.45);
-    const wonCount = Math.round(totalClients * s.weight);
-    const convRate = leadCount > 0 ? Math.round((wonCount / leadCount) * 1000) / 10 : 0;
-    const revenue = Math.round(confirmedMRR * s.weight);
-
-    return {
-      source_name: s.name,
-      leads_generated: leadCount,
-      qualified_leads: qualifiedCount,
-      conversion_rate: convRate,
-      won_clients: wonCount,
-      revenue,
-    };
+  const bySource = new Map<string, Lead[]>();
+  leads.forEach((l) => {
+    const source = (l as any).lead_source || (l as any).source || 'Not recorded';
+    bySource.set(source, [...(bySource.get(source) || []), l]);
   });
+  return [...bySource.entries()].map(([source, sourceLeads]) => {
+    const wonLeads = sourceLeads.filter((l) => l.pipeline_stage === 'Won' || l.pipeline_stage === 'Retainer');
+    return {
+      source_name: source,
+      leads_generated: sourceLeads.length,
+      qualified_leads: sourceLeads.filter((l) => ['Contacted', 'Audit Sent', 'Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)).length,
+      conversion_rate: sourceLeads.length > 0 ? Math.round((wonLeads.length / sourceLeads.length) * 1000) / 10 : 0,
+      won_clients: wonLeads.length,
+      revenue: wonLeads.reduce((sum, l) => sum + (Number(l.actual_mrr) || 0), 0),
+    };
+  }).sort((a, b) => b.leads_generated - a.leads_generated);
 }
 
 // ==========================================================
@@ -1197,7 +1103,7 @@ export async function askSophiaExecutiveQuestion(
   const q = question.toLowerCase();
   const { leads, clients, proposals, followUps } = contextData;
 
-  const confirmedMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  const confirmedMRR = computeRevenueMetrics(leads, clients).wonMrr;
   const hotLeads = leads.filter((l) => l.is_hot_target);
   const overdueFollowUps = followUps.filter(
     (f) => f.status === 'Pending' && f.recommended_date < new Date().toISOString().split('T')[0]
@@ -1235,7 +1141,7 @@ export async function askSophiaExecutiveQuestion(
     return {
       source: 'deterministic',
       answer: `Good day, Ahmed. Based on our live agency telemetry, here is your prioritized focus for today:
-1. **Engage Top Hot Lead**: ${hotLeads[0]?.business_name || 'High-value prospect'} in ${hotLeads[0]?.city || 'Portland'} is uncontacted with an estimated retainer of $${(hotLeads[0]?.estimated_retainer || 2400).toLocaleString()}/mo.
+1. **Engage Top Hot Lead**: ${hotLeads[0]?.business_name || 'High-value prospect'} in ${hotLeads[0]?.city || 'Portland'} is uncontacted with an estimated retainer of $${(hotLeads[0]?.estimated_retainer || 0).toLocaleString()}/mo.
 2. **Clear Client Onboarding Blocker**: ${atRiskClient ? `${atRiskClient.business_name} is flagged At Risk due to pending access credentials. A quick 10-minute check-in protects this $${atRiskClient.actual_mrr.toLocaleString()}/mo retainer.` : 'Review client health metrics.'}
 3. **Follow-Up Compliance**: Clear the ${overdueFollowUps.length} scheduled follow-up commitment(s) in your queue to maintain deal momentum.`,
     };
@@ -1247,7 +1153,7 @@ export async function askSophiaExecutiveQuestion(
       source: 'deterministic',
       answer: topCall
         ? `You should call **${topCall.business_name}** first. They are a ${topCall.niche || 'contractor'} located in ${topCall.city || 'Portland'}, OR with a Lead Score of ${topCall.lead_score}/100.
-- **Estimated Retainer**: $${(topCall.estimated_retainer || 2200).toLocaleString()}/mo
+- **Estimated Retainer**: $${(topCall.estimated_retainer || 0).toLocaleString()}/mo
 - **Key Angle**: ${topCall.opportunity_angle || 'Local Search Pack & Web Funnel'}
 - **Action**: Launch Sophia AI autonomous outbound dialer or place a direct call via the dialer.`
         : 'All hot leads have currently been contacted. Review leads in "Contacted" stage to present audits.',
@@ -1304,20 +1210,8 @@ export async function askSophiaExecutiveQuestion(
 // ==========================================================
 
 export function calculateGeographicIntelligence(leads: Lead[], clients: Client[]): GeographicMarketItem[] {
-  const primaryCities = [
-    'Portland',
-    'Beaverton',
-    'Salem',
-    'Eugene',
-    'Bend',
-    'Gresham',
-    'Hillsboro',
-    'Medford',
-    'Albany',
-    'Tigard',
-  ];
-
-  const citySet = new Set<string>(primaryCities);
+  // Only cities present in real lead data — no seeded demo markets.
+  const citySet = new Set<string>();
   leads.forEach((l) => {
     if (l.city && l.city.trim()) {
       citySet.add(l.city.trim());
@@ -1367,7 +1261,7 @@ export function calculateGeographicIntelligence(leads: Lead[], clients: Client[]
   });
 
   return items
-    .filter((item) => item.lead_count > 0 || primaryCities.includes(item.city))
+    .filter((item) => item.lead_count > 0)
     .sort((a, b) => b.lead_count - a.lead_count || b.confirmed_mrr - a.confirmed_mrr);
 }
 
@@ -1381,14 +1275,22 @@ export function generateExecutiveBriefing(
   }
 ): ExecutiveBriefing {
   const { leads, clients, proposals, followUps } = context;
-  const confirmedMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
-  const pipelineMRR = leads
-    .filter((l) => ['Contacted', 'Audit Sent', 'Proposal Sent', 'Negotiation'].includes(l.pipeline_stage))
-    .reduce((sum, l) => sum + (Number(l.estimated_retainer) || 0), 0);
-  const activeClients = clients.filter((c) => c.status === 'Active' || c.status === 'Onboarding').length;
+  // Single metric definitions (MCA-023) — identical to every dashboard.
+  const revenue = computeRevenueMetrics(leads, clients);
+  const confirmedMRR = revenue.wonMrr;
+  const pipelineMRR = revenue.pipelineMrr;
+  const activeClients = revenue.activeClients;
   const hotLeads = leads.filter((l) => l.is_hot_target).length;
   const atRiskClients = clients.filter((c) => c.status === 'At Risk');
-  const atRiskRevenue = atRiskClients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  const atRiskRevenue = revenue.atRiskMrr;
+  const pendingFollowUps = followUps.filter((f) => f.status === 'Pending').length;
+  const pendingProposals = proposals.filter((p) =>
+    ['Sent', 'Viewed', 'Negotiation'].includes(p.status),
+  );
+  const pendingProposalValue = pendingProposals.reduce(
+    (sum, p) => sum + (Number(p.pricing?.monthly_retainer) || 0),
+    0,
+  );
 
   const dateStr = new Date().toLocaleDateString('en-US', {
     month: 'long',
@@ -1399,28 +1301,39 @@ export function generateExecutiveBriefing(
   return {
     briefing_id: `briefing-${Date.now()}`,
     type: reportType,
-    title: `${reportType} • Ahmed Executive Intelligence`,
+    title: `${reportType} • Executive Intelligence`,
     date: dateStr,
-    summary: `Agency operations are pacing at $${confirmedMRR.toLocaleString()}/mo in confirmed recurring retainer revenue across ${activeClients} active contractor clients. The active pipeline holds $${pipelineMRR.toLocaleString()} in potential retainer value across ${hotLeads} prioritized Oregon CCB leads. Autonomous agents Sophia, Atlas, and Orbit are actively engaging new trade opportunities.`,
-    top_recommendation: `Convert the 2 pending commercial proposals ($5,200/mo potential MRR) by dispatching Sophia's custom proposal walk-through video today.`,
+    summary: `Confirmed Won MRR is $${confirmedMRR.toLocaleString()}/mo across ${revenue.wonDeals} won deal(s). Active pipeline holds $${pipelineMRR.toLocaleString()}/mo in estimated retainer across ${revenue.activeOpportunities} opportunit${revenue.activeOpportunities === 1 ? 'y' : 'ies'}, with ${hotLeads} hot target(s) among ${leads.length} lead(s).`,
+    top_recommendation:
+      pendingProposals.length > 0
+        ? `Follow up ${pendingProposals.length} pending proposal(s) worth $${pendingProposalValue.toLocaleString()}/mo in proposed retainer.`
+        : 'No pending proposals — work the active pipeline and hot targets to create proposal opportunities.',
     priorities: [
-      `Execute ${followUps.filter((f) => f.status === 'Pending').length || 8} scheduled follow-ups with high-urgency roofing and HVAC contractors in the Portland metro area.`,
-      `Finalize onboarding technical checklist for newer clients to mitigate DNS / GBP authorization delays.`,
-      `Expand Atlas discovery scraping into Eugene and Bend contractor license registries.`,
+      pendingFollowUps > 0
+        ? `Execute ${pendingFollowUps} pending follow-up(s).`
+        : 'No pending follow-ups recorded.',
+      hotLeads > 0
+        ? `Contact ${hotLeads} hot target lead(s) first.`
+        : 'No hot targets flagged — review lead scoring and qualification.',
+      revenue.wonDealsMissingActualMrr > 0
+        ? `Record actual MRR for ${revenue.wonDealsMissingActualMrr} won deal(s) missing it so Won MRR is complete.`
+        : 'Won MRR records are complete for all won deals.',
     ],
     risks: [
       atRiskClients.length > 0
-        ? `1 client (${atRiskClients[0].business_name}) requires immediate executive touchpoint to resolve technical deliverables.`
-        : `Proposal turnaround velocity: average days to sign is 9.2 days. Introduce 72-hour fast-action setup fee waiver.`,
-      `Overdue follow-ups: ${followUps.filter((f) => f.status === 'Pending').length} pending tasks need immediate assignment.`,
+        ? `${atRiskClients.length} client(s) at risk, $${atRiskRevenue.toLocaleString()}/mo exposure.`
+        : 'No at-risk clients recorded.',
+      `Pending follow-ups: ${pendingFollowUps}.`,
     ],
     opportunities: [
-      `Voice Search & AI Overview optimization package has 0 fulfillment overhead and can be offered as a $600/mo retainer expansion.`,
-      `Oregon CCB registry added 14 new licensed contractors this week in Marion and Multnomah counties with zero online presence.`,
+      `Potential pipeline value (New + Active): $${revenue.potentialValue.toLocaleString()}/mo estimated.`,
+      pendingProposals.length > 0
+        ? `${pendingProposals.length} proposal(s) awaiting decision.`
+        : 'No proposals awaiting decision.',
     ],
     recommendations: [
-      `Authorize Orbit to launch the automated 3-step reactivation sequence for leads in Contacted stage.`,
-      `Maintain 100% human-in-the-loop signoff for outbound commercial proposals above $3,500/mo.`,
+      'Review active pipeline stages and next actions for every opportunity.',
+      'Keep human approval on outbound proposals and campaigns.',
     ],
     generated_at: new Date().toISOString(),
     metrics: {

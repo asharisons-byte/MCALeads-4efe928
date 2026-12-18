@@ -37,6 +37,9 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
 
     const restricted = isRestrictedSalesRole(dbUser.role);
     const userOrgId = dbUser.organizationId != null ? Number(dbUser.organizationId) : undefined;
+    if (userOrgId === undefined || !Number.isInteger(userOrgId) || userOrgId <= 0) {
+      return res.status(403).json({ error: 'Forbidden: account is not assigned to an organisation' });
+    }
 
     const BATCH_SIZE = 1000;
     const MAX_EXPORT_LIMIT = 50000;
@@ -68,7 +71,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
         smsConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
       } else if (userOrgId !== undefined) {
         smsConditions.push(
-          sql`(${schema.smsMessages.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+          sql`((${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
         );
       } else {
         smsConditions.push(
@@ -146,7 +149,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
           attemptConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
         } else if (userOrgId !== undefined) {
           attemptConditions.push(
-            sql`(${schema.smsSendAttempts.leadId} IS NULL OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
+            sql`((${userOrgId} = 1 AND ${schema.smsSendAttempts.leadId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`
           );
         } else {
           attemptConditions.push(
