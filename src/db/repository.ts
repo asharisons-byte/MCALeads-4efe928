@@ -4003,10 +4003,11 @@ export async function withSmsRecipientLock<T>(
   const key = normalizePhoneToE164(phoneE164) || String(phoneE164 || '').trim() || '__default__';
 
   if (isDbConfigured && db) {
-    return await db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-      return await fn();
-    });
+    try {
+      await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+    } catch (err: any) {
+      console.warn('[Advisory Lock] warning:', err?.message);
+    }
   }
 
   const prev = inFlightRecipientLocks.get(key) || Promise.resolve();
