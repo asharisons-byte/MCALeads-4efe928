@@ -952,8 +952,12 @@ export const webhookEvents = pgTable('webhook_events', {
   eventType: text('event_type').notNull(),
   externalEventId: text('external_event_id').unique(),
   payloadReference: jsonb('payload_reference'),
-  processingStatus: text('processing_status').default('PROCESSED'),
+  processingStatus: text('processing_status').default('PROCESSED'), // RECEIVED|PROCESSING|PROCESSED|FAILED|DEAD_LETTER
   processedAt: timestamp('processed_at').defaultNow(),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+  nextRetryAt: timestamp('next_retry_at'),
+  lockedAt: timestamp('locked_at'),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -1003,6 +1007,11 @@ export const auditLogs = pgTable('audit_logs', {
   previousDataReference: jsonb('previous_data_reference'),
   newDataReference: jsonb('new_data_reference'),
   ipReference: text('ip_reference'),
+  actorEmail: text('actor_email'),
+  actorRole: text('actor_role'),
+  outcome: text('outcome').notNull().default('success'), // success | denied | error
+  reason: text('reason'),
+  userAgent: text('user_agent'),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -1059,6 +1068,118 @@ export const leadDedupDismissals = pgTable('lead_dedup_dismissals', {
   dismissedBy: text('dismissed_by'),
   createdAt: timestamp('created_at').defaultNow(),
 });
+
+
+// ==========================================
+// 13b. SPRINT 2: DURABLE QUEUES, SENDER REGISTRY, AI-CALL ATTEMPTS
+// ==========================================
+
+// MCA-018/019: durable server-side outbound job queue. One row per
+// SMS/call/email job; workers claim with SELECT ... FOR UPDATE SKIP LOCKED,
+// heartbeat via locked_at, retry with backoff, dead-letter after
+// max_attempts. idempotency_key is unique per organisation so a retried
+// enqueue/campaign can never create a duplicate job. UNKNOWN provider
+// outcomes park in status UNKNOWN until provider status lookup resolves
+// them (MCA-019) — never blindly resent.
+export const outboundJobs = pgTable(
+  'outbound_jobs',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    jobType: text('job_type').notNull(), // sms | ai_call | email
+    status: text('status').notNull().default('PENDING'), // PENDING|RUNNING|PAUSED|SUCCEEDED|FAILED|UNKNOWN|DEAD_LETTER|CANCELLED
+    campaignId: text('campaign_id'),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
+    idempotencyKey: text('idempotency_key').notNull(),
+    payload: jsonb('payload').notNull(),
+    result: jsonb('result'),
+    providerRef: text('provider_ref'),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    priority: integer('priority').notNull().default(0),
+    runAfter: timestamp('run_after').defaultNow().notNull(),
+    lockedAt: timestamp('locked_at'),
+    lockedBy: text('locked_by'),
+    lastError: text('last_error'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    completedAt: timestamp('completed_at'),
+  },
+  (table) => ({
+    orgIdempotencyUniqueIdx: uniqueIndex('outbound_jobs_org_idempotency_uniq').on(
+      table.organizationId,
+      table.idempotencyKey
+    ),
+    claimIdx: index('outbound_jobs_claim_idx').on(table.status, table.runAfter, table.priority),
+    campaignIdx: index('outbound_jobs_campaign_idx').on(table.organizationId, table.campaignId),
+  })
+);
+
+// MCA-014: sender identity registry. A number may only send when a row
+// exists for the organisation with verification_status = 'verified' and
+// the channel matches its registration type (toll-free verification vs
+// 10DLC brand/campaign). Unverified/unregistered senders fail closed.
+export const senderIdentities = pgTable(
+  'sender_identities',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    phoneE164: text('phone_e164').notNull(),
+    senderType: text('sender_type').notNull(), // toll_free | 10dlc | short_code | local
+    channel: text('channel').notNull().default('sms'), // sms | voice | both
+    verificationStatus: text('verification_status').notNull().default('unverified'), // unverified|pending|verified|rejected|suspended
+    provider: text('provider').notNull().default('Telnyx'),
+    messagingProfileId: text('messaging_profile_id'),
+    brandId: text('brand_id'),
+    campaignId: text('campaign_id'),
+    verifiedAt: timestamp('verified_at'),
+    notes: text('notes'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgPhoneChannelUniqueIdx: uniqueIndex('sender_identities_org_phone_channel_uniq').on(
+      table.organizationId,
+      table.phoneE164,
+      table.channel
+    ),
+  })
+);
+
+// MCA-017: DB-backed AI-call attempt reservation. The unique
+// (organization_id, idempotency_key) row is inserted BEFORE dialling, so a
+// retry/lost response/concurrent request can never create a second call;
+// ambiguous outcomes stay UNKNOWN and block redial until resolved/expired.
+export const aiCallAttempts = pgTable(
+  'ai_call_attempts',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
+    phoneE164: text('phone_e164').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    status: text('status').notNull().default('RESERVED'), // RESERVED|DIALING|IN_PROGRESS|COMPLETED|FAILED|UNKNOWN|HUNG_UP
+    providerCallId: text('provider_call_id'),
+    hangupRequestedAt: timestamp('hangup_requested_at'),
+    lastError: text('last_error'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    resolvedAt: timestamp('resolved_at'),
+  },
+  (table) => ({
+    orgIdempotencyUniqueIdx: uniqueIndex('ai_call_attempts_org_idempotency_uniq').on(
+      table.organizationId,
+      table.idempotencyKey
+    ),
+    phoneStatusIdx: index('ai_call_attempts_phone_status_idx').on(
+      table.organizationId,
+      table.phoneE164,
+      table.status
+    ),
+  })
+);
 
 // ==========================================
 // 14. RELATIONS DEFINITIONS

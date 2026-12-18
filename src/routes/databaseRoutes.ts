@@ -12,6 +12,8 @@ import {
 import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
 import { isRestrictedSalesRole } from '../db/repositoryShared.js';
 import { smsExportHandler } from './smsExport.js';
+import { getAuditStore } from '../db/sprint2Repository.js';
+import { auditActorFromRequest, recordAudit } from '../server/auditLog.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { generateAiSmsReply, AiSmsReplyError } from '../utils/aiSmsReply.js';
 import {
@@ -21,6 +23,8 @@ import {
 import {
   initDatabaseDefaults,
   getDbLeads,
+  getDbLeadsCount,
+  getDbLeadsCountDiagnostics,
   getDbLeadById,
   isUnlinkedLeadRef,
   checkLeadDuplicate,
@@ -457,7 +461,13 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
   }
 });
 
-router.get('/sms/export', requireActiveUser, smsExportHandler);
+router.get('/sms/export', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  await recordAudit(getAuditStore(), {
+    organizationId: req.dbUser!.organizationId, ...auditActorFromRequest(req),
+    action: 'sms.export', resourceType: 'sms', resourceId: 'export',
+  });
+  return smsExportHandler(req, res);
+});
 
 router.get('/sms/attempts', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
@@ -1114,7 +1124,15 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
       await runAutoArchiveNoReplySmsIfDue().catch(() => null);
     }
 
-    const leads = await getDbLeads({
+    // MCA-026: server-side pagination/filtering with a true total.
+    // page/pageSize are preferred; limit/offset remain supported.
+    const pageSizeRaw = Number(req.query.pageSize || limit || 0);
+    const pageRaw = Number(req.query.page || 0);
+    const pageSize = pageSizeRaw > 0 ? Math.min(Math.floor(pageSizeRaw), 1000) : undefined;
+    const page = pageRaw > 0 ? Math.floor(pageRaw) : undefined;
+    const effectiveOffset =
+      offset !== undefined ? Number(offset) : page && pageSize ? (page - 1) * pageSize : undefined;
+    const filterParams = {
       search: search ? String(search) : undefined,
       status: status ? String(status) : undefined,
       niche: niche ? String(niche) : undefined,
@@ -1122,13 +1140,33 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
       isHotTarget: isHotTarget === 'true',
       assignedUserId: assignedUserIdFilter,
       organizationId: dbUser.organizationId,
-      limit: limit ? Number(limit) : undefined,
-      offset: offset ? Number(offset) : undefined,
+    };
+    const [leads, total] = await Promise.all([
+      getDbLeads({ ...filterParams, limit: pageSize, offset: effectiveOffset }),
+      getDbLeadsCount(filterParams),
+    ]);
+    return res.json({
+      leads,
+      total,
+      page: page ?? (pageSize ? Math.floor((effectiveOffset || 0) / pageSize) + 1 : 1),
+      pageSize: pageSize ?? leads.length,
+      totalPages: pageSize ? Math.max(1, Math.ceil(total / pageSize)) : 1,
     });
-    return res.json({ leads, total: leads.length });
   } catch (err: any) {
     console.error('API /leads error:', err);
     return res.status(500).json({ error: 'Failed to fetch leads' });
+  }
+});
+
+// Leads count diagnostics: explains DB total vs UI visible (soft-deleted etc.)
+router.get('/leads/count-diagnostics', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const diagnostics = await getDbLeadsCountDiagnostics(dbUser.organizationId);
+    return res.json({ success: true, diagnostics });
+  } catch (err: any) {
+    console.error('API /leads/count-diagnostics error:', err);
+    return res.status(500).json({ error: 'Failed to load leads count diagnostics' });
   }
 });
 
@@ -1710,6 +1748,13 @@ router.post('/leads/bulk-delete', requireActiveUser, async (req: AuthRequest, re
       softDelete: soft,
     });
 
+    await recordAudit(getAuditStore(), {
+      organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
+      action: 'lead.bulk_delete', resourceType: 'lead',
+      resourceId: `bulk:${leadIds.length}`,
+      outcome: result.success ? 'success' : 'error',
+      newData: { deletedCount: result.deletedCount, failedCount: result.failedCount, soft },
+    });
     return res.status(result.status).json({
       success: result.success,
       partialSuccess: result.partialSuccess,
@@ -1829,6 +1874,11 @@ router.delete('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Res
 
     const soft = req.query.soft !== 'false';
     const deleted = await archiveOrDeleteDbLead(req.params.id, soft);
+    await recordAudit(getAuditStore(), {
+      organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
+      action: 'lead.delete', resourceType: 'lead', resourceId: String(req.params.id),
+      newData: { soft },
+    });
     return res.json({ success: true, lead: deleted });
   } catch (err: any) {
     return res.status(500).json({ error: 'Failed to delete lead' });
@@ -1848,6 +1898,12 @@ router.delete(
         return res.status(refused.status || 400).json(refused);
       }
       const result = await deleteAllDbLeads(req.dbUser!.organizationId);
+      await recordAudit(getAuditStore(), {
+        organizationId: req.dbUser!.organizationId, ...auditActorFromRequest(req),
+        action: 'lead.delete_all', resourceType: 'lead', resourceId: 'all',
+        outcome: result.success ? 'success' : 'error',
+        newData: { deletedCount: (result as any).deletedCount ?? null },
+      });
       return res
         .status(result.success ? 200 : (result as any).status || 500)
         .json(result);
@@ -2085,11 +2141,15 @@ router.get(
   async (req: AuthRequest, res: Response) => {
     try {
       const limit = req.query.limit ? Number(req.query.limit) : 100;
-      const logs = await getDbAuditLogs(
-        Number.isFinite(limit) ? limit : 100,
-        req.dbUser!.organizationId
-      );
-      return res.json({ logs });
+      // MCA-010: filtered, paginated, org-scoped audit read.
+      const result = await getAuditStore().list(req.dbUser!.organizationId, {
+        action: req.query.action ? String(req.query.action) : undefined,
+        resourceType: req.query.resourceType ? String(req.query.resourceType) : undefined,
+        resourceId: req.query.resourceId ? String(req.query.resourceId) : undefined,
+        limit: Number.isFinite(limit) ? limit : 100,
+        offset: req.query.offset ? Number(req.query.offset) : undefined,
+      });
+      return res.json({ logs: result.entries, entries: result.entries, total: result.total });
     } catch (err: any) {
       return res.status(500).json({ error: 'Failed to load audit logs' });
     }
@@ -2255,6 +2315,11 @@ router.post(
         organizationId: inviter.organizationId,
       });
 
+      await recordAudit(getAuditStore(), {
+        organizationId: inviter.organizationId, ...auditActorFromRequest(req),
+        action: 'user.invite', resourceType: 'user', resourceId: String(newUser.id),
+        newData: { email: newUser.email, role: normalizedInviteRole },
+      });
       return res.json({
         success: true,
         inviteLink: `/accept-invite?token=${inviteToken}`,

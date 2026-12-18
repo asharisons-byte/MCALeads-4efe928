@@ -29,6 +29,14 @@
     {
       "path": "/api/cron/auto-archive-sms",
       "schedule": "0 7 * * *"
+    },
+    {
+      "path": "/api/cron/drain-jobs",
+      "schedule": "0 8 * * *"
+    },
+    {
+      "path": "/api/cron/reconcile-unknown-sms",
+      "schedule": "0 9 * * *"
     }
   ],
   "headers": [

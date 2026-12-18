@@ -1888,6 +1888,89 @@ export async function getDbLeads(params: {
   return filtered.slice(offset, offset + limit);
 }
 
+/**
+ * MCA-026: true filtered total for server-side pagination (the list
+ * endpoint previously reported leads.length, wrong under limit/offset).
+ */
+export async function getDbLeadsCount(params: {
+  search?: string; status?: string; niche?: string; city?: string;
+  isHotTarget?: boolean; assignedTo?: string; assignedUserId?: number;
+  organizationId?: number;
+}): Promise<number> {
+  if (isDbConfigured && db) {
+    const conditions: any[] = [sql`${schema.leads.deletedAt} IS NULL`];
+    if (params.organizationId != null) {
+      conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${Number(params.organizationId)}`);
+    }
+    if (params.search?.trim()) {
+      const q = `%${params.search.trim()}%`;
+      conditions.push(or(
+        ilike(schema.leads.businessName, q), ilike(schema.leads.contactName, q),
+        ilike(schema.leads.phone, q), ilike(schema.leads.email, q),
+        ilike(schema.leads.city, q), ilike(schema.leads.niche, q),
+        ilike(schema.leads.leadId, q), ilike(schema.leads.yelpUrl, q)
+      ));
+    }
+    if (params.status && params.status !== 'All') conditions.push(eq(schema.leads.leadStatus, params.status));
+    if (params.niche && params.niche !== 'All') conditions.push(ilike(schema.leads.niche, `%${params.niche}%`));
+    if (params.city && params.city !== 'All') conditions.push(ilike(schema.leads.city, `%${params.city}%`));
+    if (params.isHotTarget) conditions.push(eq(schema.leads.isHotTarget, true));
+    if (params.assignedTo) conditions.push(eq(schema.leads.assignedTo, params.assignedTo));
+    if (params.assignedUserId) conditions.push(eq(schema.leads.assignedUserId, params.assignedUserId));
+    const rows: any = await db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(schema.leads)
+      .where(and(...conditions));
+    return Number(rows[0]?.n || 0);
+  }
+  const all = await getDbLeads({ ...params, limit: 25000, offset: 0 });
+  return all.length;
+}
+
+/**
+ * Leads-count diagnostics (Sprint 2 carryover: DB 5,105 vs UI 3,103).
+ * Explains the gap from data: soft-deleted rows are excluded by every
+ * list query; archived-but-not-deleted rows remain visible.
+ */
+export async function getDbLeadsCountDiagnostics(organizationId: number) {
+  if (isDbConfigured && db) {
+    const res: any = await db.execute(sql`
+      SELECT
+        count(*)::int AS total_rows,
+        count(*) FILTER (WHERE deleted_at IS NOT NULL)::int AS soft_deleted,
+        count(*) FILTER (WHERE deleted_at IS NULL)::int AS visible_to_api,
+        count(*) FILTER (WHERE deleted_at IS NULL AND lead_status = 'Archived')::int AS archived_but_visible,
+        count(*) FILTER (WHERE organization_id IS NULL)::int AS null_org_rows
+      FROM leads
+      WHERE COALESCE(organization_id, 1) = ${organizationId}`);
+    const row = (res.rows || res)[0] || {};
+    return {
+      organizationId,
+      totalRows: Number(row.total_rows || 0),
+      softDeleted: Number(row.soft_deleted || 0),
+      visibleToApi: Number(row.visible_to_api || 0),
+      archivedButVisible: Number(row.archived_but_visible || 0),
+      nullOrgRows: Number(row.null_org_rows || 0),
+    };
+  }
+  const visible = inMemoryLeads.filter(
+    (l) => !l.deletedAt && Number(l.organizationId ?? 1) === organizationId
+  ).length;
+  const softDeleted = inMemoryLeads.filter(
+    (l) => l.deletedAt && Number(l.organizationId ?? 1) === organizationId
+  ).length;
+  return {
+    organizationId,
+    totalRows: visible + softDeleted,
+    softDeleted,
+    visibleToApi: visible,
+    archivedButVisible: inMemoryLeads.filter(
+      (l) => !l.deletedAt && l.leadStatus === 'Archived' && Number(l.organizationId ?? 1) === organizationId
+    ).length,
+    nullOrgRows: inMemoryLeads.filter((l) => l.organizationId == null).length,
+  };
+}
+
 export async function getDbLeadById(leadIdentifier: string | number) {
   // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
 
@@ -4723,8 +4806,7 @@ export async function getContactConsentStatus(
       row.phoneE164 === phoneE164 &&
       row.channel === cleanChannel &&
       (organizationId == null ||
-        row.organizationId == null ||
-        Number(row.organizationId) === Number(organizationId))
+        Number(row.organizationId ?? 1) === Number(organizationId))
   );
   if (mem) return evaluate(mem);
 
@@ -4736,8 +4818,7 @@ export async function getContactConsentStatus(
         WHERE phone_e164 = ${phoneE164}
           AND channel = ${cleanChannel}
           AND (${organizationId ?? null}::integer IS NULL
-               OR organization_id IS NULL
-               OR organization_id = ${organizationId ?? null})
+               OR COALESCE(organization_id, 1) = ${organizationId ?? null})
         ORDER BY (organization_id IS NOT NULL) DESC, captured_at DESC
         LIMIT 1
       `);
@@ -4809,12 +4890,14 @@ export async function hasPriorInboundSms(
     }
     if ((memLead.sms || []).some(matches)) return true;
   }
-  if (inMemoryOrphanSms.some(matches)) return true;
+  if ((organizationId == null || Number(organizationId) === 1) && inMemoryOrphanSms.some(matches)) return true;
   if (isDbConfigured && db) {
     try {
       const res: any = await db.execute(sql`
         SELECT 1 AS hit FROM sms_messages
         WHERE LOWER(direction) = 'inbound'
+          AND (${organizationId ?? null}::integer IS NULL
+               OR COALESCE(organization_id, 1) = ${organizationId ?? null})
           AND right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 10) = ${last10}
         LIMIT 1
       `);
@@ -5172,6 +5255,25 @@ export async function checkOutboundRecipientGuard(params: {
     };
   }
 
+  // MCA-019: a recent UNKNOWN outcome blocks any resend (even with a new
+  // idempotency key / allowResend) until provider reconciliation resolves it.
+  const unknownCutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+  const memUnknown = inMemorySmsSendAttempts.find(
+    (a) =>
+      a.id !== params.excludeAttemptId &&
+      a.status === 'UNKNOWN' &&
+      (a.phoneE164 === phoneE164 || (last10 && getPhoneLast10(a.phone) === last10)) &&
+      a.createdAt.getTime() >= unknownCutoffMs
+  );
+  if (memUnknown) {
+    return {
+      allowed: false,
+      httpStatus: 409,
+      code: 'UNKNOWN_OUTCOME_PENDING',
+      reason: 'A previous SMS to this recipient has an unconfirmed outcome; reconcile before resending.',
+    };
+  }
+
   if (isDbConfigured && db && (phoneE164 || last10)) {
     try {
       const activeReserveRes: any = await db.execute(sql`
@@ -5196,6 +5298,26 @@ export async function checkOutboundRecipientGuard(params: {
           httpStatus: 409,
           code: isConfirmContact ? 'ALREADY_CONTACTED' : 'RECENT_SEND_BLOCKED',
           reason: 'An outbound SMS to this recipient is already in progress.',
+        };
+      }
+
+      const unknownRes: any = await db.execute(sql`
+        SELECT id FROM sms_send_attempts
+        WHERE status = 'UNKNOWN'
+          AND id <> ${params.excludeAttemptId ?? -1}
+          AND created_at >= ${new Date(Date.now() - 24 * 60 * 60 * 1000)}
+          AND (
+            (${phoneE164}::text IS NOT NULL AND phone_e164 = ${phoneE164})
+            OR (${last10 || ''} <> ''
+              AND right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 10) = ${last10})
+          )
+        LIMIT 1`);
+      if (unknownRes?.rows?.[0]) {
+        return {
+          allowed: false,
+          httpStatus: 409,
+          code: 'UNKNOWN_OUTCOME_PENDING',
+          reason: 'A previous SMS to this recipient has an unconfirmed outcome; reconcile before resending.',
         };
       }
 
@@ -7419,7 +7541,10 @@ export async function recordDbWebhookEvent(params: {
           }
         }
       } catch (error: any) {
-        console.warn('[Webhook Event] DB insert warning:', error?.message);
+        // MCA-020: durable persist must not silently degrade to memory in
+        // DB mode — caller returns 500 so the provider retries.
+        console.error('[Webhook Event] DB insert failed:', error?.message);
+        throw error;
       }
     }
 
@@ -7438,6 +7563,58 @@ export async function recordDbWebhookEvent(params: {
   } finally {
     inFlightWebhookEventsByExternalId.delete(explicitExternalEventId);
   }
+}
+
+/**
+ * MCA-020 durable webhook processing: transition a persisted webhook row.
+ * FAILED increments attempts; at maxAttempts the row dead-letters
+ * (DEAD_LETTER) for operator replay instead of being lost.
+ */
+export async function updateDbWebhookEventStatus(params: {
+  externalEventId?: string;
+  id?: number;
+  processingStatus: string;
+  lastError?: string | null;
+  maxAttempts?: number;
+}) {
+  const maxAttempts = params.maxAttempts ?? 5;
+  const mem = inMemoryWebhookEvents.find(
+    (e) =>
+      (params.id != null && Number(e.id) === Number(params.id)) ||
+      (params.externalEventId && e.externalEventId === params.externalEventId)
+  );
+  let nextStatus = params.processingStatus;
+  if (mem) {
+    if (nextStatus === 'FAILED') {
+      mem.attempts = Number(mem.attempts || 0) + 1;
+      if (mem.attempts >= maxAttempts) nextStatus = 'DEAD_LETTER';
+      mem.nextRetryAt = new Date(Date.now() + Math.min(3600_000, 30_000 * Math.pow(4, mem.attempts - 1)));
+    }
+    mem.processingStatus = nextStatus;
+    mem.lastError = params.lastError ?? mem.lastError ?? null;
+    mem.processedAt = new Date();
+  }
+  if (isDbConfigured && db) {
+    try {
+      const { sql: sqlTag } = await import('drizzle-orm');
+      await db.execute(sqlTag`
+        UPDATE webhook_events SET
+          attempts = CASE WHEN ${params.processingStatus} = 'FAILED'
+            THEN COALESCE(attempts, 0) + 1 ELSE COALESCE(attempts, 0) END,
+          processing_status = CASE
+            WHEN ${params.processingStatus} = 'FAILED'
+              AND COALESCE(attempts, 0) + 1 >= ${maxAttempts}
+            THEN 'DEAD_LETTER' ELSE ${params.processingStatus} END,
+          last_error = COALESCE(${params.lastError ?? null}, last_error),
+          processed_at = now()
+        WHERE (${params.id ?? null}::int IS NOT NULL AND id = ${params.id ?? null})
+           OR (${params.externalEventId ?? null}::text IS NOT NULL
+               AND external_event_id = ${params.externalEventId ?? null})`);
+    } catch (error: any) {
+      console.warn('[Webhook Event] status update warning:', error?.message);
+    }
+  }
+  return mem ? { ...mem } : null;
 }
 
 export async function getDbWebhookEvents(
@@ -10997,6 +11174,8 @@ export async function executeDbDuplicateCleanup(params?: {
       );
 
       await tx.insert(schema.auditLogs).values({
+        organizationId: Number(organizationId ?? 1),
+        actorEmail: executedBy,
         action: 'leads.deduplication_cleanup',
         resourceType: 'lead',
         resourceId: batchId,
@@ -11545,6 +11724,8 @@ export async function mergeDbDuplicatePair(params: {
       );
 
       await tx.insert(schema.auditLogs).values({
+        organizationId: Number(scopedOrgId ?? 1),
+        actorEmail: executedBy,
         action: 'leads.dedup_pair_merged',
         resourceType: 'lead',
         resourceId: batchId,
