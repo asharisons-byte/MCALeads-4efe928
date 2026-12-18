@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { __upsertInMemoryUserForTest } from '../../src/db/repository.js';
+import { __upsertInMemoryUserForTest, recordContactConsent } from '../../src/db/repository.js';
 import {
   setFirebaseTokenVerifierForTest,
   type FirebaseUser,
@@ -118,4 +118,33 @@ export function setupTestTelnyxWebhookKeys(): TestTelnyxWebhookSigner {
       else process.env.TELNYX_WEBHOOK_PUBLIC_KEY = prevWebhookPublic;
     },
   };
+}
+
+
+/**
+ * Batch 3 consent gate: server sends fail closed without a consent record.
+ * Tests that simulate consented outreach seed granted records explicitly.
+ */
+export async function seedTestConsent(
+  phones: string[],
+  organizationId: number = 1
+): Promise<void> {
+  for (const phone of phones) {
+    await recordContactConsent({
+      phone,
+      organizationId,
+      channel: 'sms',
+      status: 'granted',
+      source: 'test_seed',
+      method: 'test',
+    });
+    await recordContactConsent({
+      phone,
+      organizationId,
+      channel: 'voice',
+      status: 'granted',
+      source: 'test_seed',
+      method: 'test',
+    });
+  }
 }

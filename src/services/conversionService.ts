@@ -25,6 +25,7 @@ import {
 import { updateLead, addActivity, scheduleFollowUp } from './leadService.js';
 import { authFetch } from '../lib/authHeaders.js';
 import { saveEmailDraft } from './emailService.js';
+import { computeRevenueMetrics } from './metricDefinitions.js';
 
 // Storage keys
 const AUDITS_STORAGE_KEY = 'mca_audits_v1';
@@ -1169,136 +1170,25 @@ export async function scheduleProposalFollowUps(proposal: Proposal): Promise<voi
 // 6. PROPOSAL ACCEPTANCE & WON CLIENT CONVERSION
 // ==========================================================
 
-const DEFAULT_SEED_CLIENTS: Client[] = [
-  {
-    client_id: 'cli_west_coast',
-    original_lead_id: 'ccb-001',
-    business_name: 'West Coast Plumbing & Rooter',
-    city: 'Portland',
-    state: 'OR',
-    niche: 'Plumbing',
-    primary_contact: {
-      name: 'Dave Martinez',
-      phone: '(503) 555-0149',
-      email: 'dave@westcoastplumbing.com',
-      role: 'President & Founder',
-    },
-    services: ['Website Development', 'Website SEO', 'Google Business Profile Optimization'],
-    actual_mrr: 3200,
-    setup_fee: 1500,
-    contract_start_date: new Date(Date.now() - 90 * 86400000).toISOString().split('T')[0],
-    contract_length: '6 Months',
-    status: 'Active',
-    created_at: new Date(Date.now() - 90 * 86400000).toISOString(),
-    handoff_brief: {
-      business_information: 'West Coast Plumbing & Rooter | Plumbing | Portland, OR. Full-service residential & commercial plumbing.',
-      primary_contacts: 'Dave Martinez (503) 555-0149 / dave@westcoastplumbing.com',
-      services_purchased: ['Website Development', 'Website SEO', 'Google Business Profile Optimization'],
-      pain_points: ['Local map pack visibility gaps', 'Low organic calls'],
-      audit_summary: 'Comprehensive local search and performance optimization.',
-      sales_conversation_summary: 'Accepted $3,200/mo retainer on 6-month contract.',
-      promises_made: ['Monthly executive reporting', 'Core Web Vitals tuning'],
-      objections_resolved: ['Budget aligned with projected emergency service call volume.'],
-      pricing: { actual_mrr: 3200, setup_fee: 1500, contract: '6 Months' },
-      contract_information: '6-Month contract. Renewal in 90 days.',
-      recommended_onboarding_steps: ['Complete intake', 'Configure GBP', 'Launch Core Web Vitals'],
-    },
-    onboarding_checklist: [
-      { id: 't1', title: 'Send Welcome Packet & Intake Form', category: 'Setup', completed: true, due_date: '', assignee: 'Sophia', description: '' },
-      { id: 't2', title: 'Collect GMB & Search Console Access', category: 'Access Collection', completed: true, due_date: '', assignee: 'Tech Ops', description: '' },
-      { id: 't3', title: 'Host 30-Minute Kickoff Strategy Call', category: 'Kickoff', completed: true, due_date: '', assignee: 'Account Lead', description: '' },
-    ],
-  },
-  {
-    client_id: 'cli_apex_roofing',
-    original_lead_id: 'ccb-002',
-    business_name: 'Apex Roofing & Restoration',
-    city: 'Beaverton',
-    state: 'OR',
-    niche: 'Roofing',
-    primary_contact: {
-      name: 'Robert Vance',
-      phone: '(503) 555-0188',
-      email: 'robert@apexroofing.com',
-      role: 'Owner',
-    },
-    services: ['Google Ads Management', 'Meta Ads', 'Reputation Management'],
-    actual_mrr: 2800,
-    setup_fee: 1000,
-    contract_start_date: new Date(Date.now() - 156 * 86400000).toISOString().split('T')[0],
-    contract_length: '6 Months',
-    status: 'Active',
-    created_at: new Date(Date.now() - 156 * 86400000).toISOString(),
-    handoff_brief: {
-      business_information: 'Apex Roofing & Restoration | Roofing | Beaverton, OR',
-      primary_contacts: 'Robert Vance (503) 555-0188',
-      services_purchased: ['Google Ads Management', 'Meta Ads', 'Reputation Management'],
-      pain_points: ['Storm season lead spikes requiring steady acquisition'],
-      audit_summary: 'Targeted PPC & Local Service Ads acquisition funnel.',
-      sales_conversation_summary: 'Accepted $2,800/mo retainer on 6-month contract.',
-      promises_made: ['Weekly lead report', 'Review automation'],
-      objections_resolved: ['Cost-per-click ceiling caps established.'],
-      pricing: { actual_mrr: 2800, setup_fee: 1000, contract: '6 Months' },
-      contract_information: 'Contract expiration approaching in 24 days. Scheduled for renewal review.',
-      recommended_onboarding_steps: ['Ad accounts setup', 'Pixel tracking verification'],
-    },
-    onboarding_checklist: [
-      { id: 't4', title: 'Ad Accounts Delegation', category: 'Access Collection', completed: true, due_date: '', assignee: 'Tech Ops', description: '' },
-      { id: 't5', title: 'Review Funnel Setup', category: 'Strategy', completed: true, due_date: '', assignee: 'Nova', description: '' },
-    ],
-  },
-  {
-    client_id: 'cli_cascade_hvac',
-    original_lead_id: 'ccb-005',
-    business_name: 'Cascade Heating & Air',
-    city: 'Eugene',
-    state: 'OR',
-    niche: 'HVAC',
-    primary_contact: {
-      name: 'Elena Rostova',
-      phone: '(503) 555-0199',
-      email: 'elena@cascadeheating.com',
-      role: 'Managing Partner',
-    },
-    services: ['Website Development', 'Technical Optimization', 'Voice Search Optimization'],
-    actual_mrr: 2400,
-    setup_fee: 800,
-    contract_start_date: new Date(Date.now() - 25 * 86400000).toISOString().split('T')[0],
-    contract_length: '3 Months',
-    status: 'At Risk',
-    created_at: new Date(Date.now() - 25 * 86400000).toISOString(),
-    handoff_brief: {
-      business_information: 'Cascade Heating & Air | HVAC | Eugene, OR',
-      primary_contacts: 'Elena Rostova (503) 555-0199',
-      services_purchased: ['Website Development', 'Technical Optimization', 'Voice Search Optimization'],
-      pain_points: ['Slow website speed and missing heating/AC schema'],
-      audit_summary: 'Technical overhaul and local schema deployment.',
-      sales_conversation_summary: 'Accepted $2,400/mo on 3-month pilot agreement.',
-      promises_made: ['PageSpeed under 2 seconds', 'Voice search readiness'],
-      objections_resolved: ['Trial period with milestone review.'],
-      pricing: { actual_mrr: 2400, setup_fee: 800, contract: '3 Months' },
-      contract_information: '3-Month pilot agreement. Health score flagged at risk due to overdue access collection.',
-      recommended_onboarding_steps: ['Host Kickoff', 'Acquire DNS access'],
-    },
-    onboarding_checklist: [
-      { id: 't6', title: 'Collect DNS Access', category: 'Access Collection', completed: false, due_date: new Date().toISOString().split('T')[0], assignee: 'Technical Operations', description: 'Overdue DNS record authorization.' },
-    ],
-  },
-];
+// Legacy demo seed clients (West Coast Plumbing / Apex Roofing / Cascade
+// HVAC, $8,400 combined MRR) were removed in Sprint 1 batch 4: they were
+// presented as real confirmed revenue. Stored copies are purged on load;
+// real client records created through the app are preserved.
+const LEGACY_DEMO_CLIENT_IDS = new Set(['cli_west_coast', 'cli_apex_roofing', 'cli_cascade_hvac']);
 
 export function getClients(): Client[] {
   try {
     const raw = localStorage.getItem(CLIENTS_STORAGE_KEY);
-    if (!raw) {
-      localStorage.setItem(CLIENTS_STORAGE_KEY, JSON.stringify(DEFAULT_SEED_CLIENTS));
-      return DEFAULT_SEED_CLIENTS;
-    }
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    localStorage.setItem(CLIENTS_STORAGE_KEY, JSON.stringify(DEFAULT_SEED_CLIENTS));
-    return DEFAULT_SEED_CLIENTS;
+    if (!Array.isArray(parsed)) return [];
+    const cleaned = parsed.filter((c) => c && !LEGACY_DEMO_CLIENT_IDS.has(c.client_id));
+    if (cleaned.length !== parsed.length) {
+      localStorage.setItem(CLIENTS_STORAGE_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
   } catch (e) {
-    return DEFAULT_SEED_CLIENTS;
+    return [];
   }
 }
 
@@ -1383,7 +1273,7 @@ export function convertToWonClient(
   audit?: AuditReport
 ): Client {
   const proposal = getProposalById(proposalId);
-  const finalMrr = proposal ? proposal.pricing.monthly_retainer : lead.actual_mrr || lead.estimated_retainer || 2000;
+  const finalMrr = proposal ? proposal.pricing.monthly_retainer : lead.actual_mrr || lead.estimated_retainer || 0;
   const finalSetup = proposal ? proposal.pricing.setup_fee : lead.setup_fee_paid || 500;
   const contractLength = proposal ? proposal.contract_length : '6 Months';
 
@@ -1562,7 +1452,7 @@ export function updateOnboardingTask(
 // 7. PROPOSAL & AUDIT ANALYTICS
 // ==========================================================
 
-export function calculateProposalAnalytics(): ProposalAnalyticsMetrics {
+export function calculateProposalAnalytics(leads: Lead[] = []): ProposalAnalyticsMetrics {
   const audits = getAudits();
   const proposals = getProposals();
   const clients = getClients();
@@ -1577,8 +1467,11 @@ export function calculateProposalAnalytics(): ProposalAnalyticsMetrics {
   const acceptedProposals = proposals.filter((p) => p.status === 'Accepted').length;
   const rejectedProposals = proposals.filter((p) => p.status === 'Rejected' || p.status === 'Expired').length;
 
-  // Won MRR from confirmed clients
-  const wonMrr = clients.reduce((sum, c) => sum + (Number(c.actual_mrr) || 0), 0);
+  // Won MRR: single definition (actual_mrr on Won/Retainer leads). When no
+  // leads are supplied, fall back to non-churned client records only.
+  const wonMrr = leads.length > 0
+    ? computeRevenueMetrics(leads, clients).wonMrr
+    : computeRevenueMetrics([], clients).clientMrr;
 
   const totalDecided = acceptedProposals + rejectedProposals;
   const conversionRate = totalDecided > 0 ? Math.round((acceptedProposals / totalDecided) * 100) : acceptedProposals > 0 ? 100 : 0;
@@ -1598,7 +1491,7 @@ export function calculateProposalAnalytics(): ProposalAnalyticsMetrics {
     won_mrr: wonMrr,
     conversion_rate: conversionRate,
     avg_proposal_value: avgProposalValue,
-    avg_time_to_decision_days: 4, // Average historical turnaround
+    avg_time_to_decision_days: 0, // Not tracked yet — 0 means unavailable, never invented
   };
 }
 

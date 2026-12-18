@@ -77,7 +77,16 @@ import {
   archiveNoReplySmsLeads,
   updateDbNoReplySmsArchiveSettings,
   runAutoArchiveNoReplySmsIfDue,
+  findDbUserByEmail,
+  createDbInviteUser,
+  findDbInvitedUserByTokenCandidates,
+  updateDbInviteUser,
 } from '../db/repository.js';
+import {
+  hashInviteToken,
+  inviteTokenLookupCandidates,
+  isHashedInviteToken,
+} from '../utils/inviteToken.js';
 import {
   getSmsConversationAnalyzerOverview,
   getSmsConversationAnalysisDetail,
@@ -2224,35 +2233,27 @@ router.post(
         return res.status(403).json({ error: 'Forbidden: Only an Agency Director can invite another Agency Director' });
       }
 
-      const existingUser = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.email, String(email).trim().toLowerCase()))
-        .limit(1);
-
-      if (existingUser.length > 0) {
+      const existingUser = await findDbUserByEmail(String(email));
+      if (existingUser) {
         return res.status(409).json({ error: 'Email already exists in the system' });
       }
 
+      // MCA-008: only the SHA-256 hash is stored; plaintext lives in the link.
       const inviteToken = crypto.randomUUID();
       const inviteExpiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
       const displayName = `${String(firstName).trim()} ${String(lastName || '').trim()}`.trim();
 
-      const [newUser] = await db
-        .insert(schema.users)
-        .values({
-          uid: `invite_${inviteToken}`,
-          email: String(email).trim().toLowerCase(),
-          firstName: String(firstName).trim(),
-          lastName: lastName ? String(lastName).trim() : null,
-          displayName,
-          role: normalizedInviteRole,
-          status: 'invited',
-          inviteToken,
-          inviteExpiresAt,
-          organizationId: inviter.organizationId,
-        })
-        .returning();
+      const newUser = await createDbInviteUser({
+        uid: `invite_${crypto.randomUUID()}`,
+        email: String(email).trim().toLowerCase(),
+        firstName: String(firstName).trim(),
+        lastName: lastName ? String(lastName).trim() : null,
+        displayName,
+        role: normalizedInviteRole,
+        inviteTokenHash: hashInviteToken(inviteToken),
+        inviteExpiresAt,
+        organizationId: inviter.organizationId,
+      });
 
       return res.json({
         success: true,
@@ -2280,24 +2281,16 @@ router.get(['/users/invite/accept', '/db/users/invite/accept'], async (req: Requ
       return res.status(400).json({ error: 'Invalid or missing token' });
     }
 
-    const userResult = await db
-      .select()
-      .from(schema.users)
-      .where(
-        and(
-          eq(schema.users.inviteToken, token),
-          eq(schema.users.status, 'invited')
-        )
-      )
-      .limit(1);
-
-    if (userResult.length === 0) {
+    const user = await findDbInvitedUserByTokenCandidates(inviteTokenLookupCandidates(token));
+    if (!user) {
       return res.status(410).json({ error: 'Invite token is invalid or has expired' });
     }
-
-    const user = userResult[0];
     if (user.inviteExpiresAt && new Date(user.inviteExpiresAt) < new Date()) {
       return res.status(410).json({ error: 'Invite token has expired' });
+    }
+    // Legacy plaintext row: verify-then-rehash so plaintext does not remain at rest.
+    if (!isHashedInviteToken(user.inviteToken, token)) {
+      await updateDbInviteUser(user.id, { inviteToken: hashInviteToken(token) });
     }
 
     return res.json({
@@ -2331,26 +2324,21 @@ router.post(
         return res.status(403).json({ error: 'Forbidden: Firebase UID mismatch' });
       }
 
-      const userResult = await db
-        .select()
-        .from(schema.users)
-        .where(
-          and(
-            eq(schema.users.inviteToken, token),
-            eq(schema.users.status, 'invited')
-          )
-        )
-        .limit(1);
-
-      if (userResult.length === 0) {
+      const user = await findDbInvitedUserByTokenCandidates(inviteTokenLookupCandidates(token));
+      if (!user) {
         return res.status(410).json({ error: 'Invite token is invalid or has expired' });
       }
-
-      const user = userResult[0];
       if (user.inviteExpiresAt && new Date(user.inviteExpiresAt) < new Date()) {
         return res.status(410).json({ error: 'Invite token has expired' });
       }
 
+      // MCA-008: only a verified email may claim an invite.
+      if (req.user?.email_verified !== true) {
+        return res.status(403).json({
+          error: 'Forbidden: Your email address must be verified before accepting this invitation',
+          code: 'EMAIL_NOT_VERIFIED',
+        });
+      }
       if (
         !req.user?.email ||
         req.user.email.trim().toLowerCase() !== String(user.email || '').trim().toLowerCase()
@@ -2358,17 +2346,16 @@ router.post(
         return res.status(403).json({ error: 'Forbidden: Signed-in email does not match this invitation' });
       }
 
-      const [updatedUser] = await db
-        .update(schema.users)
-        .set({
-          uid: authUid,
-          status: 'active',
-          inviteToken: null,
-          inviteExpiresAt: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.users.id, user.id))
-        .returning();
+      // Single-use: token cleared on claim.
+      const updatedUser = await updateDbInviteUser(user.id, {
+        uid: authUid,
+        status: 'active',
+        inviteToken: null,
+        inviteExpiresAt: null,
+      });
+      if (!updatedUser) {
+        return res.status(410).json({ error: 'Invite token is invalid or has expired' });
+      }
 
       return res.json({
         success: true,

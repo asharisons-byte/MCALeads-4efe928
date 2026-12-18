@@ -15,7 +15,9 @@ import {
 import { filterAndSortLeads } from '../src/utils/leadSelection.js';
 import { mapDbLeadRowToLead } from '../src/utils/leadMapper.js';
 import { app } from '../server.js';
-import { setupTestAuth } from './helpers/testAuthHelper.js';
+import { setupTestAuth, seedTestConsent } from './helpers/testAuthHelper.js';
+process.env.TELNYX_FROM_NUMBER = '+18333130053';
+process.env.TELNYX_MESSAGING_PROFILE_ID = 'test-messaging-profile-id';
 
 async function startTestServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return await new Promise((resolve) => {
@@ -52,6 +54,7 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
 
   await t.test('Manual bulk stage change moves selected leads to Fail SMS with RBAC checks and table filter support', async () => {
     __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035557101", "+15035557102", "+15035557103", "+15035557201"]);
     const admin = __upsertInMemoryUserForTest({
       id: 1,
       uid: 'uid-fail-admin',
@@ -128,6 +131,7 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
 
   await t.test('Automatically converts New Lead / Contacted to Fail SMS on failed SMS send & delivery failure webhook while protecting progressed deals', async () => {
     __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035557101", "+15035557102", "+15035557103", "+15035557201"]);
 
     // 1. New Lead -> failed outbound SMS immediately converts to Fail SMS
     const newLead: any = await createDbLead({
@@ -197,6 +201,7 @@ test('Fail SMS pipeline stage: normalization, manual/bulk stage change, filterin
 
   await t.test('Client sendOutboundSMS automatically moves leads to Fail SMS on blocked/invalid phone and server rejection (Regular & Bulk SMS path)', async () => {
     __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035557101", "+15035557102", "+15035557103", "+15035557201"]);
     const storage = new Map<string, string>();
     const origLocalStorage = (globalThis as any).localStorage;
     const origWindow = (globalThis as any).window;

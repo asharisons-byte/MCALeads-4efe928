@@ -40,7 +40,7 @@ export const ExecutiveClientsView: React.FC<ExecutiveClientsViewProps> = ({
 
   const activeCount = clients.filter((c) => c.status === 'Active').length;
   const atRiskCount = clients.filter((c) => c.status === 'At Risk').length;
-  const totalMRR = clients.reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
+  const totalMRR = clients.filter((c) => c.status !== 'Churned').reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
   const atRiskMRR = clients
     .filter((c) => c.status === 'At Risk')
     .reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
@@ -57,9 +57,9 @@ export const ExecutiveClientsView: React.FC<ExecutiveClientsViewProps> = ({
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="p-4 bg-mca-card rounded-xl border border-white/10">
           <span className="text-[11px] font-bold text-slate-400 uppercase">Active Clients</span>
-          <div className="text-2xl font-black text-white mt-1">{clients.length}</div>
+          <div className="text-2xl font-black text-white mt-1">{activeCount}</div>
           <div className="text-[10px] text-emerald-400 font-semibold mt-0.5">
-            ${totalMRR.toLocaleString()}/mo Confirmed MRR
+            ${totalMRR.toLocaleString()}/mo Client MRR
           </div>
         </div>
 

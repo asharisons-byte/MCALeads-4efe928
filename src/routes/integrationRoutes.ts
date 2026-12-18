@@ -44,6 +44,7 @@ router.get(
       );
       const hasTelnyx = Boolean(process.env.TELNYX_API_KEY?.trim());
       const hasN8n = Boolean(process.env.N8N_WEBHOOK_URL?.trim());
+      const hasGmail = Boolean(process.env.GMAIL_CLIENT_ID?.trim() && process.env.GMAIL_REFRESH_TOKEN?.trim());
       const fromNumber = getAuthoritativeFromNumber();
       const hasVoiceApp = Boolean(getAuthoritativeVoiceApiAppId());
       const hasMsgProfile = Boolean(getAuthoritativeMessagingProfileId());
@@ -77,7 +78,7 @@ router.get(
           },
           telnyxSms: {
             name: 'Telnyx SMS',
-            category: '10DLC Two-Way Messaging',
+            category: 'Two-Way SMS Messaging',
             status: hasTelnyx && hasMsgProfile ? 'CONNECTED' : 'CONFIGURING',
             isLive: hasTelnyx && hasMsgProfile,
             fromNumber,
@@ -86,9 +87,9 @@ router.get(
           gmail: {
             name: 'Gmail & Google Workspace',
             category: 'Direct CRM Email Outreach',
-            status: 'CONNECTED',
-            isLive: true,
-            features: ['OAuth Client Dispatch', 'Draft Generation', 'Sent Thread Tracking'],
+            status: hasGmail ? 'CONNECTED' : 'CONFIGURING',
+            isLive: hasGmail,
+            features: ['Draft Generation', 'Gmail Compose Handoff'],
           },
           n8n: {
             name: 'n8n Automation Engine',

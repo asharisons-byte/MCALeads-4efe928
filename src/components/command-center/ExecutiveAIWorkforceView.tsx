@@ -19,8 +19,11 @@ export const ExecutiveAIWorkforceView: React.FC = () => {
   const tasks = getAITasks();
   const approvals = getAIApprovals();
 
-  const totalTasksToday = tasks.length;
-  const completedTasks = tasks.filter((t) => t.status === 'Completed').length;
+  const today = new Date().toISOString().slice(0, 10);
+  const totalTasksToday = tasks.filter((t) => t.created_at?.startsWith(today)).length;
+  const completedTasks = tasks.filter((t) => t.status === 'Completed' && t.completed_at?.startsWith(today)).length;
+  const failedTasks = tasks.filter((t) => t.status === 'Failed');
+  const errorRate = tasks.length > 0 ? ((failedTasks.length / tasks.length) * 100).toFixed(1) : null;
   const pendingApprovalsCount = approvals.filter((a) => a.status === 'Pending').length;
 
   return (
@@ -31,7 +34,7 @@ export const ExecutiveAIWorkforceView: React.FC = () => {
           <div>
             <div className="flex items-center gap-2 text-xs font-bold text-emerald-400 uppercase tracking-wider">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-              <span>All 7 AI Autonomous Agents Operational</span>
+              <span>{workforce.agents.length} AI Agents Configured</span>
             </div>
             <h3 className="text-xl font-black text-white mt-1">
               Marketing Charm Agency Autonomous Workforce
@@ -43,7 +46,7 @@ export const ExecutiveAIWorkforceView: React.FC = () => {
 
           <div className="flex items-center gap-3">
             <span className="px-3 py-1.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-xs font-bold">
-              Health: 99.4% Uptime
+              Health: Not measured
             </span>
           </div>
         </div>
@@ -64,14 +67,14 @@ export const ExecutiveAIWorkforceView: React.FC = () => {
 
           <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
             <span className="text-slate-400 text-[10px] uppercase font-bold">Average Task Latency</span>
-            <div className="text-2xl font-black text-indigo-400 mt-1">1.8s</div>
-            <span className="text-[10px] text-indigo-300">Gemini Flash Fast Tier</span>
+            <div className="text-2xl font-black text-indigo-400 mt-1">Unavailable</div>
+            <span className="text-[10px] text-indigo-300">Latency is not recorded</span>
           </div>
 
           <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
             <span className="text-slate-400 text-[10px] uppercase font-bold">Autonomous Error Rate</span>
-            <div className="text-2xl font-black text-emerald-400 mt-1">0.6%</div>
-            <span className="text-[10px] text-emerald-300">Self-Healing Enabled</span>
+            <div className="text-2xl font-black text-emerald-400 mt-1">{errorRate === null ? 'Unavailable' : `${errorRate}%`}</div>
+            <span className="text-[10px] text-emerald-300">{tasks.length} recorded tasks</span>
           </div>
         </div>
       </div>

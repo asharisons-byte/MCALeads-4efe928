@@ -34,6 +34,7 @@ const SophiaSmsAnalyzerPanel = lazyNamed(
 );
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import { formatMmsPreviewText } from '../utils/smsMedia';
+import { countOptOuts } from '../services/metricDefinitions';
 import {
   MessageSquare,
   Search,
@@ -450,7 +451,15 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       if (m.lead_id) uniqueLeadIds.add(m.lead_id);
     }
 
-    const optOutCount = optOuts.length;
+    // Union of registry + opted-out messages + opted-out leads (deduped by
+    // phone) — registry alone undercounts server-side STOPs.
+    const optOutCount = countOptOuts({
+      registryPhones: optOuts.map((o) => o.phone_e164 || o.phone),
+      leads,
+      messagePhones: uniqueMessages
+        .filter((m) => m.opt_out_status || m.status === 'OPTED_OUT')
+        .map((m) => m.phone_e164 || m.phone_number || m.raw_phone),
+    });
     const optOutRate = outbound > 0 ? ((optOutCount / outbound) * 100).toFixed(1) : '0.0';
 
     return {
@@ -463,7 +472,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       optOutCount,
       optOutRate,
     };
-  }, [uniqueMessages, optOuts, isMessageUnread, resolveLeadForMessage]);
+  }, [uniqueMessages, optOuts, leads, isMessageUnread, resolveLeadForMessage]);
 
   // Filtered & WhatsApp-style sorted Messages:
   // 1) All unread received (inbound) SMS pinned at the very top (newest first)

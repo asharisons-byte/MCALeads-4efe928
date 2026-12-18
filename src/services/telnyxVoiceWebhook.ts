@@ -7,10 +7,11 @@ import {
   markDbLeadContacted,
   recordDbWebhookEvent,
 } from '../db/repository.js';
-import { getAuthoritativeFromNumber, TELNYX_CONSTANTS } from '../config/telnyxConfig.js';
+import { getAuthoritativeFromNumber } from '../config/telnyxConfig.js';
 
 export interface VoiceCallRecordState {
   id: number;
+  organizationId?: number | null;
   externalCallId: string;
   leadId: number | null;
   phone: string;
@@ -95,7 +96,6 @@ function pickProspectPhone(
 ): string | undefined {
   const ourNumbers = new Set([
     normalizeDigitsLast10(getAuthoritativeFromNumber()),
-    normalizeDigitsLast10(TELNYX_CONSTANTS.FROM_NUMBER),
     normalizeDigitsLast10(process.env.TELNYX_AGENT_PHONE_NUMBER),
   ].filter(Boolean));
 
@@ -168,8 +168,20 @@ async function resolveTargetLead(params: {
   return null;
 }
 
+async function resolveLeadOrganizationId(leadId: number | null): Promise<number> {
+  if (leadId) {
+    const lead: any = await getDbLeadById(leadId).catch(() => null);
+    if (lead?.organizationId != null && Number(lead.organizationId) > 0) {
+      return Number(lead.organizationId);
+    }
+  }
+  // Legacy single-tenant rows only; tenant calls always resolve via lead.
+  return 1;
+}
+
 async function upsertVoiceCallRecord(params: {
   externalCallId: string;
+  organizationId?: number | null;
   leadId: number | null;
   phone: string;
   direction: 'Inbound' | 'Outbound';
@@ -256,9 +268,15 @@ async function upsertVoiceCallRecord(params: {
       }
 
       if (params.leadId) {
+        const organizationId =
+          params.organizationId != null && Number(params.organizationId) > 0
+            ? Number(params.organizationId)
+            : await resolveLeadOrganizationId(params.leadId);
+        mem.organizationId = organizationId;
         const [inserted] = await db
           .insert(schema.calls)
           .values({
+            organizationId,
             leadId: params.leadId,
             phone: params.phone || 'Unknown',
             contactPhone: params.phone || 'Unknown',
@@ -289,6 +307,7 @@ async function upsertVoiceCallRecord(params: {
 }
 
 async function logVoiceActivity(params: {
+  organizationId?: number | null;
   leadId: number | null;
   activityType: string;
   title: string;
@@ -298,6 +317,10 @@ async function logVoiceActivity(params: {
   if (!params.leadId || !isDbConfigured || !db) return;
   try {
     await db.insert(schema.activities).values({
+      organizationId:
+        params.organizationId != null && Number(params.organizationId) > 0
+          ? Number(params.organizationId)
+          : await resolveLeadOrganizationId(params.leadId),
       leadId: params.leadId,
       activityType: params.activityType,
       title: params.title,
@@ -518,6 +541,10 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
     if (transcript && isDbConfigured && db && savedCall.id) {
       try {
         await db.insert(schema.callTranscripts).values({
+          organizationId:
+            savedCall.organizationId != null && Number(savedCall.organizationId) > 0
+              ? Number(savedCall.organizationId)
+              : await resolveLeadOrganizationId(numericLeadId),
           callId: savedCall.id,
           speaker: 'Call Recording',
           text: transcript,

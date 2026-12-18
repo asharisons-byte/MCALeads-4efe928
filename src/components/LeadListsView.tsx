@@ -65,7 +65,7 @@ export const LeadListsView: React.FC<LeadListsViewProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {lists.map((list, idx) => {
           const Icon = list.icon;
-          const totalMRR = list.leads.reduce((a, b) => a + (b.estimated_retainer || 0), 0);
+          const totalMRR = list.leads.filter((l) => ['New Lead', 'Contacted', 'Audit Sent', 'Proposal Sent'].includes(l.pipeline_stage)).reduce((a, b) => a + (b.estimated_retainer || 0), 0);
           return (
             <div
               key={idx}
@@ -78,7 +78,7 @@ export const LeadListsView: React.FC<LeadListsViewProps> = ({
                   </div>
                   <div className="text-right">
                     <span className="text-xs font-bold text-white font-mono">{list.leads.length} Leads</span>
-                    <div className="text-[10px] text-emerald-400 font-mono">${totalMRR.toLocaleString()}/mo MRR</div>
+                    <div className="text-[10px] text-emerald-400 font-mono">${totalMRR.toLocaleString()}/mo potential</div>
                   </div>
                 </div>
 

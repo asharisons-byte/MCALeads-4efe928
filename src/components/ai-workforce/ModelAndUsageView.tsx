@@ -211,22 +211,22 @@ export const ModelAndUsageView: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-slate-800/50 border border-slate-700/50 p-4 rounded-xl">
             <div className="text-xs text-slate-400 mb-1">Total Tasks Processed</div>
-            <div className="text-2xl font-bold text-white">{serverStats?.totalTasksProcessed || 142}</div>
+            <div className="text-2xl font-bold text-white">{serverStats?.totalTasksProcessed ?? 0}</div>
             <div className="text-[10px] text-emerald-400 mt-1">Across 7 specialized agents</div>
           </div>
 
           <div className="bg-slate-800/50 border border-slate-700/50 p-4 rounded-xl">
             <div className="text-xs text-slate-400 mb-1">Primary Model Calls</div>
             <div className="text-2xl font-bold text-indigo-300">
-              {serverStats?.modelBreakdown?.['gemini-3.8-flash'] || 130}
+              {serverStats?.modelBreakdown?.['gemini-3.8-flash'] ?? 0}
             </div>
-            <div className="text-[10px] text-slate-400 mt-1">Gemini 3.8 Flash (91.5%)</div>
+            <div className="text-[10px] text-slate-400 mt-1">Gemini model calls recorded</div>
           </div>
 
           <div className="bg-slate-800/50 border border-slate-700/50 p-4 rounded-xl">
             <div className="text-xs text-slate-400 mb-1">Tokens Processed</div>
             <div className="text-2xl font-bold text-white font-mono">
-              {(serverStats?.totalTokensProcessed || 89400).toLocaleString()}
+              {(serverStats?.totalTokensProcessed ?? 0).toLocaleString()}
             </div>
             <div className="text-[10px] text-slate-400 mt-1">Estimated input + output tokens</div>
           </div>

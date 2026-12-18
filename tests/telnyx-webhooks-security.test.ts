@@ -13,7 +13,7 @@ import {
   __clearInMemoryVoiceCallsForTest,
   __getInMemoryVoiceCallsForTest,
 } from '../src/services/telnyxVoiceWebhook.js';
-import { getAuthoritativeFromNumber, TELNYX_CONSTANTS } from '../src/config/telnyxConfig.js';
+import { getAuthoritativeFromNumber } from '../src/config/telnyxConfig.js';
 import { app } from '../server.js';
 import { setupTestTelnyxWebhookKeys } from './helpers/testAuthHelper.js';
 
@@ -285,8 +285,11 @@ test('Telnyx SMS & Voice Webhooks: Ed25519 signature enforcement, replay protect
     const prev = process.env.TELNYX_FROM_NUMBER;
     try {
       process.env.TELNYX_FROM_NUMBER = '+14052853816';
-      assert.equal(getAuthoritativeFromNumber(), TELNYX_CONSTANTS.FROM_NUMBER);
-      assert.equal(TELNYX_CONSTANTS.FROM_NUMBER, '+18333130053');
+      assert.equal(getAuthoritativeFromNumber(), null); // deprecated rejected, no fallback
+      process.env.TELNYX_FROM_NUMBER = '+18333130053';
+      assert.equal(getAuthoritativeFromNumber(), '+18333130053');
+      delete process.env.TELNYX_FROM_NUMBER;
+      assert.equal(getAuthoritativeFromNumber(), null);
     } finally {
       if (prev === undefined) delete process.env.TELNYX_FROM_NUMBER;
       else process.env.TELNYX_FROM_NUMBER = prev;

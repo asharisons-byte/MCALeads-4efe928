@@ -1,10 +1,13 @@
 import {
-  TELNYX_CONSTANTS,
   getAuthoritativeFromNumber,
   getAuthoritativeMessagingProfileId,
 } from '../config/telnyxConfig.js';
 
-export const ALLOWED_SMS_FROM_NUMBERS = new Set<string>([TELNYX_CONSTANTS.FROM_NUMBER]);
+/** Allowlist is exactly the env-configured sender; empty when unconfigured. */
+export function getAllowedSmsFromNumbers(): Set<string> {
+  const configured = getAuthoritativeFromNumber();
+  return new Set<string>(configured ? [configured] : []);
+}
 export const DEFAULT_TELNYX_TIMEOUT_MS = 15_000;
 
 export interface SendTelnyxSmsParams {
@@ -67,7 +70,7 @@ export function parseRetryAfterMs(
 }
 
 async function acquireSenderThrottleSlot(fromNumber?: string): Promise<void> {
-  const key = normalizeE164Phone(fromNumber) || TELNYX_CONSTANTS.FROM_NUMBER;
+  const key = normalizeE164Phone(fromNumber) || 'unconfigured-sender';
   const prev = senderThrottleQueue.get(key) || Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -91,7 +94,7 @@ async function acquireSenderThrottleSlot(fromNumber?: string): Promise<void> {
 
 function recordSenderBackoff(fromNumber: string | undefined, status: number, retryAfterMs?: number): void {
   if (status !== 429 && status < 500) return;
-  const key = normalizeE164Phone(fromNumber) || TELNYX_CONSTANTS.FROM_NUMBER;
+  const key = normalizeE164Phone(fromNumber) || 'unconfigured-sender';
   const backoffMs =
     retryAfterMs !== undefined && Number.isFinite(retryAfterMs)
       ? Math.min(Math.max(retryAfterMs, MIN_SEND_INTERVAL_PER_NUMBER_MS), MAX_SERVER_RETRY_AFTER_WAIT_MS)
@@ -170,18 +173,26 @@ export function resolveAndValidateSenderNumber(options?: {
 }): { ok: boolean; fromNumber: string; errorDetail?: string } {
   const authoritative = getAuthoritativeFromNumber();
 
-  const rawEnvFrom =
-    options?.envFromNumber !== undefined
-      ? options.envFromNumber
-      : process.env.TELNYX_FROM_NUMBER || process.env.VITE_TELNYX_FROM_NUMBER;
-  const trimmedEnvFrom = rawEnvFrom ? String(rawEnvFrom).trim().replace(/^['"]+|['"]+$/g, '').trim() : '';
-  if (trimmedEnvFrom) {
-    const normalizedEnv = normalizeE164Phone(trimmedEnvFrom);
-    if (!normalizedEnv || !ALLOWED_SMS_FROM_NUMBERS.has(normalizedEnv)) {
+  if (!authoritative) {
+    return {
+      ok: false,
+      fromNumber: '',
+      errorDetail:
+        'SMS sender is not configured (TELNYX_FROM_NUMBER). Sending is unavailable in this environment.',
+    };
+  }
+  const allowed = new Set<string>([authoritative]);
+
+  // An envFromNumber override is only honoured when it exactly matches the
+  // configured sender; anything else (deprecated, placeholder, other number)
+  // is rejected rather than silently substituted.
+  if (options?.envFromNumber !== undefined && String(options.envFromNumber).trim()) {
+    const normalizedEnv = normalizeE164Phone(options.envFromNumber);
+    if (!normalizedEnv || !allowed.has(normalizedEnv)) {
       return {
         ok: false,
         fromNumber: authoritative,
-        errorDetail: `Configured sender override "${trimmedEnvFrom}" is not in the authorized SMS sender allowlist (${authoritative}).`,
+        errorDetail: `Configured sender override "${options.envFromNumber}" is not in the authorized SMS sender allowlist (${authoritative}).`,
       };
     }
   }
@@ -191,7 +202,7 @@ export function resolveAndValidateSenderNumber(options?: {
     : '';
   if (trimmedRequested) {
     const normalizedRequested = normalizeE164Phone(trimmedRequested);
-    if (!normalizedRequested || !ALLOWED_SMS_FROM_NUMBERS.has(normalizedRequested)) {
+    if (!normalizedRequested || !allowed.has(normalizedRequested)) {
       return {
         ok: false,
         fromNumber: authoritative,
@@ -234,7 +245,7 @@ export async function sendTelnyxSms(params: SendTelnyxSmsParams): Promise<SendTe
 
   const fromNumber = senderCheck.fromNumber;
   const messagingProfileId =
-    params.preferredMessagingProfileId || getAuthoritativeMessagingProfileId();
+    params.preferredMessagingProfileId || getAuthoritativeMessagingProfileId() || undefined;
 
   const normalizedTo = normalizeE164Phone(params.to);
   if (!normalizedTo) {

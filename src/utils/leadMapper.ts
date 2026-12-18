@@ -84,7 +84,7 @@ export function mapDbLeadRowToLead(dbLead: any): Lead {
       raw?.pipeline_stage ||
       'New Lead') as PipelineStage,
     estimated_retainer:
-      dbLead?.estimatedRetainer || dbLead?.estimated_retainer || raw?.estimated_retainer || 2500,
+      dbLead?.estimatedRetainer || dbLead?.estimated_retainer || raw?.estimated_retainer || 0,
     is_hot_target:
       dbLead?.isHotTarget !== undefined
         ? dbLead.isHotTarget

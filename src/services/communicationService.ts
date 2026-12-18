@@ -288,7 +288,7 @@ export function buildSophiaLeadContext(
     score_breakdown: lead.score_breakdown,
     gaps: lead.gaps || [],
     recommended_service: lead.recommended_service || 'Full Digital Growth Package',
-    estimated_retainer: lead.estimated_retainer || 1800,
+    estimated_retainer: lead.estimated_retainer || 0,
     estimated_revenue_lift: lead.estimated_revenue_lift || '$3,000–$6,000/mo',
     ai_pitch: lead.ai_enrichment?.suggested_pitch || lead.opportunity_angle || 'Not Available',
     pipeline_stage: lead.pipeline_stage,

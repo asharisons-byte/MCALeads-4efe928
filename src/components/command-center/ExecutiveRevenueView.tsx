@@ -74,7 +74,7 @@ export const ExecutiveRevenueView: React.FC<ExecutiveRevenueViewProps> = ({
               Estimated Opportunity Value
             </span>
             <p className="text-slate-600">
-              Contractor profile models based on Oregon CCB license trade, company size, and digital gaps.
+              Estimated retainer on New + active pipeline leads. Estimates only — never blended with confirmed revenue.
             </p>
           </div>
         </div>
@@ -95,7 +95,7 @@ export const ExecutiveRevenueView: React.FC<ExecutiveRevenueViewProps> = ({
             <span className="text-xs font-semibold text-emerald-400 ml-1">/month</span>
           </div>
           <p className="text-[11px] text-emerald-300/80 mt-2 font-medium">
-            100% verified across {revenueData.activeClientsCount} active clients
+            Actual MRR recorded on Won/Retainer leads
           </p>
         </div>
 
@@ -129,7 +129,7 @@ export const ExecutiveRevenueView: React.FC<ExecutiveRevenueViewProps> = ({
             <span className="text-xs font-semibold text-rose-400 ml-1">/month</span>
           </div>
           <p className="text-[11px] text-rose-300/80 mt-2 font-medium">
-            Cascade Heating (DNS access pending)
+            Client records flagged At Risk
           </p>
         </div>
 
@@ -146,7 +146,7 @@ export const ExecutiveRevenueView: React.FC<ExecutiveRevenueViewProps> = ({
             <span className="text-xs font-semibold text-amber-400 ml-1">/month</span>
           </div>
           <p className="text-[11px] text-amber-300/80 mt-2 font-medium">
-            Apex Roofing contract expiration in 24 days
+            Client contracts expiring within 90 days
           </p>
         </div>
       </div>
@@ -291,7 +291,7 @@ export const ExecutiveRevenueView: React.FC<ExecutiveRevenueViewProps> = ({
                 </div>
                 <div className="text-right">
                   <div className="text-sm font-black text-white">
-                    ${(client.actual_mrr || 2400).toLocaleString()}/mo
+                    ${Number(client.actual_mrr || 0).toLocaleString()}/mo
                   </div>
                   <div className="text-[10px] text-slate-500">
                     {client.contract_length || '6 Months'}

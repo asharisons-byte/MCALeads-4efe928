@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Lead, Client } from '../../types';
 import { getAITasks, getAIApprovals } from '../../services/aiWorkforceService';
+import { computeRevenueMetrics } from '../../services/metricDefinitions';
 
 interface ExecutiveTelemetryGridProps {
   leads: Lead[];
@@ -28,13 +29,14 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
     const qualified = leads.filter((l) => l.lead_score >= 60 && l.pipeline_stage !== 'Archived').length;
     const live = clients.filter((c) => c.status === 'Active' || c.status === 'Onboarding');
     const churned = clients.filter((c) => c.status === 'Churned').length;
-    const retention = clients.length > 0 ? Math.round(((clients.length - churned) / clients.length) * 100) : 100;
-    const wonMRR = clients.reduce((s, c) => s + (c.actual_mrr || 0), 0);
-    const pipelineMRR = leads
-      .filter((l) => ['Contacted', 'Audit Sent', 'Proposal Sent', 'Negotiation'].includes(l.pipeline_stage))
-      .reduce((s, l) => s + (Number(l.estimated_retainer) || 0), 0);
+    const retention = clients.length > 0 ? Math.round(((clients.length - churned) / clients.length) * 100) : 0;
+    // Single metric definitions (MCA-023): Won MRR from Won/Retainer leads'
+    // actual_mrr; client-record MRR is a separate labelled source.
+    const revenue = computeRevenueMetrics(leads, clients);
+    const wonMRR = revenue.wonMrr;
+    const pipelineMRR = revenue.pipelineMrr;
     const atRisk = clients.filter((c) => c.status === 'At Risk');
-    const atRiskMRR = atRisk.reduce((s, c) => s + (c.actual_mrr || 0), 0);
+    const atRiskMRR = revenue.atRiskMrr;
     const renewals = clients
       .map((c) => ({ c, d: daysUntilRenewal(c) }))
       .filter((r) => r.d !== null && r.d > 0 && r.d <= 90)

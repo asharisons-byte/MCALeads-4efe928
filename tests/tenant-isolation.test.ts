@@ -5,6 +5,8 @@ import { setupTestAuth } from './helpers/testAuthHelper.js';
 import {
   __resetInMemorySmsTestState,
   __upsertInMemoryUserForTest,
+  addDbLeadCall,
+  addDbLeadEmail,
   addDbLeadSms,
   addPhoneToSmsOptOuts,
   batchImportDbLeads,
@@ -12,11 +14,17 @@ import {
   createDbLead,
   deleteAllDbLeads,
   executeDbDuplicateCleanup,
+  getDbAiContentForLead,
+  getDbAutomationRuns,
   getDbLeadById,
   getDbLeads,
+  getDbWebhookEvents,
   isPhoneInSmsOptOuts,
   listDbDuplicateBackups,
+  recordDbAutomationRun,
   recordDbInboundSms,
+  recordDbWebhookEvent,
+  saveDbAiContent,
   restoreDbDuplicateCleanup,
   truncateAllLeads,
 } from '../src/db/repository.js';
@@ -26,6 +34,11 @@ import {
   getSmsConversationAnalyzerOverview,
 } from '../src/db/smsAnalysisRepository.js';
 import { app } from '../server.js';
+import {
+  assertOrganizationContext,
+  getCurrentOrganizationContext,
+  runWithOrganizationContext,
+} from '../src/db/rls.js';
 
 async function withServer(fn: (baseUrl: string) => Promise<void>) {
   await new Promise<void>((resolve, reject) => {
@@ -281,4 +294,94 @@ test('Tenant isolation: missing organisation fails closed (auth, duplicate check
 
   const leads = await getDbLeads({});
   assert.equal(leads.length, 1);
+});
+
+
+test('Tenant isolation: lead read/write/SMS/call/email/AI stamp and scope organisation', async () => {
+  resetAll();
+  const org1Lead: any = await createDbLead({
+    lead_id: 'TI6-ORG1',
+    business_name: 'TI6 Org1 Co',
+    phone: '+15035553001',
+    organizationId: 1,
+  });
+  const org2Lead: any = await createDbLead(
+    { lead_id: 'TI6-ORG2', business_name: 'TI6 Org2 Co', phone: '+15035553001' },
+    undefined,
+    { organizationId: 2 }
+  );
+
+  // Same phone may exist in two organisations; org-filtered reads stay separate.
+  const org1List: any = await getDbLeads({ organizationId: 1 });
+  const org1Rows = Array.isArray(org1List) ? org1List : org1List.leads;
+  assert.ok(org1Rows.some((l: any) => l.leadId === 'TI6-ORG1'));
+  assert.equal(org1Rows.some((l: any) => l.leadId === 'TI6-ORG2'), false);
+  const org2List: any = await getDbLeads({ organizationId: 2 });
+  const org2Rows = Array.isArray(org2List) ? org2List : org2List.leads;
+  assert.ok(org2Rows.some((l: any) => l.leadId === 'TI6-ORG2'));
+  assert.equal(org2Rows.some((l: any) => l.leadId === 'TI6-ORG1'), false);
+
+  // SMS / call / email writes stamp the lead organisation.
+  const sms: any = await addDbLeadSms(org2Lead.id, {
+    phone: '+15035553001',
+    message: 'TI6 org2 sms',
+    direction: 'Outbound',
+    status: 'SENT',
+    externalMessageId: 'ti6-sms-org2',
+  });
+  assert.equal(Number(sms.organizationId), 2);
+  const call: any = await addDbLeadCall(org2Lead.id, { phone: '+15035553001' });
+  assert.equal(Number(call.organizationId), 2);
+  const email: any = await addDbLeadEmail(org2Lead.id, {
+    subject: 'TI6 org2 email',
+    body: 'hello',
+  });
+  assert.equal(Number(email.organizationId), 2);
+  assert.ok(org1Lead.id);
+
+  // AI content stamps org and cross-tenant read returns nothing.
+  const ai: any = await saveDbAiContent({
+    leadId: org2Lead.id,
+    contentType: 'AI Pitch',
+    title: 'TI6 org2 pitch',
+    content: 'pitch',
+  });
+  assert.equal(Number(ai.organizationId), 2);
+  assert.equal((await getDbAiContentForLead(org2Lead.id, 1)).length, 0);
+  assert.ok((await getDbAiContentForLead(org2Lead.id, 2)).length >= 1);
+});
+
+test('Tenant isolation: webhook/automation records filter by organisation', async () => {
+  resetAll();
+  await recordDbWebhookEvent({
+    organizationId: 2,
+    provider: 'Telnyx',
+    eventType: 'ti6.event',
+    externalEventId: 'ti6-wh-org2',
+  });
+  await recordDbAutomationRun({
+    organizationId: 2,
+    workflowName: 'ti6-workflow-org2',
+  });
+  assert.equal((await getDbWebhookEvents({ organizationId: 1 })).length, 0);
+  assert.equal((await getDbWebhookEvents({ organizationId: 2 })).length, 1);
+  assert.equal((await getDbAutomationRuns(50, 1)).length, 0);
+  assert.equal((await getDbAutomationRuns(50, 2)).length, 1);
+});
+
+test('Tenant isolation: RLS organisation context fails closed and does not leak', async () => {
+  assert.throws(() => assertOrganizationContext(null));
+  assert.throws(() => assertOrganizationContext(0));
+  assert.throws(() => assertOrganizationContext(''));
+  assert.equal(getCurrentOrganizationContext(), null);
+  const seen = await Promise.all([
+    runWithOrganizationContext(1, async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      return getCurrentOrganizationContext();
+    }),
+    runWithOrganizationContext(2, async () => getCurrentOrganizationContext()),
+    runWithOrganizationContext('service', async () => getCurrentOrganizationContext()),
+  ]);
+  assert.deepEqual(seen, [1, 2, 'service']);
+  assert.equal(getCurrentOrganizationContext(), null);
 });

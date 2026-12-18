@@ -12,7 +12,7 @@ import {
   setFirebaseTokenVerifierForTest,
 } from '../src/middleware/auth.js';
 import { app } from '../server.js';
-import { setupTestAuth } from './helpers/testAuthHelper.js';
+import { setupTestAuth, seedTestConsent } from './helpers/testAuthHelper.js';
 
 async function withServer(fn: (baseUrl: string) => Promise<void>) {
   await new Promise<void>((resolve, reject) => {
@@ -39,7 +39,7 @@ test('getFirebaseProjectId uses FIREBASE_PROJECT_ID / VITE_FIREBASE_PROJECT_ID w
   try {
     delete process.env.FIREBASE_PROJECT_ID;
     delete process.env.VITE_FIREBASE_PROJECT_ID;
-    assert.equal(getFirebaseProjectId(), 'mcaleads');
+    assert.equal(getFirebaseProjectId(), null); // fail closed, no production fallback
 
     process.env.VITE_FIREBASE_PROJECT_ID = 'vite-proj-123';
     assert.equal(getFirebaseProjectId(), 'vite-proj-123');
@@ -56,6 +56,7 @@ test('getFirebaseProjectId uses FIREBASE_PROJECT_ID / VITE_FIREBASE_PROJECT_ID w
 
 test('Security Auth & RBAC: unauthenticated 401, WebRTC SIP secret redaction, tenant isolation, role bounds, mass assignment & SSRF guards', async () => {
   __resetInMemorySmsTestState();
+  await seedTestConsent(["+15035550000", "+15035553001", "+15035553002", "+15035554001", "+15035559123"]);
 
   const auth = setupTestAuth({
     adminUid: 'uid-org1-director',

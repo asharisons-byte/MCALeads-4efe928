@@ -201,10 +201,10 @@ export const CallIntelligenceDashboard: React.FC<CallIntelligenceDashboardProps>
             <div>
               <h2 className="text-base font-bold text-white flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-indigo-400" />
-                <span>Contractor Objection Database & Handling Playbook</span>
+                <span>Objection Database & Handling Playbook</span>
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Real pushback captured across Oregon trade contractors, with exact quotes and Sophia counter-strategies.
+                Pushback captured from your real analysed calls, with quotes and counter-strategies.
               </p>
             </div>
 
@@ -331,6 +331,11 @@ export const CallIntelligenceDashboard: React.FC<CallIntelligenceDashboardProps>
           </div>
 
           <div className="space-y-3">
+            {intelList.length === 0 && (
+              <div className="p-8 rounded-xl border border-dashed border-slate-700 text-center text-xs text-slate-400">
+                No call intelligence yet. Analyse a real call transcript and the breakdown will appear here — no sample calls are shown.
+              </div>
+            )}
             {intelList.map((intel) => {
               const matchedLead = leads.find((l) => l.lead_id === intel.lead_id);
               const matchedCall = calls.find((c) => c.call_id === intel.call_id);

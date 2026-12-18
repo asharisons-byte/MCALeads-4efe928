@@ -70,7 +70,7 @@ export const userRoles = pgTable('user_roles', {
   id: serial('id').primaryKey(),
   userId: integer('user_id').references(() => users.id).notNull(),
   roleId: integer('role_id').references(() => roles.id).notNull(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   assignedAt: timestamp('assigned_at').defaultNow(),
   assignedBy: text('assigned_by'),
 });
@@ -87,7 +87,7 @@ export const rolePermissions = pgTable('role_permissions', {
 export const leads = pgTable('leads', {
   id: serial('id').primaryKey(),
   leadId: text('lead_id').notNull().unique(), // e.g. CCB-189420 or uuid
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   businessName: text('business_name').notNull(),
   contactName: text('contact_name'),
   phone: text('phone'),
@@ -111,7 +111,7 @@ export const leads = pgTable('leads', {
   leadSource: text('lead_source').default('Oregon CCB License Database'),
   leadStatus: text('lead_status').notNull().default('New Lead'), // New Lead, Contacted, Audit Sent, Proposal Sent, Negotiation, Won Retainer, Lost, Archived
   leadScore: integer('lead_score').notNull().default(50),
-  estimatedRetainer: integer('estimated_retainer').default(2500),
+  estimatedRetainer: integer('estimated_retainer').default(0),
   estimatedValue: integer('estimated_value').default(30000),
   ownershipType: text('ownership_type').notNull().default('SOPHIA'), // SOPHIA or HUMAN
   assignedTo: text('assigned_to').default('Sophia (AI Sales Rep)'),
@@ -137,6 +137,7 @@ export const leads = pgTable('leads', {
 // ==========================================
 export const leadDetails = pgTable('lead_details', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull().unique(),
   description: text('description'),
   businessHours: text('business_hours'),
@@ -150,6 +151,7 @@ export const leadDetails = pgTable('lead_details', {
 
 export const leadAudits = pgTable('lead_audits', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   gmbStatus: text('gmb_status').default('Established'),
   googleRating: numeric('google_rating', { precision: 3, scale: 1 }).default('4.5'),
@@ -170,6 +172,7 @@ export const leadAudits = pgTable('lead_audits', {
 
 export const leadScores = pgTable('lead_scores', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   totalScore: integer('total_score').notNull(),
   gmbScore: integer('gmb_score').default(10),
@@ -186,6 +189,7 @@ export const leadScores = pgTable('lead_scores', {
 
 export const leadScoreFactors = pgTable('lead_score_factors', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadScoreId: integer('lead_score_id').references(() => leadScores.id).notNull(),
   factorName: text('factor_name').notNull(),
   factorValue: text('factor_value').notNull(),
@@ -197,6 +201,7 @@ export const leadScoreFactors = pgTable('lead_score_factors', {
 
 export const googleBusinessProfiles = pgTable('google_business_profiles', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   placeId: text('place_id'),
   businessName: text('business_name').notNull(),
@@ -218,6 +223,7 @@ export const googleBusinessProfiles = pgTable('google_business_profiles', {
 
 export const websiteAudits = pgTable('website_audits', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   url: text('url').notNull(),
   status: text('status').default('COMPLETED'),
@@ -237,6 +243,7 @@ export const websiteAudits = pgTable('website_audits', {
 
 export const technologyAudits = pgTable('technology_audits', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   technologyName: text('technology_name').notNull(),
   technologyCategory: text('technology_category'),
@@ -248,6 +255,7 @@ export const technologyAudits = pgTable('technology_audits', {
 
 export const advertisingAudits = pgTable('advertising_audits', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   googleAdsDetected: boolean('google_ads_detected').default(false),
   metaPixelDetected: boolean('meta_pixel_detected').default(false),
@@ -261,11 +269,12 @@ export const advertisingAudits = pgTable('advertising_audits', {
 
 export const leadOpportunities = pgTable('lead_opportunities', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   service: text('service').notNull(),
   opportunityType: text('opportunity_type').notNull(),
   priority: text('priority').default('HIGH'),
-  estimatedMonthlyValue: integer('estimated_monthly_value').default(2500),
+  estimatedMonthlyValue: integer('estimated_monthly_value').default(0),
   confidence: numeric('confidence', { precision: 4, scale: 2 }).default('0.90'),
   evidence: text('evidence'),
   status: text('status').default('IDENTIFIED'),
@@ -277,6 +286,7 @@ export const leadOpportunities = pgTable('lead_opportunities', {
 // ==========================================
 export const aiContent = pgTable('ai_content', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   contentType: text('content_type').notNull(), // 'AI Pitch' | 'Email' | 'Calling Script' | 'Loom Video Script' | 'Objection Handling' | 'Proposal Content' | 'Follow-Up Email' | 'SMS Script' | 'AI Summary'
   title: text('title').notNull(),
@@ -289,6 +299,7 @@ export const aiContent = pgTable('ai_content', {
 
 export const aiPitches = pgTable('ai_pitches', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   agentId: text('agent_id').default('sophia'),
   opportunityAngle: text('opportunity_angle'),
@@ -307,6 +318,7 @@ export const aiPitches = pgTable('ai_pitches', {
 // ==========================================
 export const emailMessages = pgTable('email_messages', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   campaignId: text('campaign_id'),
   direction: text('direction').notNull().default('Outbound'), // Outbound, Inbound
@@ -323,6 +335,7 @@ export const emailMessages = pgTable('email_messages', {
 
 export const emailThreads = pgTable('email_threads', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   providerThreadId: text('provider_thread_id'),
   subject: text('subject').notNull(),
@@ -333,6 +346,7 @@ export const emailThreads = pgTable('email_threads', {
 
 export const calls = pgTable('calls', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   phone: text('phone').notNull(),
   contactPhone: text('contact_phone'),
@@ -353,6 +367,7 @@ export const calls = pgTable('calls', {
 
 export const callTranscripts = pgTable('call_transcripts', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   callId: integer('call_id').references(() => calls.id).notNull(),
   speaker: text('speaker').notNull(), // 'Sophia (AI)' | 'Contractor' | 'Agent'
   text: text('text').notNull(),
@@ -363,6 +378,7 @@ export const callTranscripts = pgTable('call_transcripts', {
 
 export const callSummaries = pgTable('call_summaries', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   callId: integer('call_id').references(() => calls.id).notNull(),
   agentId: text('agent_id').default('sophia'),
   summary: text('summary').notNull(),
@@ -378,6 +394,8 @@ export const smsMessages = pgTable(
   'sms_messages',
   {
     id: serial('id').primaryKey(),
+    // Null only for pre-routing/platform rows; tenant rows must stamp org (batch 6).
+    organizationId: integer('organization_id').references(() => organizations.id),
     leadId: integer('lead_id').references(() => leads.id),
     phone: text('phone').notNull(),
     message: text('message').notNull(),
@@ -416,6 +434,7 @@ export const smsReadStates = pgTable(
   'sms_read_states',
   {
     id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
     smsMessageId: integer('sms_message_id')
       .references(() => smsMessages.id, { onDelete: 'cascade' })
       .notNull(),
@@ -450,7 +469,7 @@ export const smsSendAttempts = pgTable(
     idempotencyKey: text('idempotency_key'),
     batchId: text('batch_id'),
     leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
-    organizationId: integer('organization_id').default(1),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
     phone: text('phone').notNull(),
     phoneE164: text('phone_e164'),
     fromNumber: text('from_number'),
@@ -487,6 +506,37 @@ export const smsOptOuts = pgTable(
     orgPhoneUniqueIdx: uniqueIndex('sms_opt_outs_org_phone_uniq').on(
       table.organizationId,
       table.phoneE164
+    ),
+  })
+);
+
+// Consent registry (Sprint 1 P0 batch 3): one row per consent grant/revocation
+// event per contact/channel/organisation. Outbound marketing SMS/AI calls
+// must reference a granted, unexpired, unrevoked record (or a documented
+// exemption such as a prior inbound conversation) — unknown consent fails closed.
+export const contactConsents = pgTable(
+  'contact_consents',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id'),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
+    phoneE164: text('phone_e164').notNull(),
+    channel: text('channel').notNull().default('sms'), // sms | voice | email
+    status: text('status').notNull().default('granted'), // granted | revoked
+    source: text('source').notNull().default('manual'),
+    method: text('method'),
+    scope: text('scope'),
+    proof: text('proof'),
+    capturedAt: timestamp('captured_at').defaultNow().notNull(),
+    expiresAt: timestamp('expires_at'),
+    revokedAt: timestamp('revoked_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgPhoneChannelIdx: uniqueIndex('contact_consents_org_phone_channel_uniq').on(
+      table.organizationId,
+      table.phoneE164,
+      table.channel
     ),
   })
 );
@@ -545,7 +595,7 @@ export const smsConversationAnalyses = pgTable(
 // ==========================================
 export const crmNotes = pgTable('crm_notes', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   clientId: integer('client_id'),
   authorUserId: integer('author_user_id').references(() => users.id),
@@ -559,7 +609,7 @@ export const crmNotes = pgTable('crm_notes', {
 
 export const activities = pgTable('activities', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   userId: integer('user_id').references(() => users.id),
   leadId: integer('lead_id').references(() => leads.id),
   clientId: integer('client_id'),
@@ -572,6 +622,7 @@ export const activities = pgTable('activities', {
 
 export const leadStatusHistory = pgTable('lead_status_history', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id).notNull(),
   previousStatus: text('previous_status').notNull(),
   newStatus: text('new_status').notNull(),
@@ -583,7 +634,7 @@ export const leadStatusHistory = pgTable('lead_status_history', {
 
 export const tasks = pgTable('tasks', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id),
   relatedClientId: integer('related_client_id'),
   title: text('title').notNull(),
@@ -604,7 +655,7 @@ export const tasks = pgTable('tasks', {
 export const clients = pgTable('clients', {
   id: serial('id').primaryKey(),
   clientId: text('client_id').notNull().unique(), // e.g. CLI-101
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id),
   businessName: text('business_name').notNull(),
   website: text('website'),
@@ -616,8 +667,8 @@ export const clients = pgTable('clients', {
   stateRegion: text('state_region').default('OR'),
   country: text('country').default('USA'),
   postalCode: text('postal_code'),
-  monthlyRetainer: integer('monthly_retainer').notNull().default(2800),
-  actualMrr: integer('actual_mrr').notNull().default(2800),
+  monthlyRetainer: integer('monthly_retainer').notNull().default(0),
+  actualMrr: integer('actual_mrr').notNull().default(0),
   clientStatus: text('client_status').notNull().default('Active'), // Prospect, Onboarding, Active, Paused, At Risk, Former Client
   accountManager: text('account_manager').default('Sophia'),
   accountManagerId: integer('account_manager_id').references(() => users.id),
@@ -630,6 +681,7 @@ export const clients = pgTable('clients', {
 
 export const clientServices = pgTable('client_services', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   serviceName: text('service_name').notNull(), // 'SEO' | 'Website Development' | 'Google Ads' | 'Meta Ads' | 'GMB Optimization'
   serviceCategory: text('service_category'),
@@ -642,6 +694,7 @@ export const clientServices = pgTable('client_services', {
 
 export const clientContracts = pgTable('client_contracts', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   title: text('title').notNull(),
   contractValue: integer('contract_value').notNull(),
@@ -656,6 +709,7 @@ export const clientContracts = pgTable('client_contracts', {
 
 export const clientHealthScores = pgTable('client_health_scores', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   healthScore: integer('health_score').notNull(),
   communicationScore: integer('communication_score').default(85),
@@ -669,6 +723,7 @@ export const clientHealthScores = pgTable('client_health_scores', {
 
 export const clientRenewals = pgTable('client_renewals', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   contractId: integer('contract_id').references(() => clientContracts.id),
   renewalDate: text('renewal_date').notNull(),
@@ -681,7 +736,7 @@ export const clientRenewals = pgTable('client_renewals', {
 
 export const revenueRecords = pgTable('revenue_records', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id),
   serviceId: integer('service_id').references(() => clientServices.id),
   amount: integer('amount').notNull(),
@@ -695,6 +750,7 @@ export const revenueRecords = pgTable('revenue_records', {
 
 export const proposals = pgTable('proposals', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   leadId: integer('lead_id').references(() => leads.id),
   clientId: integer('client_id').references(() => clients.id),
   title: text('title').notNull(),
@@ -711,7 +767,7 @@ export const proposals = pgTable('proposals', {
 
 export const agencyServices = pgTable('agency_services', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   name: text('name').notNull(),
   category: text('category').notNull(),
   description: text('description'),
@@ -727,7 +783,7 @@ export const agencyServices = pgTable('agency_services', {
 // ==========================================
 export const aiAgents = pgTable('ai_agents', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   name: text('name').notNull(), // Sophia, Atlas, Nova, Orbit, Aria, Pulse, Nexus
   role: text('role').notNull(),
   description: text('description'),
@@ -741,7 +797,7 @@ export const aiAgents = pgTable('ai_agents', {
 export const aiTasks = pgTable('ai_tasks', {
   id: serial('id').primaryKey(),
   agentId: integer('agent_id').references(() => aiAgents.id),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   taskType: text('task_type').notNull(),
   relatedEntityType: text('related_entity_type'),
   relatedEntityId: text('related_entity_id'),
@@ -758,6 +814,7 @@ export const aiTasks = pgTable('ai_tasks', {
 
 export const aiOutputs = pgTable('ai_outputs', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   taskId: integer('task_id').references(() => aiTasks.id),
   agentId: integer('agent_id').references(() => aiAgents.id),
   model: text('model').default('gemini-2.5-pro'),
@@ -772,6 +829,7 @@ export const aiOutputs = pgTable('ai_outputs', {
 
 export const aiApprovals = pgTable('ai_approvals', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   taskId: integer('task_id').references(() => aiTasks.id),
   actionType: text('action_type').notNull(),
   status: text('status').default('PENDING'),
@@ -783,6 +841,7 @@ export const aiApprovals = pgTable('ai_approvals', {
 
 export const aiFeedback = pgTable('ai_feedback', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   aiOutputId: integer('ai_output_id').references(() => aiOutputs.id),
   userId: integer('user_id').references(() => users.id),
   feedbackType: text('feedback_type').notNull(), // Approved, Edited, Rejected, Incorrect, Useful
@@ -797,6 +856,7 @@ export const aiFeedback = pgTable('ai_feedback', {
 // ==========================================
 export const clientPortalUsers = pgTable('client_portal_users', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   userId: integer('user_id').references(() => users.id),
   role: text('role').default('Client Member'),
@@ -808,6 +868,7 @@ export const clientPortalUsers = pgTable('client_portal_users', {
 
 export const clientRequests = pgTable('client_requests', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   submittedBy: text('submitted_by').notNull(),
   category: text('category').notNull(),
@@ -821,6 +882,7 @@ export const clientRequests = pgTable('client_requests', {
 
 export const clientApprovals = pgTable('client_approvals', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id).notNull(),
   title: text('title').notNull(),
   description: text('description'),
@@ -835,7 +897,7 @@ export const clientApprovals = pgTable('client_approvals', {
 // ==========================================
 export const documents = pgTable('documents', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   clientId: integer('client_id').references(() => clients.id),
   leadId: integer('lead_id').references(() => leads.id),
   title: text('title').notNull(),
@@ -854,7 +916,7 @@ export const documents = pgTable('documents', {
 // ==========================================
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   userId: integer('user_id').references(() => users.id),
   type: text('type').notNull(),
   title: text('title').notNull(),
@@ -868,6 +930,8 @@ export const notifications = pgTable('notifications', {
 
 export const automationRuns = pgTable('automation_runs', {
   id: serial('id').primaryKey(),
+  // Null only for pre-routing/platform rows; tenant rows must stamp org (batch 6).
+  organizationId: integer('organization_id').references(() => organizations.id),
   workflowName: text('workflow_name').notNull(),
   workflowProvider: text('workflow_provider').default('n8n'),
   relatedEntityType: text('related_entity_type'),
@@ -882,6 +946,8 @@ export const automationRuns = pgTable('automation_runs', {
 
 export const webhookEvents = pgTable('webhook_events', {
   id: serial('id').primaryKey(),
+  // Null only for pre-routing/platform rows; tenant rows must stamp org (batch 6).
+  organizationId: integer('organization_id').references(() => organizations.id),
   provider: text('provider').notNull(), // 'Telnyx' | 'Gmail' | 'n8n'
   eventType: text('event_type').notNull(),
   externalEventId: text('external_event_id').unique(),
@@ -893,7 +959,7 @@ export const webhookEvents = pgTable('webhook_events', {
 
 export const integrations = pgTable('integrations', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   provider: text('provider').notNull(), // 'Google', 'Gmail', 'Telnyx', 'n8n', 'Google Maps', 'Google Gemini'
   integrationType: text('integration_type').notNull(),
   status: text('status').notNull().default('CONNECTED'), // CONNECTED, CONFIGURING, ERROR, OFFLINE
@@ -907,7 +973,7 @@ export const integrations = pgTable('integrations', {
 // ==========================================
 export const organizationSettings = pgTable('organization_settings', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   settingKey: text('setting_key').notNull(),
   settingValue: text('setting_value').notNull(),
   updatedBy: text('updated_by'),
@@ -916,6 +982,7 @@ export const organizationSettings = pgTable('organization_settings', {
 
 export const agencySettings = pgTable('agency_settings', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   companyName: text('company_name').notNull().default('Marketing Charm Agency'),
   productName: text('product_name').notNull().default('MCA Lead Agency Suite'),
   companyLogo: text('company_logo'),
@@ -928,7 +995,7 @@ export const agencySettings = pgTable('agency_settings', {
 
 export const auditLogs = pgTable('audit_logs', {
   id: serial('id').primaryKey(),
-  organizationId: integer('organization_id').references(() => organizations.id),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   userId: integer('user_id').references(() => users.id),
   action: text('action').notNull(), // 'lead.created', 'lead.status_updated', 'client.converted', etc.
   resourceType: text('resource_type').notNull(), // 'lead', 'client', 'email', 'proposal'
@@ -941,6 +1008,8 @@ export const auditLogs = pgTable('audit_logs', {
 
 export const systemErrors = pgTable('system_errors', {
   id: serial('id').primaryKey(),
+  // Null only for pre-routing/platform rows; tenant rows must stamp org (batch 6).
+  organizationId: integer('organization_id').references(() => organizations.id),
   service: text('service').notNull(),
   module: text('module').notNull(),
   severity: text('severity').notNull().default('ERROR'), // INFO, WARNING, ERROR, CRITICAL
@@ -953,6 +1022,8 @@ export const systemErrors = pgTable('system_errors', {
 
 export const backgroundJobs = pgTable('background_jobs', {
   id: serial('id').primaryKey(),
+  // Null only for pre-routing/platform rows; tenant rows must stamp org (batch 6).
+  organizationId: integer('organization_id').references(() => organizations.id),
   jobType: text('job_type').notNull(),
   payloadReference: jsonb('payload_reference'),
   status: text('status').default('PENDING'), // PENDING, PROCESSING, COMPLETED, FAILED
@@ -967,6 +1038,7 @@ export const backgroundJobs = pgTable('background_jobs', {
 
 export const leadDedupBackups = pgTable('lead_dedup_backups', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   batchId: text('batch_id').notNull().unique(),
   executedBy: text('executed_by'),
   totalScanned: integer('total_scanned').default(0),
@@ -979,6 +1051,7 @@ export const leadDedupBackups = pgTable('lead_dedup_backups', {
 
 export const leadDedupDismissals = pgTable('lead_dedup_dismissals', {
   id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
   pairKey: text('pair_key').notNull().unique(),
   leadAId: integer('lead_a_id').notNull(),
   leadBId: integer('lead_b_id').notNull(),

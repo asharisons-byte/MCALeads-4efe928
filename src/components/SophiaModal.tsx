@@ -11,6 +11,7 @@ import {
   Award,
 } from 'lucide-react';
 import { Lead } from '../types';
+import { computeRevenueMetrics } from '../services/metricDefinitions';
 import { askSophia } from '../services/geminiService';
 
 interface SophiaModalProps {
@@ -41,8 +42,8 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
       id: 'init-1',
       sender: 'sophia',
       text: activeLead
-        ? `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I am ready to assist with ${activeLead.business_name} (CCB Score: ${activeLead.lead_score}/100 in ${activeLead.city}, OR). What outreach pitch or service strategy would you like to prepare?`
-        : `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I've analyzed your ${leads.length} Oregon CCB contractor leads. Contractors like ${topContractors || 'David Lee Arias and Crooked River Defensible Space'} are top targets with high-value digital gaps. How can I assist you with outreach or pipeline intelligence?`,
+        ? `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I am ready to assist with ${activeLead.business_name} (score ${activeLead.lead_score}/100${activeLead.city ? ` in ${activeLead.city}` : ''}). What outreach pitch or service strategy would you like to prepare?`
+        : `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I can see ${leads.length} lead(s) in your CRM.${topContractors ? ` Top scored: ${topContractors}.` : ' Import leads to get prioritised recommendations.'} How can I assist you with outreach or pipeline intelligence?`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -76,7 +77,7 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
       const leadsSummary = {
         total_leads: leads.length,
         hot_targets: leads.filter((l) => l.is_hot_target).length,
-        potential_mrr: leads.reduce((acc, l) => acc + (l.estimated_retainer || 0), 0),
+        potential_mrr: computeRevenueMetrics(leads).potentialValue,
         top_leads: leads.slice(0, 4).map((l) => ({
           name: l.business_name,
           score: l.lead_score,
@@ -102,7 +103,7 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
       const errorMsg: ChatMessage = {
         id: `sophia-${Date.now()}`,
         sender: 'sophia',
-        text: `I experienced a brief network blip, but based on your Oregon CCB dataset: contractors like ${topContractors || 'David Lee Arias'} remain your highest-priority conversion opportunities.`,
+        text: `I experienced a brief network blip, but please try again — I could not reach the AI service, so I have no verified update to share.`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
       setMessages((prev) => [...prev, errorMsg]);
@@ -113,9 +114,9 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
 
   const quickPrompts = [
     'Who should I call first today?',
-    'Which contractors have no website?',
-    'How many new CCB registrants need GBP setup?',
-    'Summarize top Oregon contractor targets',
+    'Which leads have no website?',
+    'Which leads need Google Business Profile setup?',
+    'Summarize top lead targets',
   ];
 
   return (

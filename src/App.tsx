@@ -60,6 +60,10 @@ const ClientLoginView = lazyNamed(
   'ClientLoginView'
 );
 const AcceptInvitePage = lazyDefault(() => import('./components/AcceptInvitePage.js'));
+const ImportLeadsView = lazyNamed(() => import('./components/RouteSummaryViews'), 'ImportLeadsView');
+const AIAnalysisView = lazyNamed(() => import('./components/RouteSummaryViews'), 'AIAnalysisView');
+const LeadScoringView = lazyNamed(() => import('./components/RouteSummaryViews'), 'LeadScoringView');
+const OpportunitiesView = lazyNamed(() => import('./components/RouteSummaryViews'), 'OpportunitiesView');
 
 const ViewLoadingFallback = () => (
   <div className="flex flex-1 items-center justify-center p-12 text-slate-400">
@@ -1938,6 +1942,8 @@ export function App() {
           ) : currentTab === 'ai_workforce' || currentTab === 'ai_approvals' ? (
             <div className="p-5">
               <AIWorkforceCenter
+                key={currentTab}
+                initialTab={currentTab === 'ai_approvals' ? 'approvals' : 'roster'}
                 leads={leads}
                 onOpenEmailComposer={(lead) => setComposerLead(lead)}
                 onOpenSMSComposer={(lead) => setSmsComposerLead(lead)}
@@ -1981,11 +1987,26 @@ export function App() {
                 setSmsComposerLead(lead);
               }}
             />
-          ) : currentTab === 'leads' ||
-            currentTab === 'import_leads' ||
-            currentTab === 'ai_analysis' ||
-            currentTab === 'lead_scoring' ||
-            currentTab === 'opportunities' ? (
+          ) : currentTab === 'import_leads' ? (
+            <ImportLeadsView
+              leads={leads}
+              onOpenImport={() => {
+                setImportInitialMode('upload');
+                setImportModalOpen(true);
+              }}
+              onNavigateToLeads={() => setCurrentTab('leads')}
+            />
+          ) : currentTab === 'ai_analysis' ? (
+            <AIAnalysisView leads={leads} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
+          ) : currentTab === 'lead_scoring' ? (
+            <LeadScoringView leads={leads} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
+          ) : currentTab === 'opportunities' ? (
+            <OpportunitiesView
+              leads={leads}
+              onSelectLead={(lead) => handleOpenLeadDetail(lead)}
+              onNavigateToPipeline={() => setCurrentTab('pipeline')}
+            />
+          ) : currentTab === 'leads' ? (
             <LeadsPage
               leads={filteredLeads}
               activities={activities}
@@ -2097,7 +2118,7 @@ export function App() {
               onRefreshLeads={async () => setLeads(await getLeads())}
             />
           ) : currentTab === 'analytics' || currentTab === 'revenue' ? (
-            <AnalyticsView leads={leads} />
+            <AnalyticsView leads={leads} mode={currentTab === 'revenue' ? 'revenue' : 'analytics'} />
           ) : currentTab === 'agency_settings' ? (
             <AgencySettings />
           ) : currentTab === 'integrations' ? (

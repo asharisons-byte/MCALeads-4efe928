@@ -1,13 +1,15 @@
 import { Request, Response, NextFunction } from 'express';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { resolveDbUserByAuth } from '../db/repository.js';
+import { runWithOrganizationContext } from '../db/rls.js';
 import { normalizeAppRole } from '../utils/roleUtils.js';
 
-export function getFirebaseProjectId(): string {
+export function getFirebaseProjectId(): string | null {
   const fromEnv =
     process.env.FIREBASE_PROJECT_ID?.trim() ||
     process.env.VITE_FIREBASE_PROJECT_ID?.trim();
-  return fromEnv || 'mcaleads';
+  // Fail closed: never fall back to a hardcoded production project.
+  return fromEnv || null;
 }
 
 const JWKS = createRemoteJWKSet(
@@ -61,6 +63,7 @@ export const verifyFirebaseToken = async (
   }
   if (token.split('.').length !== 3) return null;
   const projectId = getFirebaseProjectId();
+  if (!projectId) return null;
   try {
     const { payload } = await jwtVerify(token, JWKS, {
       issuer: `https://securetoken.google.com/${projectId}`,
@@ -92,6 +95,12 @@ export const requireAuth = async (
   const token = authHeader.slice('Bearer '.length).trim();
   if (!token) {
     return res.status(401).json({ error: 'Unauthorized: Malformed token' });
+  }
+  if (!testTokenVerifier && !getFirebaseProjectId()) {
+    return res.status(503).json({
+      error: 'Authentication is not configured in this environment',
+      code: 'AUTH_NOT_CONFIGURED',
+    });
   }
 
   const user = await verifyFirebaseToken(token);
@@ -146,7 +155,9 @@ export const requireActiveUser = async (
         status: dbUser.status,
         organizationId,
       };
-      return next();
+      // Carry tenant context for RLS (MCA-005); app-level org filtering
+      // remains primary until staging verifies the RLS backstop.
+      return runWithOrganizationContext(organizationId, () => next());
     } catch (err) {
       console.error('[Auth] Failed resolving active CRM user:', err);
       return res.status(500).json({ error: 'Authentication verification failed' });

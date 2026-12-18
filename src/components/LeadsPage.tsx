@@ -359,10 +359,25 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
     activeControllerRef.current?.cancel();
     aiCallAbortRef.current?.abort();
 
-    // Check backend health (supports both direct server-side agent and local simulation)
+    // Fail fast if the AI calling backend is unconfigured/unreachable.
+    // There is no simulation fallback: no calls are placed or recorded.
     const health = await checkAIBackend();
-    if (!health.ok && !health.isSimulation) {
-      console.warn(`[Bulk AI Call] AI backend warning:`, health.error);
+    if (!health.ok) {
+      console.warn(`[Bulk AI Call] AI backend unavailable:`, health.error);
+      onProgress({
+        opType: 'AI_CALL',
+        total: selected.length,
+        pending: 0,
+        running: 0,
+        successful: 0,
+        failed: selected.length,
+        skipped: 0,
+        cancelled: 0,
+        currentLeadName: health.error || 'AI calling backend unavailable',
+        isComplete: true,
+        items: [],
+      });
+      return;
     }
 
     const abort = new AbortController();
@@ -1094,7 +1109,7 @@ export const LeadsPage: React.FC<LeadsPageProps> = (props) => {
             </div>
 
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              Sends Step 1 ("Confirm Contact") from <span className="font-mono text-slate-200">+18333130053</span> at 1 message/sec with automatic duplicate-phone and opt-out protection.
+              Sends Step 1 ("Confirm Contact") from the configured sender number at 1 message/sec with automatic duplicate-phone, consent, and opt-out protection.
             </p>
 
             <div className="flex justify-end gap-2 pt-1">
