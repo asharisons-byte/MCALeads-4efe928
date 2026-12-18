@@ -39,6 +39,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
     const userOrgId = dbUser.organizationId != null ? Number(dbUser.organizationId) : undefined;
 
     const BATCH_SIZE = 1000;
+    const MAX_EXPORT_LIMIT = 50000;
     const allRecords: any[] = [];
 
     if (!isDbConfigured || !db) {
@@ -58,6 +59,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
         smsConditions.push(sql`LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) = 'inbound'`);
       }
 
+      // (a) Restricted sales filter & (b) Org filter for messages
       if (restricted) {
         smsConditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
         if (userOrgId !== undefined) {
@@ -89,15 +91,19 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
           errorCode: schema.smsMessages.errorCode,
           provider: schema.smsMessages.provider,
           externalMessageId: schema.smsMessages.externalMessageId,
+          sentAt: schema.smsMessages.sentAt,
+          deliveredAt: schema.smsMessages.deliveredAt,
           createdAt: schema.smsMessages.createdAt,
           leadDbId: schema.leads.id,
           leadPublicId: schema.leads.leadId,
           businessName: schema.leads.businessName,
           contactName: schema.leads.contactName,
           assignedUserId: schema.leads.assignedUserId,
+          userDisplayName: schema.users.displayName,
         })
         .from(schema.smsMessages)
         .leftJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+        .leftJoin(schema.users, eq(schema.leads.assignedUserId, schema.users.id))
         .where(and(...smsConditions))
         .orderBy(desc(schema.smsMessages.id))
         .limit(BATCH_SIZE);
@@ -109,6 +115,11 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
 
       for (const row of smsRows) {
         allRecords.push({ ...row, _sourceType: 'sms' });
+        if (allRecords.length > MAX_EXPORT_LIMIT) {
+          return res.status(413).json({
+            error: `Export dataset exceeds maximum limit of ${MAX_EXPORT_LIMIT} rows. Please narrow your date range or filter criteria.`,
+          });
+        }
       }
 
       lastSmsId = smsRows[smsRows.length - 1].id;
@@ -117,7 +128,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
       }
     }
 
-    // 2. Fetch sms_send_attempts (FAILED / UNKNOWN) for SENT and ALL
+    // 2. Fetch sms_send_attempts (FAILED / UNKNOWN) for SENT and ALL with (c) Org filter for attempts
     if (filter === 'ALL' || filter === 'SENT') {
       let lastAttemptId: number | null = null;
       let fetchingAttempts = true;
@@ -165,9 +176,11 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
             businessName: schema.leads.businessName,
             contactName: schema.leads.contactName,
             assignedUserId: schema.leads.assignedUserId,
+            userDisplayName: schema.users.displayName,
           })
           .from(schema.smsSendAttempts)
           .leftJoin(schema.leads, eq(schema.smsSendAttempts.leadId, schema.leads.id))
+          .leftJoin(schema.users, eq(schema.leads.assignedUserId, schema.users.id))
           .where(and(...attemptConditions))
           .orderBy(desc(schema.smsSendAttempts.id))
           .limit(BATCH_SIZE);
@@ -180,11 +193,16 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
         for (const row of attemptRows) {
           allRecords.push({
             ...row,
-            message: row.errorMessage || 'Failed outbound attempt',
+            message: '', // Message content is blank for failed attempts
             direction: 'outbound',
             provider: null,
             _sourceType: 'attempt',
           });
+          if (allRecords.length > MAX_EXPORT_LIMIT) {
+            return res.status(413).json({
+              error: `Export dataset exceeds maximum limit of ${MAX_EXPORT_LIMIT} rows. Please narrow your date range or filter criteria.`,
+            });
+          }
         }
 
         lastAttemptId = attemptRows[attemptRows.length - 1].id;
@@ -201,14 +219,27 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
       return Number(b.id || 0) - Number(a.id || 0);
     });
 
+    // Deduplication: Exclude attempt rows whose externalMessageId matches an sms_messages row or legacy_cleanup key
     const seenExternalIds = new Set<string>();
     const seenMigratedKeys = new Set<string>();
     const uniqueRecords: any[] = [];
 
+    // First pass: register all successful/inbound sms_messages externalMessageIds
+    for (const rec of allRecords) {
+      if (rec._sourceType === 'sms' && rec.externalMessageId) {
+        seenExternalIds.add(String(rec.externalMessageId).trim());
+      }
+    }
+
     for (const rec of allRecords) {
       if (rec.externalMessageId) {
         const extId = String(rec.externalMessageId).trim();
-        if (extId && seenExternalIds.has(extId)) continue;
+        if (rec._sourceType === 'attempt' && seenExternalIds.has(extId)) {
+          continue; // Skip attempt if exact message already exported from sms_messages
+        }
+        if (extId && seenExternalIds.has(extId) && rec._sourceType === 'sms') {
+          // keep first sms
+        }
         if (extId) seenExternalIds.add(extId);
       }
       if (rec.idempotencyKey && String(rec.idempotencyKey).startsWith('legacy_cleanup:')) {
@@ -224,19 +255,30 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
       const utcDateStr = !isNaN(created.getTime()) ? created.toISOString().slice(0, 10) : '';
       const utcTimeStr = !isNaN(created.getTime()) ? created.toISOString().slice(11, 19) : '';
 
-      const companyName = rec.businessName || 'Unknown Company';
+      const companyName = rec.businessName || ''; // Blank when unlinked
       const contactName = rec.contactName || '';
       const contactPhone = rec.phone || '';
-      const fromNum = rec.fromNumber || '';
+      const fromNum = rec.fromNumber || ''; // From Number comes ONLY from sms_send_attempts.from_number, otherwise blank
       const toNum = isIncoming ? '' : contactPhone;
       const directionLabel = isIncoming ? 'Received' : 'Sent';
-      const content = rec.message || '';
-      const deliveryStatus = rec.status || (isIncoming ? 'Delivered' : 'Sent');
-      const messageStatus = String(rec.status || 'SENT').toUpperCase();
-      const provider = rec.provider || (rec._sourceType === 'attempt' ? '' : 'Telnyx');
-      const messageId = rec.externalMessageId || (rec._sourceType === 'sms' ? String(rec.id) : '');
-      const leadIdText = rec.leadPublicId !== undefined && rec.leadPublicId !== null ? String(rec.leadPublicId) : (rec.leadDbId ? String(rec.leadDbId) : '');
-      const rep = rec.assignedUserId ? String(rec.assignedUserId) : '';
+      const content = rec._sourceType === 'attempt' ? '' : (rec.message || ''); // Message content sms_messages only, blank for failed attempts
+      
+      // Delivery Status derived from deliveredAt / status
+      let deliveryStatus = 'pending';
+      const stUpper = String(rec.status || '').toUpperCase();
+      if (rec.deliveredAt || stUpper === 'DELIVERED') {
+        deliveryStatus = 'delivered';
+      } else if (stUpper === 'FAILED' || stUpper === 'SENDING_FAILED' || rec._sourceType === 'attempt') {
+        deliveryStatus = 'failed';
+      } else if (stUpper === 'SENT' || stUpper === 'RECEIVED') {
+        deliveryStatus = 'delivered';
+      }
+
+      const messageStatus = stUpper || 'SENT';
+      const provider = rec.provider || '';
+      const messageId = rec.externalMessageId || ''; // externalMessageId only, no internal-id fallback
+      const leadIdText = rec.leadPublicId !== undefined && rec.leadPublicId !== null ? String(rec.leadPublicId) : '';
+      const rep = rec.userDisplayName || ''; // users.displayName only, blank if null (no numeric ID)
       const campaignName = '';
       const senderNum = fromNum;
       const receiverNum = toNum;
