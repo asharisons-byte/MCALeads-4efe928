@@ -409,7 +409,7 @@ const optimisticReadMsgIds = new Map<number, number>();
 const optimisticReadLeadKeys = new Map<string, number>();
 let optimisticReadAllUntil = 0;
 
-export const SHARED_SMS_POLL_INTERVAL_MS = 60_000;
+export const SHARED_SMS_POLL_INTERVAL_MS = 15_000;
 const CLIENT_MIN_SEND_INTERVAL_MS = 1000;
 
 export interface SharedSmsPollSnapshot {
@@ -917,7 +917,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   }
 
   const now = Date.now();
-  if (!force && now - lastSmsSync < 6000) return;
+  if (!force && now - lastSmsSync < 2000) return;
 
   const token = await getAuthToken();
   if (!token) return;
@@ -2540,6 +2540,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   };
 
   await saveSMSMessage(message);
+  void syncSMSMessagesFromServer(true);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { leadId: resolvedServerLeadId } }));
   }
