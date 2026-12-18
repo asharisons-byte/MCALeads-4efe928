@@ -926,7 +926,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   const mySeq = ++smsSyncSeq;
   inFlightSmsSyncPromise = (async () => {
     try {
-      const sinceParam = !force && lastSmsSyncIso ? `&since=${encodeURIComponent(lastSmsSyncIso)}` : '';
+      const sinceParam = '';
       const syncLimit = 200;
       let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
         cache: 'no-store',
