@@ -65,9 +65,20 @@ async function createDefaultExecutor(): Promise<MigrationExecutor | null> {
     client.release();
     throw err;
   }
+  // Collect Postgres NOTICEs: migration 0013's guarded steps raise
+  // MCA_MIGRATION_WARNING notices for legacy-data hazards they skip
+  // (orphan FK rows, duplicates blocking a unique index); the runner
+  // drains these via takeNotices and surfaces them, never silently.
+  const notices: string[] = [];
+  const onNotice = (notice: any) => {
+    if (notice?.message) notices.push(String(notice.message));
+  };
+  client.on('notice', onNotice);
   return {
     query: (text: string, params?: unknown[]) => client.query(text, params),
+    takeNotices: () => notices.splice(0, notices.length),
     release: async () => {
+      client.removeListener('notice', onNotice);
       try {
         await client.query(`RESET statement_timeout`);
         await client.query(`RESET lock_timeout`);
@@ -249,6 +260,8 @@ export function createMigrationRouter(deps: MigrationRouterDeps = {}) {
             tablesPresentAfter: after?.presentCount ?? null,
             expectedTables: migration.tables.length,
             leadsTotalAfter: after?.leadsTotal ?? null,
+            warningCount: result.warningCount,
+            warnings: result.warnings.slice(0, 20),
           },
         });
 

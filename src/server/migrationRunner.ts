@@ -255,6 +255,15 @@ export function extractCreatedTables(sql: string): string[] {
 export interface MigrationExecutor {
   query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
   release?: () => Promise<void>;
+  /**
+   * Drain Postgres NOTICE messages received since the last call.
+   * Migration 0013's guarded DO blocks RAISE NOTICE
+   * 'MCA_MIGRATION_WARNING: ...' when a legacy-data hazard (orphan
+   * FK rows, duplicate rows blocking a unique index, un-backfillable
+   * NOT NULL) is skipped instead of aborting the run; the runner
+   * surfaces those in the result/audit/UI, never silently.
+   */
+  takeNotices?: () => string[];
 }
 
 export interface MigrationStatus {
@@ -331,7 +340,19 @@ export interface MigrationRunResult {
   /** True when another run already holds the advisory lock. */
   lockedByOtherRun: boolean;
   success: boolean;
+  /**
+   * Guarded-step warnings (MCA_MIGRATION_WARNING notices): steps
+   * skipped because of legacy data, e.g. a foreign key blocked by
+   * orphan rows or a unique index blocked by duplicates. The run
+   * still succeeds; fix the data and re-run to complete those steps.
+   * Capped list; warningCount is the true total.
+   */
+  warnings: string[];
+  warningCount: number;
 }
+
+export const MIGRATION_WARNING_PREFIX = 'MCA_MIGRATION_WARNING:';
+const MAX_REPORTED_WARNINGS = 100;
 
 /** Strip anything secret-shaped from a DB error before reporting it. */
 export function sanitizeMigrationError(err: any): { code: string | null; message: string } {
@@ -364,6 +385,29 @@ export async function runMigration(
     errorMessage: null,
     lockedByOtherRun: false,
     success: false,
+    warnings: [],
+    warningCount: 0,
+  };
+
+  const collectWarnings = () => {
+    let notices: string[] = [];
+    try {
+      notices = executor.takeNotices?.() || [];
+    } catch {
+      notices = [];
+    }
+    for (const notice of notices) {
+      const text = String(notice || '');
+      const at = text.indexOf(MIGRATION_WARNING_PREFIX);
+      if (at === -1) continue;
+      const warning = sanitizeMigrationError(
+        text.slice(at + MIGRATION_WARNING_PREFIX.length).trim()
+      ).message;
+      base.warningCount += 1;
+      if (base.warnings.length < MAX_REPORTED_WARNINGS) {
+        base.warnings.push(warning);
+      }
+    }
   };
 
   let locked = false;
@@ -381,7 +425,9 @@ export async function runMigration(
       try {
         await executor.query(statements[idx]);
         base.statementsExecuted += 1;
+        collectWarnings();
       } catch (err: any) {
+        collectWarnings();
         const { code, message } = sanitizeMigrationError(err);
         return {
           ...base,

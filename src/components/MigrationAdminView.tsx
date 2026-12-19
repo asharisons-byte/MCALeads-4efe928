@@ -40,6 +40,9 @@ interface RunResult {
   errorCode: string | null;
   errorMessage: string | null;
   success: boolean;
+  /** Guarded steps skipped over legacy data (fix data, re-run). */
+  warnings?: string[];
+  warningCount?: number;
 }
 
 const MIGRATION_ID = '0013';
@@ -244,6 +247,21 @@ export function MigrationAdminView() {
               {runResult.failedStatementIndex != null &&
                 ` · stopped at statement ${runResult.failedStatementIndex}` +
                   (runResult.errorCode ? ` (${runResult.errorCode})` : '')}
+            </div>
+          )}
+          {runResult && (runResult.warningCount ?? 0) > 0 && (
+            <div className="rounded border border-amber-900 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-1">
+              <div className="font-medium">
+                {runResult.warningCount} guarded step
+                {runResult.warningCount === 1 ? '' : 's'} skipped over
+                legacy data — fix the data named below, then run again to
+                complete them:
+              </div>
+              {(runResult.warnings || []).map((warning, i) => (
+                <div key={i} className="font-mono">
+                  {warning}
+                </div>
+              ))}
             </div>
           )}
         </div>

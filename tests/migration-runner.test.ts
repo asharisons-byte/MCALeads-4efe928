@@ -34,6 +34,13 @@ class MockExecutor implements MigrationExecutor {
   failOnceContaining: string | null = null;
   leadsTotal = 2;
   leadsInOrg = 1;
+  /** MCA_MIGRATION_WARNING notice to emit on the first DO block. */
+  warningToEmit: string | null = null;
+  private notices: string[] = [];
+
+  takeNotices(): string[] {
+    return this.notices.splice(0, this.notices.length);
+  }
 
   async query(text: string, params?: unknown[]): Promise<{ rows: any[] }> {
     const sql = text.trim();
@@ -77,6 +84,10 @@ class MockExecutor implements MigrationExecutor {
         err.code = '42P01';
         throw err;
       }
+    }
+    if (this.warningToEmit && sql.startsWith('DO $mca$')) {
+      this.notices.push(`MCA_MIGRATION_WARNING: ${this.warningToEmit}`);
+      this.warningToEmit = null;
     }
     this.executed.push(sql);
     return { rows: [] };
@@ -164,7 +175,10 @@ test('0013 registry: 43 tables, bundled SQL identical to drizzle file', () => {
     migration.sha256
   );
   const statements = splitSqlStatements(migration.sql);
-  assert.ok(statements.length > 300, `expected 300+ statements, got ${statements.length}`);
+  // Phased legacy-proof shape: 43 creates + 43 add-column alters +
+  // 43 backfill/PK DO + 43 FK DO + 21 unique-index DO + 54 plain
+  // indexes + 43 RLS DO = 290 (was 310 before the restructure).
+  assert.equal(statements.length, 290);
   assert.equal(migrationConfirmText('0013'), 'APPLY 0013');
   assert.equal(getRegisteredMigration('9999'), null);
   assert.equal(getRegisteredMigration('../../etc/passwd'), null);
@@ -316,4 +330,215 @@ test('runMigration with mocked executor: sequential order preserved', async () =
   assert.equal(result.success, true);
   assert.deepEqual(executor.executed, splitSqlStatements(migration.sql));
   assert.equal(executor.present.size, 43);
+});
+
+/**
+ * Column-aware executor simulating the live staging failure
+ * (2026-12-20): a legacy runtime-created inbound_calls (pre-Sprint 5,
+ * see migration 0009) plus truncated-paste partial tables. Index
+ * statements referencing a missing column throw 42703 exactly like
+ * Postgres did at old statement 9; the phased migration must add
+ * every column before any index/FK/RLS statement references it.
+ */
+class LegacyExecutor implements MigrationExecutor {
+  columns = new Map<string, Set<string>>([
+    // Legacy shape: no lead_id/agent_id/routing_*/transport/... .
+    ['inbound_calls', new Set(['id', 'organization_id', 'call_control_id',
+      'from_number', 'to_number', 'status', 'created_at'])],
+    // Truncated-paste partials: table exists, most columns missing.
+    ['sophia_agents', new Set(['id', 'organization_id', 'name'])],
+    ['inbound_routing_configs', new Set(['id', 'organization_id'])],
+    ['qa_reviews', new Set(['id'])],
+  ]);
+  executed: string[] = [];
+  /** Simulate legacy duplicates / orphan rows in guarded steps. */
+  warnOnUniqueIndex: string | null = null;
+  warnOnForeignKey: string | null = null;
+  private notices: string[] = [];
+
+  takeNotices(): string[] {
+    return this.notices.splice(0, this.notices.length);
+  }
+
+  private requireColumns(table: string, cols: string[]) {
+    const have = this.columns.get(table);
+    if (!have) {
+      const err: any = new Error(`relation "${table}" does not exist`);
+      err.code = '42P01';
+      throw err;
+    }
+    for (const col of cols) {
+      if (!have.has(col)) {
+        const err: any = new Error(`column "${col}" does not exist`);
+        err.code = '42703';
+        throw err;
+      }
+    }
+  }
+
+  async query(text: string, params?: unknown[]): Promise<{ rows: any[] }> {
+    const sql = text.trim();
+    if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+    if (sql.includes('pg_advisory_unlock')) return { rows: [] };
+    if (sql.includes('information_schema.tables')) {
+      const wanted = (params?.[0] as string[]) || [];
+      return {
+        rows: wanted
+          .filter((t) => this.columns.has(t))
+          .map((table_name) => ({ table_name })),
+      };
+    }
+    if (/FROM leads\b/.test(sql)) return { rows: [{ total: 2, in_org: 2 }] };
+
+    const create = /CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)" \(([\s\S]*?)\n\);/.exec(sql);
+    if (create) {
+      if (!this.columns.has(create[1])) {
+        const cols = [...create[2].matchAll(/^\s+"([a-z0-9_]+)"/gm)].map((m) => m[1]);
+        this.columns.set(create[1], new Set(cols));
+      }
+      this.executed.push(sql);
+      return { rows: [] };
+    }
+    const alterAdd = /^ALTER TABLE "([a-z0-9_]+)"/.exec(sql);
+    if (alterAdd && sql.includes('ADD COLUMN IF NOT EXISTS')) {
+      const have = this.columns.get(alterAdd[1]);
+      if (!have) {
+        const err: any = new Error(`relation "${alterAdd[1]}" does not exist`);
+        err.code = '42P01';
+        throw err;
+      }
+      for (const m of sql.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z0-9_]+)"/g)) {
+        have.add(m[1]);
+      }
+      this.executed.push(sql);
+      return { rows: [] };
+    }
+    // Plain + unique indexes: every indexed column must already exist.
+    for (const m of sql.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS "([a-z0-9_]+)"\s+ON "([a-z0-9_]+)" \(([^)]+)\)/g)) {
+      const cols = m[3].split(',').map((c) => c.trim().replace(/"/g, ''));
+      this.requireColumns(m[2], cols);
+      if (this.warnOnUniqueIndex === m[1]) {
+        this.notices.push(
+          `MCA_MIGRATION_WARNING: unique index ${m[1]} on ${m[2]} not created ` +
+          '(legacy duplicate rows?): could not create unique index'
+        );
+      }
+    }
+    // FK additions: source column must exist; referenced 0013 table
+    // must exist (pre-0013 tables are assumed present).
+    for (const m of sql.matchAll(/ALTER TABLE "([a-z0-9_]+)" ADD CONSTRAINT "[a-z0-9_]+"\s+FOREIGN KEY \("([a-z0-9_]+)"\) REFERENCES "([a-z0-9_]+)"/g)) {
+      this.requireColumns(m[1], [m[2]]);
+      if (migration.tables.includes(m[3])) this.requireColumns(m[3], ['id']);
+      if (this.warnOnForeignKey === `${m[1]}.${m[2]}`) {
+        this.notices.push(
+          `MCA_MIGRATION_WARNING: foreign key ${m[1]}.${m[2]} -> ${m[3]}.id ` +
+          'not added: insert or update violates foreign key constraint'
+        );
+      }
+    }
+    // RLS / backfill DO blocks reference organization_id.
+    for (const m of sql.matchAll(/ALTER TABLE "([a-z0-9_]+)" (?:ENABLE|FORCE) ROW LEVEL SECURITY/g)) {
+      this.requireColumns(m[1], ['organization_id']);
+    }
+    this.executed.push(sql);
+    return { rows: [] };
+  }
+}
+
+test('0013 phased shape: all columns added before any index/FK/RLS reference', () => {
+  const statements = splitSqlStatements(migration.sql);
+  const lastAddColumn = statements.reduce(
+    (acc, s, i) => (s.includes('ADD COLUMN IF NOT EXISTS') ? i : acc), -1
+  );
+  const firstIndex = statements.findIndex((s) => /CREATE (UNIQUE )?INDEX/.test(s));
+  const firstFk = statements.findIndex((s) => s.includes('ADD CONSTRAINT'));
+  const firstRls = statements.findIndex((s) => s.includes('ROW LEVEL SECURITY'));
+  assert.ok(lastAddColumn > 0 && lastAddColumn < firstIndex, 'columns before indexes');
+  assert.ok(lastAddColumn < firstFk, 'columns before foreign keys');
+  assert.ok(lastAddColumn < firstRls, 'columns before RLS');
+  // Every table: create immediately followed by its add-column alter
+  // covering every created column; no inline REFERENCES anywhere in
+  // phase 1 (FKs are phase-3 guarded constraints, 143 of them).
+  for (let i = 0; i < statements.length; i += 1) {
+    const create = /CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)" \(([\s\S]*?)\n\);/.exec(statements[i]);
+    if (!create) continue;
+    assert.equal(create[2].includes('REFERENCES'), false, `${create[1]} inline FK`);
+    const alter = statements[i + 1];
+    assert.match(alter, new RegExp(`^ALTER TABLE "${create[1]}"`));
+    for (const m of create[2].matchAll(/^\s+"([a-z0-9_]+)"/gm)) {
+      assert.ok(
+        alter.includes(`ADD COLUMN IF NOT EXISTS "${m[1]}"`),
+        `${create[1]}.${m[1]} missing from phase-1 alter`
+      );
+    }
+    // Added columns never carry NOT NULL (legacy rows must not fail).
+    assert.equal(/ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" [a-z ]+NOT NULL/.test(alter), false);
+  }
+  assert.equal((migration.sql.match(/ADD CONSTRAINT/g) || []).length, 143);
+  // Unique indexes only inside guarded DO blocks.
+  for (const s of statements) {
+    if (s.includes('CREATE UNIQUE INDEX')) {
+      assert.ok(s.includes('DO $mca$') && s.includes('MCA_MIGRATION_WARNING'), s.slice(0, 80));
+    }
+  }
+});
+
+test('run against legacy inbound_calls missing lead_id + partial tables completes; re-run idempotent', async () => {
+  const executor = new LegacyExecutor();
+  const result = await runMigration(executor, migration);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.statementsExecuted, 290);
+  assert.equal(result.warningCount, 0);
+  assert.equal(executor.columns.size, 43);
+  const inbound = executor.columns.get('inbound_calls')!;
+  for (const col of ['lead_id', 'agent_id', 'routing_decision', 'routing_reason',
+    'transcript_status', 'sophia_config_version', 'transport', 'sip_destination',
+    'agent_online_at_routing', 'hangup_cause', 'sip_response_code', 'updated_at']) {
+    assert.ok(inbound.has(col), `inbound_calls.${col} added`);
+  }
+  // Partial tables gained every column their phase-1 alter lists.
+  const statements = splitSqlStatements(migration.sql);
+  for (const s of statements) {
+    const alter = /^ALTER TABLE "([a-z0-9_]+)"/.exec(s);
+    if (!alter || !s.includes('ADD COLUMN IF NOT EXISTS')) continue;
+    for (const m of s.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z0-9_]+)"/g)) {
+      assert.ok(executor.columns.get(alter[1])!.has(m[1]), `${alter[1]}.${m[1]}`);
+    }
+  }
+  const rerun = await runMigration(executor, migration);
+  assert.equal(rerun.success, true);
+  assert.equal(rerun.statementsExecuted, 290);
+});
+
+test('guarded-step warnings surface in result (legacy duplicates + orphan FK), run still succeeds', async () => {
+  const executor = new LegacyExecutor();
+  executor.warnOnUniqueIndex = 'inbound_calls_org_call_control_uniq';
+  executor.warnOnForeignKey = 'agent_call_syncs.lead_id';
+  const result = await runMigration(executor, migration);
+  assert.equal(result.success, true);
+  assert.equal(result.warningCount, 2);
+  assert.match(result.warnings[0], /foreign key agent_call_syncs\.lead_id/);
+  assert.match(result.warnings[1], /unique index inbound_calls_org_call_control_uniq/);
+});
+
+test('run via API: warnings in response + audit newData', async () => {
+  const executor = new MockExecutor();
+  executor.warningToEmit =
+    'unique index inbound_calls_org_call_control_uniq on inbound_calls not created (legacy duplicate rows?)';
+  const audit = new InMemoryAuditStore();
+  await withMigrationServer(executor, audit, async (base, headers) => {
+    const run = await fetch(`${base}/api/admin/migrations/run`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ migration: '0013', confirm: 'APPLY 0013' }),
+    });
+    assert.equal(run.status, 200);
+    const body = await run.json();
+    assert.equal(body.result.warningCount, 1);
+    assert.match(body.result.warnings[0], /unique index inbound_calls_org_call_control_uniq/);
+  });
+  const { entries } = await audit.list(1, { action: 'migration.run' });
+  const success = entries.find((e) => e.outcome === 'success')!;
+  assert.equal((success.newData as any).warningCount, 1);
+  assert.match((success.newData as any).warnings[0], /unique index/);
 });

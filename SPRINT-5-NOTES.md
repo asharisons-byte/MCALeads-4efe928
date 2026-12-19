@@ -676,3 +676,45 @@ missing, later statements 42P01). Server-side runner instead:
 - Applies to whichever DB the deployment points to: staging
   preview first (verify 43/43, leads total 2), then production
   after merge (verify 43/43, leads total 5,198).
+
+## Migration 0013 legacy-table hardening (2026-12-20)
+
+First live runner attempt on staging: status 3/43, stopped at
+statement 9/310, `column "lead_id" does not exist` (42703). Cause:
+`inbound_calls` is a legacy runtime-created table predating Sprint 5
+(migration 0009 already had to add `organization_id` to it), so
+`CREATE TABLE IF NOT EXISTS` skipped and the lead index failed.
+0013 is now phased (290 statements) to complete against ANY
+pre-existing partial/legacy version of its 43 tables:
+
+1. Per table: create if absent (fresh shape, no inline FKs), then
+   one ALTER adding EVERY column (`ADD COLUMN IF NOT EXISTS`, type +
+   default, never NOT NULL, never inline FK). NOT NULL-without-
+   default columns (incl. `organization_id`) land nullable on legacy
+   tables — no fabricated sentinels/orgs; legacy NULL-org rows stay
+   service-context-only under RLS, as under 0009.
+2. Per-table DO block: backfill + SET NOT NULL for defaulted
+   NOT NULL columns; add PK on `id` if none. Guarded.
+3. Per-table DO block: 143 FKs as named `<table>_<column>_fk`
+   constraints (CASCADE preserved), skipped if an FK already covers
+   the column. Guarded.
+4. Indexes: plain direct; 21 unique indexes guarded DO blocks.
+5. Per-table DO block: ENABLE/FORCE RLS + tenant_isolation policy.
+
+Guarded-step failures (orphan FK rows, duplicates blocking a unique
+index, un-backfillable NOT NULL) RAISE NOTICE
+`MCA_MIGRATION_WARNING: ...`; the runner collects notices and
+surfaces `warnings`/`warningCount` in the API result, audit
+`newData` and the Database Migrations page. Run still succeeds;
+fix the named data and re-run to complete those steps (uniqueness
+is never silently dropped on a fresh install — every FK/unique
+index is created there). No runtime ensure-schema code creates any
+0013 table (checked: callingRepository has none; legacy
+`inbound_calls` DDL predates the current codebase), so nothing
+recreates a legacy shape after migration.
+
+Re-run steps (staging): push branch -> preview redeploys -> Settings
+-> Database Migrations -> banner Preview/staging, leads 2 -> type
+`APPLY 0013` -> expect 290/290, 43/43 tables, leads still 2, warnings
+listed if legacy data blocks any guarded step. Production: same
+after merge, banner Production, leads 5,198 unchanged.

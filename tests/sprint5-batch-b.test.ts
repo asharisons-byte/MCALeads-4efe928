@@ -152,11 +152,18 @@ test('MCA-040..043 migration batch B shape: 16 new tenant tables, FORCE RLS, sta
     assert.match(sql, new RegExp(`DROP POLICY IF EXISTS "tenant_isolation" ON "${t}"`));
   }
   assert.equal(/\bDROP TABLE\b/i.test(sql), false);
-  // Config-version + provider-metric stamps are additive columns.
-  assert.match(sql, /ALTER TABLE "agent_call_syncs"\s+ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
-  assert.match(sql, /ALTER TABLE "agent_call_syncs"\s+ADD COLUMN IF NOT EXISTS "latency_ms"/);
-  assert.match(sql, /ALTER TABLE "inbound_calls"\s+ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
-  assert.match(sql, /ALTER TABLE "dialer_queue_items"\s+ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
+  // Config-version + provider-metric stamps are additive columns,
+  // folded into each table's phase-1 ADD COLUMN block (legacy-proof
+  // restructure: every column is added before anything references it).
+  const alterBlock = (table: string) => {
+    const start = sql.indexOf(`ALTER TABLE "${table}"\n  ADD COLUMN IF NOT EXISTS`);
+    assert.ok(start >= 0, `phase-1 alter block for ${table}`);
+    return sql.slice(start, sql.indexOf(';\n', start));
+  };
+  assert.match(alterBlock('agent_call_syncs'), /ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
+  assert.match(alterBlock('agent_call_syncs'), /ADD COLUMN IF NOT EXISTS "latency_ms"/);
+  assert.match(alterBlock('inbound_calls'), /ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
+  assert.match(alterBlock('dialer_queue_items'), /ADD COLUMN IF NOT EXISTS "sophia_config_version"/);
   // Click IPs are hash-only.
   const clicks = sql.slice(
     sql.indexOf('CREATE TABLE IF NOT EXISTS "link_click_events"'),
