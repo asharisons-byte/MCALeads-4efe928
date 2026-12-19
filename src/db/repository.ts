@@ -3106,8 +3106,12 @@ export async function updateDbLead(
         ...(updates.postalCode !== undefined ? { postalCode: updates.postalCode } : {}),
         ...(updates.postal_code !== undefined ? { postalCode: updates.postal_code } : {}),
       };
+      // Duplicate guard is org-scoped: another tenant's identical phone
+      // must never block (or leak into) this org's lead update (MCA-034).
       const others = inMemoryLeads.filter(
-        (l) => l && !l.deletedAt && l.id !== target.id && String(l.leadId || '') !== String(target.leadId || '')
+        (l) => l && !l.deletedAt && l.id !== target.id &&
+          Number(l.organizationId ?? 1) === Number(target.organizationId ?? 1) &&
+          String(l.leadId || '') !== String(target.leadId || '')
       );
       const dupSummary = findDuplicateMatches(candidate, others);
       if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
@@ -3171,7 +3175,11 @@ export async function updateDbLead(
     if (updates.isHotTarget !== undefined) target.isHotTarget = Boolean(updates.isHotTarget);
     if (updates.assigned_user !== undefined) {
       const dbUser = updates.assigned_user;
-      if (dbUser.selfClaim === true || !dbUser.id) {
+      if (dbUser.firstName === 'Sophia') {
+        // Parity with the DB path: Sophia assignment clears the human owner.
+        target.assignedTo = 'Sophia (AI Sales Rep)';
+        target.assignedUserId = null;
+      } else if (dbUser.selfClaim === true || !dbUser.id) {
         console.warn('updateDbLead: assigned_user without ID detected, skipping assignment');
       } else if (dbUser.id && dbUser.firstName) {
         const roleTitle = ROLE_DISPLAY_TITLES[dbUser.role as AppRole] || dbUser.role;
@@ -3183,6 +3191,22 @@ export async function updateDbLead(
     } else if (updates.assignedTo !== undefined) {
       console.warn('updateDbLead: Direct assignedTo assignment blocked for security');
     }
+    // MCA-034 survivorship fields (parity with the DB path below).
+    if (updates.industry !== undefined) target.industry = updates.industry;
+    if (updates.serviceCategory !== undefined) target.serviceCategory = updates.serviceCategory;
+    if (updates.service_category !== undefined) target.serviceCategory = updates.service_category;
+    if (updates.leadSource !== undefined) target.leadSource = updates.leadSource;
+    if (updates.lead_source !== undefined) target.leadSource = updates.lead_source;
+    if (updates.county !== undefined) target.county = updates.county;
+    if (updates.country !== undefined) target.country = updates.country;
+    if (updates.estimatedValue !== undefined) target.estimatedValue = Number(updates.estimatedValue);
+    if (updates.estimated_value !== undefined) target.estimatedValue = Number(updates.estimated_value);
+    if (updates.googleMapsUrl !== undefined) target.googleMapsUrl = updates.googleMapsUrl;
+    if (updates.google_maps_url !== undefined) target.googleMapsUrl = updates.google_maps_url;
+    if (updates.googlePlaceId !== undefined) target.googlePlaceId = updates.googlePlaceId;
+    if (updates.google_place_id !== undefined) target.googlePlaceId = updates.google_place_id;
+    if (updates.ccbLicenseNumber !== undefined) target.ccbLicenseNumber = updates.ccbLicenseNumber;
+    if (updates.ccb_license_number !== undefined) target.ccbLicenseNumber = updates.ccb_license_number;
     if (updates.opportunity_angle !== undefined) target.opportunityAngle = updates.opportunity_angle;
     if (updates.opportunityAngle !== undefined) target.opportunityAngle = updates.opportunityAngle;
     if (updates.recommended_service !== undefined) target.recommendedService = updates.recommended_service;
@@ -3265,6 +3289,15 @@ export async function updateDbLead(
       if (updates.recommended_service !== undefined) updateFields.recommendedService = updates.recommended_service;
       if (updates.recommendedService !== undefined) updateFields.recommendedService = updates.recommendedService;
       if (updates.country !== undefined) updateFields.country = updates.country;
+      // MCA-034 survivorship fields (parity with the memory path above).
+      if (updates.industry !== undefined) updateFields.industry = updates.industry;
+      if (updates.serviceCategory !== undefined) updateFields.serviceCategory = updates.serviceCategory;
+      if (updates.service_category !== undefined) updateFields.serviceCategory = updates.service_category;
+      if (updates.leadSource !== undefined) updateFields.leadSource = updates.leadSource;
+      if (updates.lead_source !== undefined) updateFields.leadSource = updates.lead_source;
+      if (updates.county !== undefined) updateFields.county = updates.county;
+      if (updates.estimatedValue !== undefined) updateFields.estimatedValue = Number(updates.estimatedValue);
+      if (updates.estimated_value !== undefined) updateFields.estimatedValue = Number(updates.estimated_value);
       if (updates.first_connection_attempt !== undefined) {
         if (!updates.first_connection_attempt) {
           updateFields.firstConnectionAttempt = null;
@@ -3327,7 +3360,12 @@ export async function updateDbLead(
           const activeDbLeads = await tx
             .select()
             .from(schema.leads)
-            .where(sql`${schema.leads.deletedAt} IS NULL`);
+            .where(
+              and(
+                sql`${schema.leads.deletedAt} IS NULL`,
+                sql`COALESCE(${schema.leads.organizationId}, 1) = ${Number(existingRow.organizationId ?? 1)}`
+              )
+            );
           const others = activeDbLeads.filter((l: any) => l.id !== existingRow.id);
           const candidate = { ...existingRow, ...updateFields };
           const dupSummary = findDuplicateMatches(candidate, others);

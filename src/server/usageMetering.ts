@@ -16,14 +16,12 @@
  *                      raised to the real minutes on completion/status.
  *   ai_tokens       -> (no cap)        informational only; recorded
  *                      only when the provider reports token usage.
- *   email_sent      -> emailsPerMonth  cap unit: emails. NOTE: the app
- *                      has no email send handler yet (only draft
- *                      generation + a manual log endpoint, and the
- *                      queue's email handler is unregistered), so
- *                      nothing meters email_sent in production today;
- *                      meterEmailSent/checkUsageCap are API-ready for
- *                      the handler when it lands, and the usage API/UI
- *                      say so visibly instead of implying sends happen.
+ *   email_sent      -> emailsPerMonth  cap unit: emails. MCA-046 wired
+ *                      the real send handler (env-configured provider,
+ *                      fail-closed unconfigured): it cap-checks before
+ *                      dispatch and meters after a confirmed send. The
+ *                      usage API/UI report whether a provider is
+ *                      configured instead of implying sends happen.
  *   contact_created -> leads           cap unit: new contacts created
  *                      in the period (the catalogue cap is named
  *                      `leads`; enforcement is per-period creations,
@@ -51,7 +49,7 @@
  *   the audit row exists.
  * - Threshold alerts at 80% and 100% of cap: first crossing per
  *   org/metric/period writes a usage_alerts row + audit entry and the
- *   usage API flags it. No email is sent (no handler — see above).
+ *   usage API flags it. No alert email is sent.
  */
 import {
   ALL_USAGE_METRICS,
@@ -634,10 +632,9 @@ export async function meterContactsCreated(params: {
 }
 
 /**
- * API-ready email metering. No email send handler exists in the app
- * yet, so nothing calls this in production today; the future handler
- * must cap-check (checkUsageCap EMAIL_SENT) before sending and call
- * this after a confirmed send, keyed by provider message/job id.
+ * Email metering (MCA-046): the email job handler cap-checks
+ * (checkUsageCap EMAIL_SENT) before sending and calls this after a
+ * confirmed send, keyed by provider message/job id.
  */
 export function meterEmailSent(params: {
   organizationId: number;
@@ -696,7 +693,7 @@ export interface UsageSummary {
     createdAt: string;
   }>;
   channels: {
-    email: { handlerConfigured: false; note: string };
+    email: { handlerConfigured: boolean; note: string };
   };
 }
 
@@ -770,10 +767,18 @@ export async function getUsageSummary(
       createdAt: a.createdAt.toISOString(),
     })),
     channels: {
-      email: {
-        handlerConfigured: false,
-        note: 'No email send handler exists yet; email usage metering is API-ready and will record once sending is wired.',
-      },
+      email: (() => {
+        const configured = Boolean(
+          String(process.env.EMAIL_PROVIDER_URL || '').trim() &&
+            String(process.env.EMAIL_PROVIDER_API_KEY || '').trim()
+        );
+        return {
+          handlerConfigured: configured,
+          note: configured
+            ? 'Email sending is configured; confirmed sends are metered here.'
+            : 'No email send handler is configured (EMAIL_PROVIDER_URL + EMAIL_PROVIDER_API_KEY unset); email sending fails closed and nothing is metered.',
+        };
+      })(),
     },
   };
 }

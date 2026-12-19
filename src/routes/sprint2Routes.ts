@@ -29,6 +29,8 @@ import { db, isDbConfigured } from '../db/index.js';
 import { finalizeDbSmsSendAttempt } from '../db/repository.js';
 import { lookupTelnyxMessageStatus } from '../services/telnyxSmsSender.js';
 import { sql } from 'drizzle-orm';
+import { leadImportJobHandler } from '../server/leadImportService.js';
+import { emailJobHandler } from '../server/emailSendingService.js';
 
 export interface Sprint2RouteDeps {
   /** Execute one SMS dispatch with a synthetic request; returns status+body. */
@@ -185,7 +187,12 @@ export function createSprint2Router(deps: Sprint2RouteDeps) {
       drainJobQueue(store(), {
         sms: handlerFor(deps.dispatchSmsJob),
         ai_call: handlerFor(deps.dispatchAiCallJob),
-        email: handlerFor(deps.dispatchEmailJob),
+        // MCA-046: real email handler (env-configured provider,
+        // domain/consent/suppression/plan gates re-checked at send
+        // time). A dispatchEmailJob dep, if ever supplied, wins.
+        email: handlerFor(deps.dispatchEmailJob) ?? emailJobHandler,
+        // MCA-033: async lead import runs on the same durable queue.
+        lead_import: leadImportJobHandler,
       }, { workerId: `cron-${process.pid}`, maxJobs })
     );
     return res.json({ success: true, ...stats, ranAt: new Date().toISOString() });

@@ -9,6 +9,7 @@ export type NavigationItem =
   | 'leads'
   | 'import_leads'
   | 'lead_lists'
+  | 'lead_management'
   | 'lead_intelligence'
   | 'ai_analysis'
   | 'call_intelligence'
@@ -189,6 +190,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={go('import_leads')}
               icon="fa-file-import"
               label="Import Leads"
+            />
+            <NavItem
+              id="nav-lead-management"
+              active={is('lead_management')}
+              onClick={go('lead_management')}
+              icon="fa-sliders"
+              label="Lead Management"
             />
             <NavItem
               id="nav-lead-lists"

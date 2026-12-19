@@ -1397,6 +1397,552 @@ export const domainIdentities = pgTable(
 );
 
 // ==========================================
+// 13g. SPRINT 4 BATCH A: LEAD MANAGEMENT (MCA-031/032)
+// ==========================================
+// Migration 0012 (prepared, not applied by this batch). Every table is
+// organisation-scoped with FORCE RLS tenant_isolation. leads.lead_status
+// remains the stage of record for the default pipeline; non-default
+// pipeline assignments never rewrite it.
+
+export const customFieldDefinitions = pgTable(
+  'custom_field_definitions',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    key: text('key').notNull(),
+    label: text('label').notNull(),
+    fieldType: text('field_type').notNull().default('text'), // text|number|boolean|date|select|multi_select
+    options: jsonb('options').notNull().default([]),
+    isRequired: boolean('is_required').notNull().default(false),
+    helpText: text('help_text'),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    archivedAt: timestamp('archived_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgKeyUniqueIdx: uniqueIndex('custom_field_definitions_org_key_uniq').on(
+      table.organizationId,
+      table.key
+    ),
+  })
+);
+
+export const leadCustomFieldValues = pgTable(
+  'lead_custom_field_values',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    fieldDefinitionId: integer('field_definition_id')
+      .references(() => customFieldDefinitions.id)
+      .notNull(),
+    value: jsonb('value'),
+    updatedByUserId: integer('updated_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgLeadFieldUniqueIdx: uniqueIndex('lead_custom_field_values_org_lead_field_uniq').on(
+      table.organizationId,
+      table.leadId,
+      table.fieldDefinitionId
+    ),
+  })
+);
+
+export const leadTags = pgTable(
+  'lead_tags',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    name: text('name').notNull(),
+    slug: text('slug').notNull(),
+    color: text('color'),
+    description: text('description'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    archivedAt: timestamp('archived_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgSlugUniqueIdx: uniqueIndex('lead_tags_org_slug_uniq').on(
+      table.organizationId,
+      table.slug
+    ),
+  })
+);
+
+export const leadTagAssignments = pgTable(
+  'lead_tag_assignments',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    tagId: integer('tag_id').references(() => leadTags.id).notNull(),
+    assignedByUserId: integer('assigned_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgLeadTagUniqueIdx: uniqueIndex('lead_tag_assignments_org_lead_tag_uniq').on(
+      table.organizationId,
+      table.leadId,
+      table.tagId
+    ),
+  })
+);
+
+export const leadSegments = pgTable('lead_segments', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  name: text('name').notNull(),
+  description: text('description'),
+  matchType: text('match_type').notNull().default('all'), // all | any
+  rules: jsonb('rules').notNull().default([]),
+  createdByUserId: integer('created_by_user_id').references(() => users.id),
+  archivedAt: timestamp('archived_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const leadSavedViews = pgTable('lead_saved_views', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  ownerUserId: integer('owner_user_id').references(() => users.id),
+  name: text('name').notNull(),
+  visibility: text('visibility').notNull().default('private'), // private | org
+  segmentId: integer('segment_id').references(() => leadSegments.id),
+  filters: jsonb('filters').notNull().default({}),
+  columns: jsonb('columns').notNull().default([]),
+  sort: jsonb('sort').notNull().default({}),
+  isDefault: boolean('is_default').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const pipelines = pgTable(
+  'pipelines',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    name: text('name').notNull(),
+    slug: text('slug').notNull(),
+    description: text('description'),
+    isDefault: boolean('is_default').notNull().default(false),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    archivedAt: timestamp('archived_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgSlugUniqueIdx: uniqueIndex('pipelines_org_slug_uniq').on(
+      table.organizationId,
+      table.slug
+    ),
+  })
+);
+
+export const pipelineStages = pgTable(
+  'pipeline_stages',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    pipelineId: integer('pipeline_id').references(() => pipelines.id).notNull(),
+    name: text('name').notNull(),
+    stageKey: text('stage_key').notNull(),
+    sortOrder: integer('sort_order').notNull().default(0),
+    color: text('color'),
+    probability: integer('probability'),
+    isWon: boolean('is_won').notNull().default(false),
+    isLost: boolean('is_lost').notNull().default(false),
+    isTerminal: boolean('is_terminal').notNull().default(false),
+    slaHours: integer('sla_hours'),
+    legacyStageName: text('legacy_stage_name'),
+    archivedAt: timestamp('archived_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    pipelineKeyUniqueIdx: uniqueIndex('pipeline_stages_pipeline_key_uniq').on(
+      table.pipelineId,
+      table.stageKey
+    ),
+  })
+);
+
+export const leadPipelineAssignments = pgTable(
+  'lead_pipeline_assignments',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    pipelineId: integer('pipeline_id').references(() => pipelines.id).notNull(),
+    stageId: integer('stage_id').references(() => pipelineStages.id).notNull(),
+    enteredStageAt: timestamp('entered_stage_at').defaultNow().notNull(),
+    slaDueAt: timestamp('sla_due_at'),
+    slaBreachedAt: timestamp('sla_breached_at'),
+    escalatedAt: timestamp('escalated_at'),
+    escalationLevel: integer('escalation_level').notNull().default(0),
+    assignedByUserId: integer('assigned_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgLeadUniqueIdx: uniqueIndex('lead_pipeline_assignments_org_lead_uniq').on(
+      table.organizationId,
+      table.leadId
+    ),
+  })
+);
+
+export const assignmentRules = pgTable('assignment_rules', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  name: text('name').notNull(),
+  ruleType: text('rule_type').notNull().default('round_robin'), // round_robin | territory
+  priority: integer('priority').notNull().default(100),
+  isActive: boolean('is_active').notNull().default(true),
+  matchCriteria: jsonb('match_criteria').notNull().default({}),
+  assigneeUserIds: jsonb('assignee_user_ids').notNull().default([]),
+  lastAssignedUserId: integer('last_assigned_user_id').references(() => users.id),
+  lastAssignedAt: timestamp('last_assigned_at'),
+  createdByUserId: integer('created_by_user_id').references(() => users.id),
+  archivedAt: timestamp('archived_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+
+// Sprint 4 batch B (MCA-033): async import runs staged for the durable
+// outbound_jobs queue; per-row outcomes in row_results.
+export const leadImportRuns = pgTable(
+  'lead_import_runs',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    status: text('status').notNull().default('queued'), // queued|running|completed|completed_with_errors|failed|cancelled|blocked
+    fileName: text('file_name').notNull().default('upload.csv'),
+    totalRows: integer('total_rows').notNull().default(0),
+    processedRows: integer('processed_rows').notNull().default(0),
+    insertedCount: integer('inserted_count').notNull().default(0),
+    skippedCount: integer('skipped_count').notNull().default(0),
+    mergedCount: integer('merged_count').notNull().default(0),
+    duplicateCount: integer('duplicate_count').notNull().default(0),
+    possibleDuplicateCount: integer('possible_duplicate_count').notNull().default(0),
+    failedCount: integer('failed_count').notNull().default(0),
+    nextRowIndex: integer('next_row_index').notNull().default(0),
+    rows: jsonb('rows').notNull().default([]),
+    rowResults: jsonb('row_results').notNull().default([]),
+    options: jsonb('options').notNull().default({}),
+    jobId: integer('job_id'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    error: text('error'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    actorEmail: text('actor_email'),
+    actorRole: text('actor_role'),
+    startedAt: timestamp('started_at'),
+    completedAt: timestamp('completed_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgIdempotencyUniqueIdx: uniqueIndex('lead_import_runs_org_idempotency_uniq').on(
+      table.organizationId,
+      table.idempotencyKey
+    ),
+  })
+);
+
+// Sprint 4 batch B (MCA-033): verification flags. Local format checks are
+// 'format_valid_unverified', never 'verified'; provider_* only from an
+// env-configured provider response.
+export const leadContactVerifications = pgTable(
+  'lead_contact_verifications',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    channel: text('channel').notNull(), // phone | email
+    value: text('value'),
+    normalizedValue: text('normalized_value'),
+    status: text('status').notNull().default('missing'),
+    method: text('method').notNull().default('local_format'), // local_format | provider
+    provider: text('provider'),
+    flags: jsonb('flags').notNull().default([]),
+    details: jsonb('details').notNull().default({}),
+    checkedAt: timestamp('checked_at'),
+    checkedByUserId: integer('checked_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgLeadChannelUniqueIdx: uniqueIndex(
+      'lead_contact_verifications_org_lead_channel_uniq'
+    ).on(table.organizationId, table.leadId, table.channel),
+  })
+);
+
+export const leadEnrichments = pgTable(
+  'lead_enrichments',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    provider: text('provider').notNull().default('unconfigured'),
+    status: text('status').notNull().default('unavailable'), // unavailable|enriched|no_data|failed
+    fields: jsonb('fields').notNull().default({}),
+    derived: jsonb('derived').notNull().default({}),
+    error: text('error'),
+    checkedAt: timestamp('checked_at'),
+    checkedByUserId: integer('checked_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgLeadProviderUniqueIdx: uniqueIndex('lead_enrichments_org_lead_provider_uniq').on(
+      table.organizationId,
+      table.leadId,
+      table.provider
+    ),
+  })
+);
+
+// Sprint 4 batch B (MCA-034): manual-confirm duplicate merges with
+// survivorship choices, snapshot + undo.
+export const leadMergeRecords = pgTable('lead_merge_records', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  survivorLeadId: integer('survivor_lead_id').references(() => leads.id).notNull(),
+  mergedLeadId: integer('merged_lead_id').references(() => leads.id).notNull(),
+  status: text('status').notNull().default('merging'), // merging|completed|failed|failed_partial|undone
+  dedupBatchId: text('dedup_batch_id'),
+  fieldChoices: jsonb('field_choices').notNull().default({}),
+  snapshot: jsonb('snapshot').notNull().default({}),
+  movedCounts: jsonb('moved_counts').notNull().default({}),
+  note: text('note'),
+  error: text('error'),
+  createdByUserId: integer('created_by_user_id').references(() => users.id),
+  undoneByUserId: integer('undone_by_user_id').references(() => users.id),
+  undoneAt: timestamp('undone_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// Sprint 4 batch C (MCA-035): call recording METADATA ONLY. Telnyx
+// stores the audio (user override); there is deliberately no audio,
+// blob or download-URL column. Playback fetches from Telnyx on demand.
+export const callRecordings = pgTable('call_recordings', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  leadId: integer('lead_id').references(() => leads.id),
+  callId: integer('call_id').references(() => calls.id),
+  provider: text('provider').notNull().default('telnyx'),
+  telnyxRecordingId: text('telnyx_recording_id'),
+  callControlId: text('call_control_id'),
+  callSessionId: text('call_session_id'),
+  callLegId: text('call_leg_id'),
+  direction: text('direction'),
+  fromNumber: text('from_number'),
+  toNumber: text('to_number'),
+  status: text('status').notNull().default('saved'), // saved|completed|failed|unavailable|unknown
+  durationSeconds: integer('duration_seconds'),
+  channels: text('channels'),
+  disclosureStatus: text('disclosure_status').notNull().default('unknown'), // included|not_included|unknown
+  recordingStartedAt: timestamp('recording_started_at'),
+  recordingEndedAt: timestamp('recording_ended_at'),
+  transcriptStatus: text('transcript_status').notNull().default('none'), // none|stored|failed
+  transcriptText: text('transcript_text'),
+  transcriptProvider: text('transcript_provider'),
+  transcriptRequestedByUserId: integer('transcript_requested_by_user_id').references(() => users.id),
+  transcriptStoredAt: timestamp('transcript_stored_at'),
+  lastPlaybackAt: timestamp('last_playback_at'),
+  lastPlaybackByUserId: integer('last_playback_by_user_id').references(() => users.id),
+  sourceEventId: text('source_event_id'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// Sprint 4 batch C (MCA-039): per-tenant number assignment. Only a
+// verified sender_identities row may be assigned (service-enforced).
+export const orgSenderAssignments = pgTable('org_sender_assignments', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+  senderIdentityId: integer('sender_identity_id')
+    .references(() => senderIdentities.id)
+    .notNull(),
+  channel: text('channel').notNull().default('sms'), // sms|voice
+  purpose: text('purpose').notNull().default('default'),
+  isDefault: boolean('is_default').notNull().default(true),
+  assignedByUserId: integer('assigned_by_user_id').references(() => users.id),
+  notes: text('notes'),
+  archivedAt: timestamp('archived_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// Sprint 4 batch C (MCA-039): campaign builder + per-recipient outcomes.
+export const campaigns = pgTable(
+  'campaigns',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    name: text('name').notNull(),
+    channel: text('channel').notNull(), // sms|email
+    status: text('status').notNull().default('draft'), // draft|scheduled|running|paused|cancelled|completed|failed
+    segmentId: integer('segment_id').references(() => leadSegments.id),
+    audienceType: text('audience_type').notNull().default('segment'), // segment|lead_ids
+    leadIds: jsonb('lead_ids').notNull().default([]),
+    senderIdentityId: integer('sender_identity_id').references(() => senderIdentities.id),
+    fromNumber: text('from_number'),
+    fromEmail: text('from_email'),
+    fromName: text('from_name'),
+    domainIdentityId: integer('domain_identity_id').references(() => domainIdentities.id),
+    subject: text('subject'),
+    messageTemplate: text('message_template').notNull(),
+    kind: text('kind').notNull().default('marketing'), // marketing|transactional
+    scheduledAt: timestamp('scheduled_at'),
+    startedAt: timestamp('started_at'),
+    completedAt: timestamp('completed_at'),
+    audienceCount: integer('audience_count').notNull().default(0),
+    eligibleCount: integer('eligible_count').notNull().default(0),
+    blockedCount: integer('blocked_count').notNull().default(0),
+    blockedReasons: jsonb('blocked_reasons').notNull().default({}),
+    idempotencyKey: text('idempotency_key'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgIdempotencyUniqueIdx: uniqueIndex('campaigns_org_idempotency_uniq').on(
+      table.organizationId,
+      table.idempotencyKey
+    ),
+  })
+);
+
+export const campaignRecipients = pgTable(
+  'campaign_recipients',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    campaignId: integer('campaign_id')
+      .references(() => campaigns.id)
+      .notNull(),
+    leadId: integer('lead_id').references(() => leads.id).notNull(),
+    channel: text('channel').notNull(),
+    destination: text('destination').notNull(),
+    status: text('status').notNull().default('pending'), // pending|queued|blocked|sent|failed|unknown|cancelled
+    blockCode: text('block_code'),
+    blockReason: text('block_reason'),
+    jobId: integer('job_id'),
+    providerRef: text('provider_ref'),
+    outcomeAt: timestamp('outcome_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgCampaignLeadUniqueIdx: uniqueIndex('campaign_recipients_org_campaign_lead_uniq').on(
+      table.organizationId,
+      table.campaignId,
+      table.leadId
+    ),
+  })
+);
+
+// Sprint 4 batch C (MCA-046): email consent / suppression / attempts.
+export const emailConsents = pgTable(
+  'email_consents',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id),
+    email: text('email').notNull(),
+    normalizedEmail: text('normalized_email').notNull(),
+    status: text('status').notNull().default('granted'), // granted|revoked
+    source: text('source').notNull(),
+    method: text('method'),
+    scope: text('scope'),
+    proof: text('proof'),
+    capturedAt: timestamp('captured_at'),
+    expiresAt: timestamp('expires_at'),
+    revokedAt: timestamp('revoked_at'),
+    recordedByUserId: integer('recorded_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgEmailUniqueIdx: uniqueIndex('email_consents_org_email_uniq').on(
+      table.organizationId,
+      table.normalizedEmail
+    ),
+  })
+);
+
+export const emailSuppressions = pgTable(
+  'email_suppressions',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    email: text('email').notNull(),
+    normalizedEmail: text('normalized_email').notNull(),
+    reason: text('reason').notNull().default('manual'), // unsubscribe|bounce|complaint|manual|invalid
+    source: text('source').notNull().default('manual'),
+    detail: text('detail'),
+    suppressedAt: timestamp('suppressed_at'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    liftedAt: timestamp('lifted_at'),
+    liftedByUserId: integer('lifted_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgEmailUniqueIdx: uniqueIndex('email_suppressions_org_email_uniq').on(
+      table.organizationId,
+      table.normalizedEmail
+    ),
+  })
+);
+
+export const emailSendAttempts = pgTable(
+  'email_send_attempts',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    leadId: integer('lead_id').references(() => leads.id),
+    campaignId: integer('campaign_id').references(() => campaigns.id),
+    campaignRecipientId: integer('campaign_recipient_id').references(
+      () => campaignRecipients.id
+    ),
+    jobId: integer('job_id'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    toEmail: text('to_email').notNull(),
+    fromEmail: text('from_email').notNull(),
+    fromName: text('from_name'),
+    subject: text('subject').notNull(),
+    bodyText: text('body_text').notNull(),
+    bodyHtml: text('body_html'),
+    kind: text('kind').notNull().default('marketing'),
+    status: text('status').notNull().default('queued'), // queued|sending|sent|failed|blocked|unknown|cancelled
+    provider: text('provider'),
+    providerMessageId: text('provider_message_id'),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    sentAt: timestamp('sent_at'),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgIdempotencyUniqueIdx: uniqueIndex('email_send_attempts_org_idempotency_uniq').on(
+      table.organizationId,
+      table.idempotencyKey
+    ),
+  })
+);
+
+// ==========================================
 // 14. RELATIONS DEFINITIONS
 // ==========================================
 export const organizationsRelations = relations(organizations, ({ many }) => ({

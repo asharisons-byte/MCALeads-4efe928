@@ -70,6 +70,7 @@ import { ActivityTimeline } from './ActivityTimeline';
 import { SMSConversationView } from './SMSConversationView';
 import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 import { TelephonyService } from '../services/telephonyService';
+import { RecordingsPanel } from './CampaignEmailRecordingsPanel';
 
 import { lazyNamed } from '../utils/lazyRetry';
 const AuditDetailModal = lazyNamed(() => import('./AuditDetailModal'), 'AuditDetailModal');
@@ -796,6 +797,12 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 <span>Manual Dialer</span>
               </button>
             </div>
+          </div>
+
+          {/* MCA-035: recording metadata + on-demand Telnyx playback.
+              Audio stays at Telnyx; nothing is stored in this app. */}
+          <div className="mb-4">
+            <RecordingsPanel leadId={lead.id} />
           </div>
 
           {/* Calls List */}

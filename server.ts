@@ -86,6 +86,14 @@ import { createBillingRouter } from './src/routes/billingRoutes.js';
 import { createOnboardingRouter } from './src/routes/onboardingRoutes.js';
 import { createSenderSetupRouter } from './src/routes/senderSetupRoutes.js';
 import { createTeamRouter } from './src/routes/teamRoutes.js';
+import { createLeadManagementRouter } from './src/routes/leadManagementRoutes.js';
+import { createCampaignEmailRecordingRouter } from './src/routes/campaignEmailRecordingRoutes.js';
+import {
+  markCampaignCompleteIfDone,
+  markCampaignSmsOutcome,
+} from './src/server/campaignService.js';
+import { evaluateSender } from './src/server/senderRegistry.js';
+import { listSenderIdentities } from './src/db/sprint2Repository.js';
 import {
   checkUsageCap,
   countSmsSegments,
@@ -1285,8 +1293,32 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
       });
     }
 
+    // MCA-039 per-tenant numbers: a From number that is a VERIFIED
+    // sender-registry identity for this organisation is authorised in
+    // addition to the env-configured sender. Anything else keeps the
+    // existing env-allowlist behaviour (rejected, never substituted).
+    const requestedFrom = String(from || fromNumber || '').trim();
+    let orgVerifiedFromNumbers: string[] = [];
+    let orgSenderMessagingProfileId: string | null = null;
+    if (requestedFrom && req.dbUser?.organizationId) {
+      try {
+        const orgSenders = await listSenderIdentities(req.dbUser.organizationId);
+        const verdict = evaluateSender(orgSenders, {
+          organizationId: req.dbUser.organizationId,
+          fromNumber: requestedFrom,
+          channel: 'sms',
+        });
+        if (verdict.allowed && verdict.sender) {
+          orgVerifiedFromNumbers = [verdict.sender.phoneE164];
+          orgSenderMessagingProfileId = verdict.sender.messagingProfileId || null;
+        }
+      } catch (err: any) {
+        console.warn('[SMS Send] org sender lookup warning:', err?.message);
+      }
+    }
     const senderCheck = resolveAndValidateSenderNumber({
-      requestedFromNumber: String(from || fromNumber || '').trim() || undefined,
+      requestedFromNumber: requestedFrom || undefined,
+      authorizedFromNumbers: orgVerifiedFromNumbers,
     });
     if (!senderCheck.ok) {
       await auditSmsSend('denied', `INVALID_SENDER_NUMBER: ${senderCheck.errorDetail || 'Sender not configured.'}`);
@@ -1297,7 +1329,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
       });
     }
     const usedFromNumber = senderCheck.fromNumber;
-    const usedMessagingProfileId = getAuthoritativeMessagingProfileId();
+    const usedMessagingProfileId = orgSenderMessagingProfileId || getAuthoritativeMessagingProfileId();
 
     const sanitized = sanitizeSmsBody(String(content));
     if (!sanitized.text) {
@@ -1571,6 +1603,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           text: sanitized.text,
           preferredFromNumber: usedFromNumber,
           preferredMessagingProfileId: usedMessagingProfileId,
+          authorizedFromNumbers: orgVerifiedFromNumbers,
         });
 
         if (telnyxResult.ok) {
@@ -1779,6 +1812,21 @@ app.use('/api', createSprint2Router({
       json: (payloadBody: any) => { body = payloadBody; return fakeRes; },
     };
     await executeOutboundSmsDispatch(fakeReq, fakeRes);
+    // MCA-039: record the per-recipient campaign outcome (sent /
+    // blocked with gate code / failed / unknown) and close the
+    // campaign when no queued recipients remain.
+    if (payload.campaignRecipientId != null) {
+      await markCampaignSmsOutcome(job.organizationId, Number(payload.campaignRecipientId), {
+        httpStatus,
+        code: body?.code || null,
+        error: body?.error || null,
+        providerRef: body?.provider_message_id || null,
+      }).catch(() => null);
+      if (payload.campaignDbId != null) {
+        await markCampaignCompleteIfDone(job.organizationId, Number(payload.campaignDbId))
+          .catch(() => null);
+      }
+    }
     return { httpStatus, body };
   },
 }));
@@ -1802,6 +1850,19 @@ app.use('/api', createSenderSetupRouter());
 // matrix gates (requirePermission), seat-capped invites, last-admin
 // protection. Legacy /api/users* routes delegate to the same service.
 app.use('/api', createTeamRouter());
+
+// Sprint 4 batch A (MCA-031/032): custom fields/tags/segments/smart
+// lists/saved views + multiple pipelines/stages/SLA/assignment rules.
+// Org-scoped, leads.manage builds, plan-gated mutations; default
+// pipeline preserves the existing lead_status stage behaviour.
+app.use('/api', createLeadManagementRouter());
+
+// Sprint 4 batch C (MCA-035/039/046): call-recording metadata with
+// on-demand Telnyx playback/transcription (audio stays at Telnyx),
+// per-tenant verified number assignments + campaign builder on the
+// durable queue, and real email sending (env-configured provider,
+// SPF/DKIM/DMARC domain gate, consent/suppression, unsubscribe).
+app.use('/api', createCampaignEmailRecordingRouter());
 
 // Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
 // Recording consent is an explicit operator action with source/date; the

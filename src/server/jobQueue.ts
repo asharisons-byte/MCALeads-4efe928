@@ -20,7 +20,7 @@
  *   job rows, never from browser state.
  */
 
-export type JobType = 'sms' | 'ai_call' | 'email';
+export type JobType = 'sms' | 'ai_call' | 'email' | 'lead_import';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'
