@@ -133,7 +133,7 @@ export const SophiaBriefingAndPriorities: React.FC<SophiaBriefingAndPrioritiesPr
                     : 'bg-indigo-950/60 text-indigo-200 border-indigo-700/50 hover:bg-indigo-900/60 hover:text-white'
                 }`}
                 title={isPlayingAudio ? 'Mute Sophia audio' : 'Listen to Sophia audio briefing'}
-              >
+               aria-label={isPlayingAudio ? 'Mute Sophia audio' : 'Listen to Sophia audio briefing'}>
                 {isPlayingAudio ? (
                   <>
                     <VolumeX className="w-4 h-4 text-amber-400" />
@@ -152,7 +152,7 @@ export const SophiaBriefingAndPriorities: React.FC<SophiaBriefingAndPrioritiesPr
                 disabled={isRefreshing}
                 className="p-2 rounded-lg bg-indigo-950/60 text-indigo-200 border border-indigo-700/50 hover:bg-indigo-900/60 hover:text-white transition-all disabled:opacity-50"
                 title="Refresh Sophia analysis with current data"
-              >
+               aria-label="Refresh Sophia analysis with current data">
                 <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
               </button>
             </div>
@@ -246,7 +246,7 @@ export const SophiaBriefingAndPriorities: React.FC<SophiaBriefingAndPrioritiesPr
                           : 'text-slate-600 hover:text-slate-400'
                       }`}
                       title={isCompleted ? 'Mark pending' : 'Mark completed'}
-                    >
+                     aria-label={isCompleted ? 'Mark pending' : 'Mark completed'}>
                       <CheckCircle className="w-4 h-4" />
                     </button>
 

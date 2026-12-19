@@ -80,9 +80,9 @@ export const GlobalSearchCommandModal: React.FC<GlobalSearchCommandModalProps> =
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search contractor leads, phone, city, or commands..."
             className="w-full text-sm outline-hidden placeholder-slate-500 text-white"
-          />
+           aria-label="Search contractor leads, phone, city, or commands"/>
           {query && (
-            <button onClick={() => setQuery('')} className="text-slate-500 hover:text-slate-300">
+            <button onClick={() => setQuery('')} className="text-slate-500 hover:text-slate-300" aria-label="Close">
               <X className="w-4 h-4" />
             </button>
           )}

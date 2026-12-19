@@ -113,7 +113,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
           <button
             onClick={handleClose}
             className="p-1 hover:bg-gray-800 rounded transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5 text-gray-400" />
           </button>
         </div>
@@ -137,7 +137,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
                     className="w-full bg-gray-800 border border-gray-700 rounded-lg py-2 pl-10 pr-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                     placeholder="John"
                     required
-                  />
+                   aria-label="John"/>
                 </div>
               </div>
 
@@ -153,7 +153,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
                   onChange={handleChange}
                   className="w-full bg-gray-800 border border-gray-700 rounded-lg py-2 px-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                   placeholder="Doe"
-                />
+                 aria-label="Doe"/>
               </div>
 
               {/* Email */}
@@ -171,7 +171,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
                     className="w-full bg-gray-800 border border-gray-700 rounded-lg py-2 pl-10 pr-3 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                     placeholder="john@example.com"
                     required
-                  />
+                   aria-label="john@example.com"/>
                 </div>
               </div>
 
@@ -188,7 +188,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
                     onChange={handleChange}
                     className="w-full bg-gray-800 border border-gray-700 rounded-lg py-2 pl-10 pr-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent appearance-none cursor-pointer"
                     required
-                  >
+                   aria-label="Role">
                     {Object.entries(ROLE_DISPLAY_TITLES).map(([value, label]) => (
                       <option key={value} value={value}>
                         {label}
@@ -222,7 +222,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
                     onClick={handleCopyLink}
                     className="p-2 hover:bg-gray-700 rounded transition-colors"
                     title="Copy to clipboard"
-                  >
+                   aria-label="Copy to clipboard">
                     {copied ? (
                       <Check className="w-4 h-4 text-green-400" />
                     ) : (

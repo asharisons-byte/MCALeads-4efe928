@@ -110,7 +110,7 @@ export const ExportReportModal: React.FC<ExportReportModalProps> = ({
           <button
             onClick={onClose}
             className="p-1 rounded-lg text-slate-500 hover:text-slate-300 hover:bg-mca-hover transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

@@ -28,11 +28,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 w-full';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400 w-full';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 const labelCls = 'text-xs font-semibold uppercase tracking-wide text-slate-400';
 
@@ -97,7 +97,7 @@ export function HelpSupportView() {
   return (
     <div className="p-5 space-y-4 text-slate-200">
       <div>
-        <h2 className="text-lg font-semibold text-white">Help & Support</h2>
+        <h1 className="text-lg font-semibold text-white">Help & Support</h1>
         <p className="text-sm text-slate-400">
           Guides for the features as built, live configuration status, and in-app
           support tickets (no email is sent).
@@ -116,10 +116,10 @@ export function HelpSupportView() {
       </div>
 
       {error && (
-        <div className="rounded border border-red-800 bg-red-950/40 p-3 text-sm text-red-200">{error}</div>
+        <div role="alert" className="rounded border border-red-800 bg-red-950/40 p-3 text-sm text-red-200">{error}</div>
       )}
       {notice && (
-        <div className="rounded border border-emerald-800 bg-emerald-950/40 p-3 text-sm text-emerald-200">{notice}</div>
+        <div role="status" aria-live="polite" className="rounded border border-emerald-800 bg-emerald-950/40 p-3 text-sm text-emerald-200">{notice}</div>
       )}
 
       {tab === 'help' && (
@@ -127,9 +127,9 @@ export function HelpSupportView() {
           <div className="flex flex-wrap gap-2">
             <input className={`${inputCls} max-w-md`} placeholder="Search help…"
               value={query} onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') loadHelp(query, category); }} />
+              onKeyDown={(e) => { if (e.key === 'Enter') loadHelp(query, category); }}  aria-label="Search help"/>
             <select className={`${inputCls} max-w-xs`} value={category}
-              onChange={(e) => { setCategory(e.target.value); loadHelp(query, e.target.value); }}>
+              onChange={(e) => { setCategory(e.target.value); loadHelp(query, e.target.value); }} aria-label="Category">
               <option value="">All categories</option>
               {(help?.categories ?? []).map((c: string) => (
                 <option key={c} value={c}>{c}</option>
@@ -226,23 +226,23 @@ export function HelpSupportView() {
               <p className="text-sm text-amber-200">{tickets.note}</p>
             )}
             <input className={inputCls} placeholder="Subject" value={subject}
-              onChange={(e) => setSubject(e.target.value)} />
+              onChange={(e) => setSubject(e.target.value)}  aria-label="Subject"/>
             <div className="flex gap-2">
               <select className={inputCls} value={ticketCategory}
-                onChange={(e) => setTicketCategory(e.target.value)}>
+                onChange={(e) => setTicketCategory(e.target.value)} aria-label="Ticket category">
                 {(tickets?.categories ?? ['general']).map((c: string) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
               </select>
               <select className={inputCls} value={priority}
-                onChange={(e) => setPriority(e.target.value)}>
+                onChange={(e) => setPriority(e.target.value)} aria-label="Priority">
                 {(tickets?.priorities ?? ['normal']).map((p: string) => (
                   <option key={p} value={p}>{p}</option>
                 ))}
               </select>
             </div>
             <textarea className={inputCls} placeholder="Describe the issue, including any error code…"
-              value={message} onChange={(e) => setMessage(e.target.value)} />
+              value={message} onChange={(e) => setMessage(e.target.value)}  aria-label="Describe the issue, including any error code"/>
             <button className={primaryCls}
               onClick={() => act(async () => {
                 const result = await post('/api/support/tickets', {
@@ -289,7 +289,7 @@ export function HelpSupportView() {
                   </div>
                 ))}
                 <textarea className={inputCls} placeholder="Reply…"
-                  value={reply} onChange={(e) => setReply(e.target.value)} />
+                  value={reply} onChange={(e) => setReply(e.target.value)}  aria-label="Reply"/>
                 <label className="flex items-center gap-2 text-sm text-slate-400">
                   <input type="checkbox" checked={replyInternal}
                     onChange={(e) => setReplyInternal(e.target.checked)} />

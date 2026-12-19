@@ -45,7 +45,7 @@ interface RunResult {
   warningCount?: number;
 }
 
-const MIGRATION_IDS = ['0012', '0013', '0014'] as const;
+const MIGRATION_IDS = ['0012', '0013', '0014', '0015'] as const;
 
 export function MigrationAdminView() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
@@ -139,7 +139,7 @@ export function MigrationAdminView() {
   const isProduction = environment?.vercelEnv === 'production';
 
   return (
-    <div className="p-5 space-y-5">
+    <div className="p-3 sm:p-5 space-y-5">
       <div className="flex items-start justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-slate-100">Database Migrations</h1>
@@ -150,7 +150,7 @@ export function MigrationAdminView() {
         </div>
         <button
           onClick={load}
-          className="shrink-0 rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
+          className="min-h-[44px] shrink-0 rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
         >
           Refresh status
         </button>
@@ -158,6 +158,7 @@ export function MigrationAdminView() {
 
       {environment && (
         <div
+          role="status"
           className={`rounded border p-4 text-sm space-y-1 ${
             isProduction
               ? 'border-red-900 bg-red-950/40 text-red-200'
@@ -172,10 +173,10 @@ export function MigrationAdminView() {
         </div>
       )}
 
-      {loading && <p className="text-sm text-slate-400">Loading migration status…</p>}
+      {loading && <p role="status" aria-live="polite" className="text-sm text-slate-400">Loading migration status…</p>}
 
       {!loading && error && (
-        <div className="rounded border border-red-900 bg-red-950/40 p-4 text-sm text-red-200">
+        <div role="alert" className="rounded border border-red-900 bg-red-950/40 p-4 text-sm text-red-200">
           {error}
         </div>
       )}
@@ -186,12 +187,16 @@ export function MigrationAdminView() {
         management) first, then <span className="font-mono">0013</span>{' '}
         (Sprint 5 calling + AI), then <span className="font-mono">0014</span>{' '}
         (Sprint 6 API keys/OAuth/webhooks, connectors, client portal,
-        support, AI cost ledger). If 0013 already ran with foreign-key
+        support, AI cost ledger), then <span className="font-mono">0015</span>{' '}
+        (Sprint 7 SSO/MFA/security policy + SOC 2 readiness). If 0013 already ran with foreign-key
         warnings naming <span className="font-mono">lead_segments</span> or{' '}
         <span className="font-mono">campaigns</span>, apply 0012 and then
         re-run 0013 to add those foreign keys. Until 0014 is applied, the
         Sprint 6 tabs show storage-unavailable states and API-key/portal
-        sign-in fails closed — core CRM is unaffected.
+        sign-in fails closed — core CRM is unaffected. Until 0015 is
+        applied, Security &amp; Compliance reads degrade and its
+        mutations fail closed; applying 0015 never locks legacy users
+        out (MFA/SSO policy defaults off + grandfathered-exempt).
       </div>
 
       {!loading &&
@@ -256,12 +261,12 @@ export function MigrationAdminView() {
                     }
                     placeholder={confirmText}
                     autoComplete="off"
-                    className="rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-sm text-slate-100 placeholder:text-slate-600"
-                  />
+                    className="min-h-[44px] rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-base sm:text-sm text-slate-100 placeholder:text-slate-400"
+                   aria-label={`Type ${confirmText} to confirm migration ${migrationId}`}/>
                   <button
                     onClick={() => run(migrationId)}
                     disabled={!canRun}
-                    className={`rounded px-4 py-1.5 text-sm font-medium ${
+                    className={`min-h-[44px] rounded px-4 py-1.5 text-sm font-medium ${
                       canRun
                         ? isProduction
                           ? 'bg-red-700 text-white hover:bg-red-600'
@@ -275,7 +280,7 @@ export function MigrationAdminView() {
                   </button>
                 </div>
                 {runMessage && (
-                  <div className={runResult?.success ? 'text-emerald-300' : 'text-amber-300'}>
+                  <div role={runResult?.success ? 'status' : 'alert'} aria-live="polite" className={runResult?.success ? 'text-emerald-300' : 'text-amber-300'}>
                     {runMessage}
                   </div>
                 )}

@@ -49,6 +49,13 @@
  *   director + sales manager own portal invites/grants/approvals and
  *   the support-ticket status workflow; any active org member can
  *   read help/status and create/view their own tickets.
+ * - security.manage / compliance.* (Sprint 7 batch B, MCA-057/058):
+ *   SSO/MFA/security policy is Agency Director ONLY (via ALL;
+ *   deliberately absent from SALES_MANAGER, like settings.manage and
+ *   migrations.manage — a manager must not weaken MFA/SSO policy).
+ *   Compliance readiness is director + sales manager (manage) and
+ *   operations analyst (read). Own-MFA enrolment/step-up and session
+ *   status need no permission: any active member manages their own.
  * - Unknown roles get no permissions (fail closed on gated routes;
  *   ungated own-data routes still require an active org member).
  */
@@ -81,6 +88,9 @@ export const PERMISSIONS = [
   'integrations.manage',
   'portal.manage',
   'support.manage',
+  'security.manage',
+  'compliance.read',
+  'compliance.manage',
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -111,6 +121,9 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'integrations.manage': 'Manage integrations',
   'portal.manage': 'Manage client portal invites, grants and approvals',
   'support.manage': 'Manage support tickets (status workflow, internal notes)',
+  'security.manage': 'Manage SSO, MFA and security policy (Agency Director only)',
+  'compliance.read': 'Read SOC 2 readiness controls, access reviews and vulnerability reports',
+  'compliance.manage': 'Manage compliance attestations, access reviews, audit exports and subprocessors',
 };
 
 const ALL: Permission[] = [...PERMISSIONS];
@@ -141,6 +154,8 @@ export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
     'integrations.manage',
     'portal.manage',
     'support.manage',
+    'compliance.read',
+    'compliance.manage',
   ],
   SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
   ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
@@ -153,6 +168,7 @@ export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
     'leads.export',
     'audit.read',
     'integrations.manage',
+    'compliance.read',
   ],
 };
 

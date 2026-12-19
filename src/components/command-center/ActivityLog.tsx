@@ -60,7 +60,7 @@ export const ActivityLog: React.FC<ActivityLogProps> = ({ activities }) => {
           value={filter}
           onChange={(e) => setFilter(e.target.value as LogFilter)}
           className="bg-mca-void/40 border border-white/10 text-slate-200 text-xs rounded-lg px-2 py-1.5 focus:outline-none focus:border-indigo-500"
-        >
+         aria-label="Filter">
           <option value="all">All Activities</option>
           <option value="calls">Calls</option>
           <option value="emails">Emails</option>
@@ -76,7 +76,7 @@ export const ActivityLog: React.FC<ActivityLogProps> = ({ activities }) => {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full bg-mca-void/40 border border-white/10 text-slate-200 text-xs rounded-lg pl-7 pr-2 py-1.5 focus:outline-none focus:border-indigo-500"
-          />
+           aria-label="Search activities"/>
         </div>
       </div>
 

@@ -191,7 +191,7 @@ export interface ChangelogEntry {
   items: string[];
 }
 
-/** Accurate, static changelog from the sprint notes (Sprints 1-6). */
+/** Accurate, static changelog from the sprint notes (Sprints 1-7). */
 export const CHANGELOG: ChangelogEntry[] = [
   {
     sprint: 'Sprint 1',
@@ -245,6 +245,16 @@ export const CHANGELOG: ChangelogEntry[] = [
       'Attribution funnel and cost-per-meeting from real events; report snapshots (not sent by email).',
       'Versioned public API with scoped API keys, OAuth client-credentials and signed webhooks; Google Calendar + generic CRM connectors.',
       'Server-side client portal (grant-scoped external viewers, magic-link invites, audit) replacing the legacy browser-only portal; help centre, live status and in-app support tickets.',
+    ],
+  },
+  {
+    sprint: 'Sprint 7',
+    title: 'Accessibility, mobile, SSO/MFA, compliance readiness & hardening',
+    items: [
+      'Design tokens with WCAG-checked contrast, visible focus, keyboard/ARIA semantics, mobile inbox/dialer with honest queued/sending states, and an installable PWA manifest (no offline mode is claimed).',
+      'SSO (OIDC verified; SAML assertions fail closed until an XMLDSig verifier is wired) and TOTP MFA with recovery codes, director-set policy with grace period, and grandfathered legacy exemption so nobody is locked out by default.',
+      'SOC 2 readiness inventory (not certification), redacted audit-log export, access reviews, vulnerability-report import, DPA/subprocessor register and an internal security test suite (not an external pen test).',
+      'Monoliths split by domain with behaviour preserved, plus E2E/contract test suites (mocked providers) and an env-based feature-flag seam with honest defaults.',
     ],
   },
 ];

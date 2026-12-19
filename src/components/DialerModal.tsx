@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useModalA11y } from './a11y';
 import {
   Phone,
   PhoneOff,
@@ -87,6 +88,23 @@ export const DialerModal: React.FC<DialerModalProps> = ({
   const [callState, setCallState] = useState<CallState>('IDLE');
   const [callDuration, setCallDuration] = useState<number>(0);
   const [activeCallRecord, setActiveCallRecord] = useState<CallRecord | null>(null);
+
+  // MCA-055/056: focus trap + Escape + focus restore. Escape is
+  // ignored mid-call so a stray keypress cannot drop a live call;
+  // the explicit End Call / Close controls remain available.
+  const dialogRef = useModalA11y<HTMLDivElement>(isOpen, () => {
+    if (
+      callState === 'CONNECTED' ||
+      callState === 'CALLING' ||
+      callState === 'RINGING' ||
+      callState === 'PREPARING' ||
+      callState === 'ON_HOLD' ||
+      callState === 'PSTN_ACTIVE'
+    ) {
+      return;
+    }
+    onClose();
+  });
 
   // Call audio controls
   const [isMuted, setIsMuted] = useState(false);
@@ -826,9 +844,9 @@ ${callScript.closing}
   return (
     <div
       id="mca-dialer-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-6 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
     >
-      <div className="bg-[#0b0f19] border border-slate-800 rounded-2xl w-full max-w-7xl max-h-[95vh] flex flex-col shadow-2xl overflow-hidden">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="mca-dialer-title" tabIndex={-1} className="bg-[#0b0f19] border border-slate-800 rounded-none sm:rounded-2xl w-full max-w-7xl h-[100dvh] sm:h-auto max-h-[100dvh] sm:max-h-[95vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Top Header Bar */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800/90 bg-[#0d1322]">
           <div className="flex items-center gap-3">
@@ -837,7 +855,7 @@ ${callScript.closing}
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold text-white tracking-wide">
+                <h2 id="mca-dialer-title" className="text-sm font-bold text-white tracking-wide">
                   MCA Professional CRM Dialer
                 </h2>
                 <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
@@ -854,8 +872,8 @@ ${callScript.closing}
           <div className="flex items-center gap-2">
             <button
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/60 transition-colors"
-            >
+              className="mca-touch flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/60 transition-colors"
+             aria-label="Close dialer">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -902,7 +920,7 @@ ${callScript.closing}
         )}
 
         {/* 3-Panel Main Workspace */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-y-auto lg:overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
           {/* ======================================================== */}
           {/* LEFT PANEL: Call Queue & Recent Leads (Cols 1-3) */}
           {/* ======================================================== */}
@@ -998,7 +1016,7 @@ ${callScript.closing}
                             }}
                             className="p-1 rounded text-slate-400 hover:text-rose-400 text-[10px]"
                             title="Remove from queue"
-                          >
+                           aria-label="Remove from queue">
                             <Trash2 className="w-3 h-3" />
                           </button>
                         </div>
@@ -1138,22 +1156,25 @@ ${callScript.closing}
 
               <div className="relative">
                 <input
-                  type="text"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
                   value={phoneNumber}
                   onChange={(e) => setPhoneNumber(e.target.value)}
                   placeholder="Enter phone number (e.g. +1 503-241-7998)"
                   disabled={callState !== 'IDLE' && callState !== 'FAILED'}
                   className="w-full px-4 py-3 bg-slate-950 border border-slate-800 rounded-xl text-lg font-mono font-bold text-white focus:outline-none focus:border-indigo-500 disabled:opacity-80"
-                />
+                 aria-label="Enter phone number (e.g. +1 503-241-7998)"/>
                 <button
                   onClick={() => setShowKeypad(!showKeypad)}
-                  className={`absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-lg transition-colors ${
+                  aria-pressed={showKeypad}
+                  className={`absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg transition-colors ${
                     showKeypad
                       ? 'bg-blue-600 text-white'
                       : 'text-slate-400 hover:text-white hover:bg-slate-800'
                   }`}
                   title="Toggle numeric dial pad"
-                >
+                 aria-label="Toggle numeric dial pad">
                   <Grid className="w-4 h-4" />
                 </button>
               </div>
@@ -1189,8 +1210,10 @@ ${callScript.closing}
                   ].map((btn) => (
                     <button
                       key={btn.num}
+                      type="button"
                       onClick={() => handleKeypadPress(btn.num)}
-                      className="h-12 rounded-xl bg-slate-900/90 hover:bg-slate-800 active:scale-95 border border-slate-800 flex flex-col items-center justify-center transition-all"
+                      aria-label={`Dial ${btn.num === '*' ? 'star' : btn.num === '#' ? 'hash' : btn.num}`}
+                      className="h-14 min-w-[44px] rounded-xl bg-slate-900/90 hover:bg-slate-800 active:scale-95 border border-slate-800 flex flex-col items-center justify-center transition-all"
                     >
                       <span className="text-base font-bold text-white leading-none font-mono">
                         {btn.num}
@@ -1207,13 +1230,13 @@ ${callScript.closing}
                   <div className="flex justify-center gap-3 mt-3">
                     <button
                       onClick={() => setPhoneNumber((p) => p.slice(0, -1))}
-                      className="text-xs text-slate-400 hover:text-slate-200 underline"
+                      className="min-h-[44px] px-3 text-xs text-slate-300 hover:text-white underline"
                     >
                       Backspace
                     </button>
                     <button
                       onClick={() => setPhoneNumber('')}
-                      className="text-xs text-rose-400 hover:text-rose-300 underline"
+                      className="min-h-[44px] px-3 text-xs text-rose-300 hover:text-rose-200 underline"
                     >
                       Clear
                     </button>
@@ -1224,7 +1247,7 @@ ${callScript.closing}
 
             {/* Live Call Status & Duration Display */}
             <div className="p-5 rounded-2xl bg-gradient-to-b from-[#101729] to-[#0d1222] border border-slate-800 text-center space-y-2">
-              <div className="flex items-center justify-center gap-2">
+              <div role="status" aria-live="polite" className="flex items-center justify-center gap-2">
                 {callState === 'CONNECTED' ? (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-bold border border-emerald-500/30">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
@@ -1278,14 +1301,15 @@ ${callScript.closing}
               </div>
 
               {callState === 'FAILED' && (
-                <p className="text-xs text-rose-400">
+                <p role="alert" className="text-xs text-rose-300">
                   Unable to connect the call. Please check the number and try again.
                 </p>
               )}
             </div>
 
             {/* Requirement 4: Professional Call Controls */}
-            <div className="flex items-center justify-center gap-3">
+            <div className="mca-safe-bottom sticky bottom-0 z-10 -mx-1 bg-[#0c101d]/95 px-1 py-2 backdrop-blur lg:static lg:bg-transparent lg:p-0">
+              <div className="flex items-center justify-center gap-3">
               {callState === 'IDLE' || callState === 'FAILED' ? (
                 <div className="w-full flex flex-col gap-2">
                   <button
@@ -1316,6 +1340,7 @@ ${callScript.closing}
                   {/* Mute Button */}
                   <button
                     onClick={handleToggleMute}
+                    aria-pressed={isMuted}
                     className={`p-3 rounded-xl border flex flex-col items-center gap-1 text-[11px] font-semibold transition-all ${
                       isMuted
                         ? 'bg-rose-500/20 border-rose-500/40 text-rose-300'
@@ -1329,6 +1354,7 @@ ${callScript.closing}
                   {/* Hold Button */}
                   <button
                     onClick={handleToggleHold}
+                    aria-pressed={isOnHold}
                     className={`p-3 rounded-xl border flex flex-col items-center gap-1 text-[11px] font-semibold transition-all ${
                       isOnHold
                         ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
@@ -1342,6 +1368,7 @@ ${callScript.closing}
                   {/* Keypad Button */}
                   <button
                     onClick={() => setShowKeypad(!showKeypad)}
+                    aria-pressed={showKeypad}
                     className={`p-3 rounded-xl border flex flex-col items-center gap-1 text-[11px] font-semibold transition-all ${
                       showKeypad
                         ? 'bg-indigo-600/30 border-indigo-500 text-indigo-300'
@@ -1391,6 +1418,7 @@ ${callScript.closing}
                   </button>
                 </div>
               ) : null}
+              </div>
             </div>
 
             {/* Live Call Notes (Requirement 10) */}
@@ -1415,7 +1443,7 @@ ${callScript.closing}
                 rows={3}
                 placeholder="Type real-time notes: Prospect interested in SEO, asked for pricing, requested Friday callback..."
                 className="w-full p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-600 focus:outline-none focus:border-indigo-500 resize-none leading-relaxed"
-              />
+               aria-label="Type real-time notes: Prospect interested in SEO, asked for pricing, requested Friday callback"/>
             </div>
 
             {/* Requirement 11: Call Outcome Screen (after call completed) */}
@@ -1638,14 +1666,14 @@ ${callScript.closing}
                         disabled={isLoadingScript}
                         className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 text-xs flex items-center gap-1"
                         title="Regenerate Script with Sophia"
-                      >
+                       aria-label="Regenerate Script with Sophia">
                         <RefreshCw className={`w-3.5 h-3.5 ${isLoadingScript ? 'animate-spin' : ''}`} />
                       </button>
                       <button
                         onClick={handleCopyScript}
                         className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 text-xs flex items-center gap-1"
                         title="Copy Script"
-                      >
+                       aria-label="Copy Script">
                         {copiedScript ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                       </button>
                     </div>

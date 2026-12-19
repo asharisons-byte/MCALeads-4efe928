@@ -85,7 +85,7 @@ export const NewCampaignModal: React.FC<NewCampaignModalProps> = ({
           <button
             onClick={onClose}
             className="p-1 rounded-lg text-slate-500 hover:text-slate-300 hover:bg-mca-hover transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -103,7 +103,7 @@ export const NewCampaignModal: React.FC<NewCampaignModalProps> = ({
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Portland Metro Plumbers GMB & SEO Sprint"
               className="w-full px-3.5 py-2 rounded-lg border border-white/10 text-xs focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-            />
+             aria-label="Name"/>
           </div>
 
           {/* Channel Selector */}
@@ -140,7 +140,7 @@ export const NewCampaignModal: React.FC<NewCampaignModalProps> = ({
                 value={niche}
                 onChange={(e) => setNiche(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-white/10 text-xs bg-mca-card"
-              >
+               aria-label="Niche">
                 <option value="Plumbing">Plumbing</option>
                 <option value="Roofing">Roofing</option>
                 <option value="HVAC">HVAC</option>
@@ -160,7 +160,7 @@ export const NewCampaignModal: React.FC<NewCampaignModalProps> = ({
                 value={location}
                 onChange={(e) => setLocation(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-white/10 text-xs bg-mca-card"
-              >
+               aria-label="Location">
                 <option value="Portland Metro">Portland Metro</option>
                 <option value="Willamette Valley">Willamette Valley (Salem/Eugene)</option>
                 <option value="Central Oregon">Central Oregon (Bend/Redmond)</option>

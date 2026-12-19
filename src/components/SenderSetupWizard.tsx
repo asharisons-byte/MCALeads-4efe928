@@ -82,7 +82,7 @@ function StatusBadge({ status }: { status: string }) {
 }
 
 const inputClass =
-  'w-full bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400 disabled:opacity-50';
+  'w-full bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-400 disabled:opacity-50';
 const labelClass = 'block space-y-1.5';
 const labelTextClass = 'font-mono text-[11px] uppercase tracking-[0.12em] text-slate-400';
 const primaryBtn =
@@ -336,11 +336,11 @@ export function SenderSetupWizard({
                 placeholder="+18335550100"
                 disabled={!canEdit}
                 className={inputClass}
-              />
+               aria-label="+18335550100"/>
             </label>
             <label className={labelClass}>
               <span className={labelTextClass}>Channel</span>
-              <select value={channel} onChange={(e) => setChannel(e.target.value)} disabled={!canEdit} className={inputClass}>
+              <select value={channel} onChange={(e) => setChannel(e.target.value)} disabled={!canEdit} className={inputClass} aria-label="Channel">
                 <option value="both">SMS + voice</option>
                 <option value="sms">SMS only</option>
                 <option value="voice">Voice only</option>
@@ -354,7 +354,7 @@ export function SenderSetupWizard({
                 placeholder="From your Telnyx portal"
                 disabled={!canEdit}
                 className={inputClass}
-              />
+               aria-label="From your Telnyx portal"/>
             </label>
           </div>
           <button onClick={registerSender} disabled={!canEdit || busy || !phone.trim()} className={primaryBtn}>
@@ -437,17 +437,17 @@ export function SenderSetupWizard({
                   <>
                     <label className={labelClass}>
                       <span className={labelTextClass}>10DLC brand ID</span>
-                      <input value={brandId} onChange={(e) => setBrandId(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="From Telnyx 10DLC" />
+                      <input value={brandId} onChange={(e) => setBrandId(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="From Telnyx 10DLC"  aria-label="From Telnyx 10DLC"/>
                     </label>
                     <label className={labelClass}>
                       <span className={labelTextClass}>10DLC campaign ID</span>
-                      <input value={campaignId} onChange={(e) => setCampaignId(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="From Telnyx 10DLC" />
+                      <input value={campaignId} onChange={(e) => setCampaignId(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="From Telnyx 10DLC"  aria-label="From Telnyx 10DLC"/>
                     </label>
                   </>
                 )}
                 <label className={labelClass}>
                   <span className={labelTextClass}>Proof reference{selectedSender.senderType === 'toll_free' ? ' (required to verify)' : ''}</span>
-                  <input value={proofReference} onChange={(e) => setProofReference(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="Provider verification reference" />
+                  <input value={proofReference} onChange={(e) => setProofReference(e.target.value)} disabled={!canEdit} className={inputClass} placeholder="Provider verification reference"  aria-label="Provider verification reference"/>
                 </label>
               </div>
               <label className={labelClass}>
@@ -459,7 +459,7 @@ export function SenderSetupWizard({
                   rows={2}
                   className={inputClass}
                   placeholder="e.g. Telnyx portal shows toll-free verification approved for this number on 2026-12-19"
-                />
+                 aria-label="Evidence note"/>
               </label>
               <div className="flex flex-wrap gap-2">
                 <button
@@ -595,11 +595,11 @@ export function SenderSetupWizard({
           <div className="grid gap-4 sm:grid-cols-2">
             <label className={labelClass}>
               <span className={labelTextClass}>Domain</span>
-              <input value={domainName} onChange={(e) => setDomainName(e.target.value)} placeholder="example.com" disabled={!canEdit} className={inputClass} />
+              <input value={domainName} onChange={(e) => setDomainName(e.target.value)} placeholder="example.com" disabled={!canEdit} className={inputClass}  aria-label="Domain name"/>
             </label>
             <label className={labelClass}>
               <span className={labelTextClass}>DKIM selector (from your email provider)</span>
-              <input value={dkimSelector} onChange={(e) => setDkimSelector(e.target.value)} placeholder="e.g. default" disabled={!canEdit} className={inputClass} />
+              <input value={dkimSelector} onChange={(e) => setDkimSelector(e.target.value)} placeholder="e.g. default" disabled={!canEdit} className={inputClass}  aria-label="Dkim selector"/>
             </label>
           </div>
           <button onClick={addDomain} disabled={!canEdit || busy || !domainName.trim()} className={primaryBtn}>
@@ -678,7 +678,7 @@ export function SenderSetupWizard({
                   rows={2}
                   className={inputClass}
                   placeholder="Evidence note: where you checked the records"
-                />
+                 aria-label="Evidence note: where you checked the records"/>
                 <button onClick={attestDomain} disabled={!canEdit || busy || !attestAll || !attestEvidence.trim()} className={secondaryBtn}>
                   Attest domain
                 </button>
@@ -709,7 +709,7 @@ export function SenderSetupWizard({
             rows={8}
             className={`${inputClass} font-mono text-xs`}
             placeholder={'phone,source,consent_date,proof\n+12125550100,website-form,2026-12-01,form-submission-123'}
-          />
+           aria-label="Consent csv"/>
           <button onClick={importConsent} disabled={!canEdit || busy} className={primaryBtn}>
             Import consent
           </button>

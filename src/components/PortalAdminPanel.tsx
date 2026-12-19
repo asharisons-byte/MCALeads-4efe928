@@ -31,11 +31,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 w-full';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400 w-full';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 const labelCls = 'text-xs font-semibold uppercase tracking-wide text-slate-400';
 
@@ -110,7 +110,7 @@ export function PortalAdminPanel() {
   return (
     <div className="p-5 space-y-4 text-slate-200">
       <div>
-        <h2 className="text-lg font-semibold text-white">Client Portal</h2>
+        <h1 className="text-lg font-semibold text-white">Client Portal</h1>
         <p className="text-sm text-slate-400">
           External, grant-scoped viewers for your organisation. Clients see only what you
           grant, every access is audit-logged, and revocation takes effect immediately.
@@ -132,16 +132,16 @@ export function PortalAdminPanel() {
         </div>
       )}
       {error && (
-        <div className="rounded border border-red-800 bg-red-950/40 p-3 text-sm text-red-200">{error}</div>
+        <div role="alert" className="rounded border border-red-800 bg-red-950/40 p-3 text-sm text-red-200">{error}</div>
       )}
       {notice && (
-        <div className="rounded border border-emerald-800 bg-emerald-950/40 p-3 text-sm text-emerald-200">{notice}</div>
+        <div role="status" aria-live="polite" className="rounded border border-emerald-800 bg-emerald-950/40 p-3 text-sm text-emerald-200">{notice}</div>
       )}
       {shownLink && (
         <div className="rounded border border-cyan-800 bg-cyan-950/40 p-3 space-y-2">
           <div className={labelCls}>Magic link — shown once, share it yourself (no email sent)</div>
           <div className="flex gap-2">
-            <input className={inputCls} readOnly value={shownLink} />
+            <input className={inputCls} readOnly value={shownLink}  aria-label="Shown link"/>
             <button className={btnCls} onClick={() => navigator.clipboard?.writeText(shownLink)}>
               Copy
             </button>
@@ -154,31 +154,31 @@ export function PortalAdminPanel() {
         <div className={cardCls}>
           <div className={labelCls}>Invite portal client</div>
           <input className={inputCls} placeholder="Client name" value={name}
-            onChange={(e) => setName(e.target.value)} />
+            onChange={(e) => setName(e.target.value)}  aria-label="Client name"/>
           <input className={inputCls} placeholder="Client email" value={email}
-            onChange={(e) => setEmail(e.target.value)} />
+            onChange={(e) => setEmail(e.target.value)}  aria-label="Client email"/>
           <label className="block text-sm text-slate-400">
             Invite expires in (days)
             <input className={inputCls} type="number" min={1} max={30} value={expiryDays}
-              onChange={(e) => setExpiryDays(e.target.value)} />
+              onChange={(e) => setExpiryDays(e.target.value)}  aria-label="Expiry days"/>
           </label>
           <div className={labelCls}>Grants (exactly what they can see)</div>
           {grants.map((g, i) => (
             <div key={i} className="flex gap-2">
               <select className={inputCls} value={g.resourceType}
                 onChange={(e) => setGrants(grants.map((x, j) =>
-                  j === i ? { ...x, resourceType: e.target.value } : x))}>
+                  j === i ? { ...x, resourceType: e.target.value } : x))} aria-label="Resource type">
                 {resourceTypes.map((t) => <option key={t} value={t}>{t}</option>)}
               </select>
               <input className={inputCls} placeholder="Resource ID (not for dashboard/leads)"
                 value={g.resourceId}
                 onChange={(e) => setGrants(grants.map((x, j) =>
-                  j === i ? { ...x, resourceId: e.target.value } : x))} />
+                  j === i ? { ...x, resourceId: e.target.value } : x))}  aria-label="Resource ID (not for dashboard/leads)"/>
               <input className={inputCls} placeholder="Label (optional)" value={g.label}
                 onChange={(e) => setGrants(grants.map((x, j) =>
-                  j === i ? { ...x, label: e.target.value } : x))} />
+                  j === i ? { ...x, label: e.target.value } : x))}  aria-label="Label (optional)"/>
               <button className={btnCls}
-                onClick={() => setGrants(grants.filter((_, j) => j !== i))}>×</button>
+                onClick={() => setGrants(grants.filter((_, j) => j !== i))} aria-label="Close">×</button>
             </div>
           ))}
           <div className="flex gap-2">
@@ -197,9 +197,9 @@ export function PortalAdminPanel() {
         <div className={cardCls}>
           <div className={labelCls}>White-label</div>
           <input className={inputCls} placeholder="Display name shown in portal"
-            value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+            value={displayName} onChange={(e) => setDisplayName(e.target.value)}  aria-label="Display name shown in portal"/>
           <input className={inputCls} placeholder="Logo URL (https)"
-            value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)} />
+            value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)}  aria-label="Logo URL (https)"/>
           <button className={primaryCls}
             onClick={() => act(
               () => put('/api/portal-admin/settings', {
@@ -212,7 +212,7 @@ export function PortalAdminPanel() {
 
           <div className={labelCls}>Share approval item</div>
           <select className={inputCls} value={approvalClientId}
-            onChange={(e) => setApprovalClientId(e.target.value)}>
+            onChange={(e) => setApprovalClientId(e.target.value)} aria-label="Approval client id">
             <option value="">Select portal client…</option>
             {(overview?.clients ?? [])
               .filter((c: any) => c.status !== 'revoked')
@@ -221,10 +221,10 @@ export function PortalAdminPanel() {
               ))}
           </select>
           <input className={inputCls} placeholder="Approval title" value={approvalTitle}
-            onChange={(e) => setApprovalTitle(e.target.value)} />
+            onChange={(e) => setApprovalTitle(e.target.value)}  aria-label="Approval title"/>
           <textarea className={inputCls} placeholder="Description (optional)"
             value={approvalDescription}
-            onChange={(e) => setApprovalDescription(e.target.value)} />
+            onChange={(e) => setApprovalDescription(e.target.value)}  aria-label="Description (optional)"/>
           <button className={primaryCls}
             onClick={() => act(
               () => post('/api/portal-admin/approval-items', {

@@ -116,17 +116,17 @@ export const ExecutiveGoalsView: React.FC<ExecutiveGoalsViewProps> = ({ followUp
                             value={editTargetValue}
                             onChange={(e) => setEditTargetValue(Number(e.target.value))}
                             className="w-20 px-2 py-0.5 rounded border border-indigo-400 text-xs text-right font-bold"
-                          />
+                           aria-label="Edit target value"/>
                           <button
                             onClick={() => handleSaveEdit(goal)}
                             className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700"
-                          >
+                           aria-label="Save">
                             <Save className="w-3 h-3" />
                           </button>
                           <button
                             onClick={() => setEditingGoalId(null)}
                             className="p-1 rounded bg-slate-700 text-slate-300 hover:bg-slate-600"
-                          >
+                           aria-label="Close">
                             <X className="w-3 h-3" />
                           </button>
                         </div>

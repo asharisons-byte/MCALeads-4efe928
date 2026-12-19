@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useModalA11y } from '../a11y';
 import {
   AIApproval,
   AIApprovalStatus,
@@ -53,6 +54,17 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
 
   // Reject reason
   const [rejectReason, setRejectReason] = useState('');
+
+  // MCA-055: focus trap / Escape / focus restore for the three dialogs
+  const editDialogRef = useModalA11y<HTMLDivElement>(!!editingApproval, () =>
+    setEditingApproval(null)
+  );
+  const rejectDialogRef = useModalA11y<HTMLDivElement>(!!rejectingApproval, () =>
+    setRejectingApproval(null)
+  );
+  const inspectDialogRef = useModalA11y<HTMLDivElement>(!!inspectingApproval, () =>
+    setInspectingApproval(null)
+  );
 
   const pendingApprovals = approvals.filter((a) => a.status === 'Pending');
   const historyApprovals = approvals.filter((a) => a.status !== 'Pending');
@@ -130,7 +142,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
 
         <div className="flex items-center space-x-3 shrink-0">
           <div className="bg-slate-800/80 border border-slate-700/60 px-3.5 py-2 rounded-lg text-center">
-            <div className="text-base font-bold text-amber-400">{pendingApprovals.length}</div>
+            <div role="status" aria-label={`${pendingApprovals.length} pending approvals`} className="text-base font-bold text-amber-400">{pendingApprovals.length}</div>
             <div className="text-[10px] text-slate-400 font-medium">Pending Approvals</div>
           </div>
           <div className="bg-slate-800/80 border border-slate-700/60 px-3.5 py-2 rounded-lg text-center">
@@ -143,10 +155,10 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-slate-800 space-x-6">
+      <div role="tablist" aria-label="Approvals" className="flex overflow-x-auto border-b border-slate-800 space-x-6">
         <button
-          onClick={() => setActiveTab('pending')}
-          className={`pb-3 text-xs font-semibold flex items-center space-x-2 border-b-2 transition-colors ${
+          role="tab" aria-selected={activeTab === 'pending'} onClick={() => setActiveTab('pending')}
+          className={`min-h-[44px] shrink-0 whitespace-nowrap pb-3 text-xs font-semibold flex items-center space-x-2 border-b-2 transition-colors ${
             activeTab === 'pending'
               ? 'border-indigo-500 text-indigo-400'
               : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -161,8 +173,8 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
         </button>
 
         <button
-          onClick={() => setActiveTab('history')}
-          className={`pb-3 text-xs font-semibold flex items-center space-x-2 border-b-2 transition-colors ${
+          role="tab" aria-selected={activeTab === 'history'} onClick={() => setActiveTab('history')}
+          className={`min-h-[44px] shrink-0 whitespace-nowrap pb-3 text-xs font-semibold flex items-center space-x-2 border-b-2 transition-colors ${
             activeTab === 'history'
               ? 'border-indigo-500 text-indigo-400'
               : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -177,7 +189,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
       {activeTab === 'pending' && (
         <div className="space-y-4">
           {pendingApprovals.length === 0 ? (
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center">
+            <div role="status" className="bg-slate-900 border border-slate-800 rounded-xl p-8 sm:p-12 text-center">
               <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto mb-3" />
               <h3 className="text-base font-bold text-white">All Clear — No Pending Approvals</h3>
               <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
@@ -211,17 +223,17 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center space-x-2">
+                    <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                       <button
                         onClick={() => setInspectingApproval(approval)}
-                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium flex items-center space-x-1 transition-colors"
+                        className="min-h-[44px] flex-1 justify-center sm:flex-none px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium flex items-center space-x-1 transition-colors"
                       >
                         <Eye className="w-3.5 h-3.5" />
                         <span>Evidence & Rules</span>
                       </button>
                       <button
                         onClick={() => handleOpenEdit(approval)}
-                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-lg text-xs font-semibold flex items-center space-x-1 transition-colors"
+                        className="min-h-[44px] flex-1 justify-center sm:flex-none px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-lg text-xs font-semibold flex items-center space-x-1 transition-colors"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                         <span>Edit Draft</span>
@@ -231,14 +243,14 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                           setRejectingApproval(approval);
                           setRejectReason('');
                         }}
-                        className="px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 rounded-lg text-xs font-semibold flex items-center space-x-1 transition-colors"
+                        className="min-h-[44px] flex-1 justify-center sm:flex-none px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 rounded-lg text-xs font-semibold flex items-center space-x-1 transition-colors"
                       >
                         <XCircle className="w-3.5 h-3.5" />
                         <span>Reject</span>
                       </button>
                       <button
                         onClick={() => handleApprove(approval)}
-                        className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1 transition-colors shadow-sm"
+                        className="min-h-[44px] flex-1 justify-center sm:flex-none px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1 transition-colors shadow-sm"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Approve</span>
@@ -341,7 +353,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
       {/* Edit Draft Modal */}
       {editingApproval && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-2xl w-full text-slate-100 overflow-hidden">
+          <div ref={editDialogRef} role="dialog" aria-modal="true" aria-label="Edit AI-generated draft" tabIndex={-1} className="max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-2xl w-full text-slate-100">
             <div className="p-5 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="font-bold text-white text-base">Edit AI-Generated Draft</h3>
@@ -349,7 +361,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                   Modifying {editingApproval.action_type} for {editingApproval.related_entity_name}
                 </p>
               </div>
-              <button onClick={() => setEditingApproval(null)} className="p-1 rounded-lg text-slate-400 hover:text-white">
+              <button onClick={() => setEditingApproval(null)} className="mca-touch flex items-center justify-center rounded-lg text-slate-400 hover:text-white" aria-label="Close dialog">
                 ✕
               </button>
             </div>
@@ -365,7 +377,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                     value={editSubject}
                     onChange={(e) => setEditSubject(e.target.value)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500"
-                  />
+                   aria-label="Edit subject"/>
                 </div>
               )}
 
@@ -378,7 +390,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                   value={editBody}
                   onChange={(e) => setEditBody(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-sans focus:outline-none focus:border-indigo-500 leading-relaxed"
-                />
+                 aria-label="Edit body"/>
               </div>
 
               <div>
@@ -391,7 +403,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                   value={editNotes}
                   onChange={(e) => setEditNotes(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-slate-300 focus:outline-none focus:border-indigo-500"
-                />
+                 aria-label="Edit notes"/>
               </div>
             </div>
 
@@ -416,7 +428,7 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
       {/* Reject Modal */}
       {rejectingApproval && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-md w-full text-slate-100 overflow-hidden">
+          <div ref={rejectDialogRef} role="dialog" aria-modal="true" aria-label="Reject AI recommendation" tabIndex={-1} className="max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-md w-full text-slate-100">
             <div className="p-5 border-b border-slate-800">
               <h3 className="font-bold text-white text-base">Reject AI Recommendation</h3>
               <p className="text-xs text-slate-400 mt-0.5">
@@ -435,19 +447,19 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
                 onChange={(e) => setRejectReason(e.target.value)}
                 placeholder="e.g. Contractor already indicated they don't do residential repiping..."
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-rose-500"
-              />
+               aria-label="Reject reason"/>
             </div>
 
             <div className="p-4 border-t border-slate-800 bg-slate-900 flex justify-end space-x-2">
               <button
                 onClick={() => setRejectingApproval(null)}
-                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold"
+                className="min-h-[44px] px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold"
               >
                 Cancel
               </button>
               <button
                 onClick={handleConfirmReject}
-                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold"
+                className="min-h-[44px] px-4 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold"
               >
                 Confirm Rejection
               </button>
@@ -459,13 +471,13 @@ export const ApprovalCenterView: React.FC<ApprovalCenterViewProps> = ({
       {/* Inspect Evidence Modal */}
       {inspectingApproval && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-xl w-full text-slate-100 overflow-hidden">
+          <div ref={inspectDialogRef} role="dialog" aria-modal="true" aria-label="Evidence and governance policies" tabIndex={-1} className="max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-xl w-full text-slate-100">
             <div className="p-5 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="font-bold text-white text-base">Evidence & Governance Policies</h3>
                 <p className="text-xs text-slate-400">{inspectingApproval.title}</p>
               </div>
-              <button onClick={() => setInspectingApproval(null)} className="p-1 rounded-lg text-slate-400 hover:text-white">
+              <button onClick={() => setInspectingApproval(null)} className="mca-touch flex items-center justify-center rounded-lg text-slate-400 hover:text-white" aria-label="Close dialog">
                 ✕
               </button>
             </div>

@@ -36,11 +36,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 function useAction() {
@@ -134,7 +134,7 @@ export function AiSmsPanel() {
           otherwise it parks for approval. Queued is not sent; dispatch re-checks gates.
         </p>
         <div className="flex flex-wrap gap-2">
-          <select className={inputCls} value={mode} onChange={(e) => setMode(e.target.value)}>
+          <select className={inputCls} value={mode} onChange={(e) => setMode(e.target.value)} aria-label="Mode">
             {['off', 'suggest', 'approve', 'auto'].map((m) => (
               <option key={m} value={m}>{m}</option>
             ))}
@@ -142,22 +142,22 @@ export function AiSmsPanel() {
           <label className="text-sm text-slate-400">
             Auto threshold %
             <input className={`${inputCls} ml-1 w-20`} value={threshold}
-              onChange={(e) => setThreshold(e.target.value)} />
+              onChange={(e) => setThreshold(e.target.value)}  aria-label="Threshold"/>
           </label>
           <label className="text-sm text-slate-400">
             QA sample %
             <input className={`${inputCls} ml-1 w-20`} value={qaRate}
-              onChange={(e) => setQaRate(e.target.value)} />
+              onChange={(e) => setQaRate(e.target.value)}  aria-label="Qa rate"/>
           </label>
           <input className={inputCls} placeholder="AI disclosure text (required)"
-            value={disclosure} onChange={(e) => setDisclosure(e.target.value)} />
+            value={disclosure} onChange={(e) => setDisclosure(e.target.value)}  aria-label="AI disclosure text (required)"/>
         </div>
         <textarea className={`${inputCls} w-full`} rows={2}
           placeholder="System prompt (optional)"
-          value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+          value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)}  aria-label="System prompt (optional)"/>
         <textarea className={`${inputCls} w-full font-mono text-xs`} rows={3}
           placeholder='Knowledge refs JSON: [{"id":"pricing","title":"Pricing page","url":"https://…"}]'
-          value={knowledgeRefs} onChange={(e) => setKnowledgeRefs(e.target.value)} />
+          value={knowledgeRefs} onChange={(e) => setKnowledgeRefs(e.target.value)}  aria-label="Knowledge refs JSON: [{&quot;id&quot;:&quot;pricing&quot;,&quot;title&quot;:&quot;Pricing page&quot;,&quot;url&quot;:&quot;https://&quot;}]"/>
         <button className={primaryCls} onClick={async () => {
           let refs: any;
           try { refs = JSON.parse(knowledgeRefs || '[]'); } catch {
@@ -182,9 +182,9 @@ export function AiSmsPanel() {
         <h2 className="font-medium text-slate-100">Generate draft</h2>
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Lead ID" value={leadId}
-            onChange={(e) => setLeadId(e.target.value)} />
+            onChange={(e) => setLeadId(e.target.value)}  aria-label="Lead ID"/>
           <input className={`${inputCls} flex-1`} placeholder="Latest inbound text (optional)"
-            value={inboundText} onChange={(e) => setInboundText(e.target.value)} />
+            value={inboundText} onChange={(e) => setInboundText(e.target.value)}  aria-label="Latest inbound text (optional)"/>
           <button className={btnCls} onClick={async () => {
             const result = await act(async () => post('/api/automation/ai-sms/drafts', {
               leadId: Number(leadId), inboundText: inboundText || undefined,
@@ -251,7 +251,7 @@ export function AiSmsPanel() {
               <>
                 <input className={`${inputCls} w-16`} placeholder="1-5"
                   value={qaScores[q.id] || ''}
-                  onChange={(e) => setQaScores({ ...qaScores, [q.id]: e.target.value })} />
+                  onChange={(e) => setQaScores({ ...qaScores, [q.id]: e.target.value })}  aria-label="1-5"/>
                 <button className={btnCls} onClick={async () => {
                   await act(async () => {
                     await post(`/api/automation/ai-sms/qa/${q.id}/review`, {
@@ -343,9 +343,9 @@ export function SequencesInboxPanel() {
         ))}
         <div className="space-y-2 border-t border-slate-800 pt-3">
           <input className={inputCls} placeholder="Sequence name" value={name}
-            onChange={(e) => setName(e.target.value)} />
+            onChange={(e) => setName(e.target.value)}  aria-label="Sequence name"/>
           <textarea className={`${inputCls} w-full font-mono text-xs`} rows={4}
-            value={stepsJson} onChange={(e) => setStepsJson(e.target.value)} />
+            value={stepsJson} onChange={(e) => setStepsJson(e.target.value)}  aria-label="Steps json"/>
           <label className="flex items-center gap-2 text-sm text-slate-300">
             <input type="checkbox" checked={exitOnReply}
               onChange={(e) => setExitOnReply(e.target.checked)} />
@@ -365,11 +365,11 @@ export function SequencesInboxPanel() {
         </div>
         <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
           <input className={inputCls} placeholder="Sequence ID" value={enrolSequenceId}
-            onChange={(e) => setEnrolSequenceId(e.target.value)} />
+            onChange={(e) => setEnrolSequenceId(e.target.value)}  aria-label="Sequence ID"/>
           <input className={inputCls} placeholder="Lead IDs (comma separated)"
-            value={enrolLeadIds} onChange={(e) => setEnrolLeadIds(e.target.value)} />
+            value={enrolLeadIds} onChange={(e) => setEnrolLeadIds(e.target.value)}  aria-label="Lead IDs (comma separated)"/>
           <input className={inputCls} placeholder="or Segment ID" value={enrolSegmentId}
-            onChange={(e) => setEnrolSegmentId(e.target.value)} />
+            onChange={(e) => setEnrolSegmentId(e.target.value)}  aria-label="or Segment ID"/>
           <button className={btnCls} onClick={async () => {
             const result = await act(async () => post(
               `/api/automation/sequences/${enrolSequenceId}/enrol`,
@@ -422,7 +422,7 @@ export function SequencesInboxPanel() {
         </p>
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Open thread by Lead ID"
-            value={threadLeadId} onChange={(e) => setThreadLeadId(e.target.value)} />
+            value={threadLeadId} onChange={(e) => setThreadLeadId(e.target.value)}  aria-label="Open thread by Lead ID"/>
           <button className={btnCls}
             onClick={() => openThread(`/api/automation/inbox/lead/${threadLeadId}`)}>
             Open / sync thread
@@ -466,7 +466,7 @@ export function SequencesInboxPanel() {
                 }, 'Marked read.');
               }}>Mark read</button>
               <input className={inputCls} placeholder="Assign user ID (blank = unassign)"
-                value={assignUserId} onChange={(e) => setAssignUserId(e.target.value)} />
+                value={assignUserId} onChange={(e) => setAssignUserId(e.target.value)}  aria-label="Assign user ID (blank = unassign)"/>
               <button className={btnCls} onClick={async () => {
                 await act(async () => {
                   await patch(`/api/automation/inbox/${thread.conversation.id}/assign`, {
@@ -479,20 +479,20 @@ export function SequencesInboxPanel() {
             </div>
             <div className="flex flex-wrap gap-2">
               <select className={inputCls} value={replyChannel}
-                onChange={(e) => setReplyChannel(e.target.value)}>
+                onChange={(e) => setReplyChannel(e.target.value)} aria-label="Reply channel">
                 <option value="sms">SMS reply</option>
                 <option value="email">Email reply</option>
               </select>
               {replyChannel === 'email' && (
                 <>
                   <input className={inputCls} placeholder="From (verified domain)"
-                    value={replyFrom} onChange={(e) => setReplyFrom(e.target.value)} />
+                    value={replyFrom} onChange={(e) => setReplyFrom(e.target.value)}  aria-label="From (verified domain)"/>
                   <input className={inputCls} placeholder="Subject"
-                    value={replySubject} onChange={(e) => setReplySubject(e.target.value)} />
+                    value={replySubject} onChange={(e) => setReplySubject(e.target.value)}  aria-label="Subject"/>
                 </>
               )}
               <input className={`${inputCls} flex-1`} placeholder="Reply text"
-                value={replyText} onChange={(e) => setReplyText(e.target.value)} />
+                value={replyText} onChange={(e) => setReplyText(e.target.value)}  aria-label="Reply text"/>
               <button className={primaryCls} onClick={async () => {
                 const result = await act(async () => post(
                   `/api/automation/inbox/${thread.conversation.id}/reply`, {
@@ -607,9 +607,9 @@ export function WorkflowsPanel() {
         ))}
         <div className="space-y-2 border-t border-slate-800 pt-3">
           <input className={inputCls} placeholder="Workflow name" value={name}
-            onChange={(e) => setName(e.target.value)} />
+            onChange={(e) => setName(e.target.value)}  aria-label="Workflow name"/>
           <textarea className={`${inputCls} w-full font-mono text-xs`} rows={10}
-            value={definitionJson} onChange={(e) => setDefinitionJson(e.target.value)} />
+            value={definitionJson} onChange={(e) => setDefinitionJson(e.target.value)}  aria-label="Definition json"/>
           <button className={primaryCls} onClick={async () => {
             const definition = await parseDefinition();
             if (!definition) return;
@@ -630,13 +630,13 @@ export function WorkflowsPanel() {
         </p>
         <div className="flex flex-wrap gap-2">
           <select className={inputCls} value={triggerType}
-            onChange={(e) => setTriggerType(e.target.value)}>
+            onChange={(e) => setTriggerType(e.target.value)} aria-label="Trigger type">
             {(data?.triggerTypes || ['lead_created']).map((t: string) => (
               <option key={t} value={t}>{t}</option>
             ))}
           </select>
           <input className={inputCls} placeholder="Lead ID" value={triggerLeadId}
-            onChange={(e) => setTriggerLeadId(e.target.value)} />
+            onChange={(e) => setTriggerLeadId(e.target.value)}  aria-label="Lead ID"/>
           <label className="flex items-center gap-2 text-sm text-slate-300">
             <input type="checkbox" checked={dryRun}
               onChange={(e) => setDryRun(e.target.checked)} />

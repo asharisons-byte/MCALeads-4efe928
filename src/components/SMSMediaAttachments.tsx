@@ -174,7 +174,7 @@ const SingleMediaAttachment: React.FC<{
             onClick={(e) => void handleOpenOrDownload(e)}
             className="text-sky-300 hover:text-white shrink-0 inline-flex items-center gap-1"
             title="Download image"
-          >
+           aria-label="Download image">
             <Download className="w-3 h-3" />
           </button>
         </div>
@@ -199,7 +199,7 @@ const SingleMediaAttachment: React.FC<{
             type="button"
             onClick={(e) => void handleOpenOrDownload(e)}
             className="text-sky-300 hover:text-white shrink-0 inline-flex items-center gap-1"
-          >
+           aria-label="Download">
             <Download className="w-3 h-3" />
           </button>
         </div>
@@ -223,7 +223,7 @@ const SingleMediaAttachment: React.FC<{
             type="button"
             onClick={(e) => void handleOpenOrDownload(e)}
             className="text-sky-300 hover:text-white shrink-0 inline-flex items-center gap-1"
-          >
+           aria-label="Download">
             <Download className="w-3 h-3" />
           </button>
         </div>

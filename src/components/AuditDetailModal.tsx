@@ -152,13 +152,13 @@ export const AuditDetailModal: React.FC<AuditDetailModalProps> = ({
             <button
               onClick={handlePrint}
               className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-mca-hover rounded-lg transition-colors title='Print Audit'"
-            >
+             aria-label='Print Audit'>
               <Printer className="w-4 h-4" />
             </button>
             <button
               onClick={onClose}
               className="p-1.5 text-slate-500 hover:text-slate-200 hover:bg-mca-hover rounded-lg transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -189,7 +189,7 @@ export const AuditDetailModal: React.FC<AuditDetailModalProps> = ({
                   disabled
                   placeholder="prospect@business.com"
                   className="w-full px-3.5 py-2 text-sm bg-mca-void/40 border border-white/10 rounded-lg text-slate-200"
-                />
+                 aria-label="prospect@business.com"/>
               </div>
 
               <div>
@@ -201,7 +201,7 @@ export const AuditDetailModal: React.FC<AuditDetailModalProps> = ({
                   value={emailSubject}
                   onChange={(e) => setEmailSubject(e.target.value)}
                   className="w-full px-3.5 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                />
+                 aria-label="Email subject"/>
               </div>
 
               <div>
@@ -213,7 +213,7 @@ export const AuditDetailModal: React.FC<AuditDetailModalProps> = ({
                   value={emailBody}
                   onChange={(e) => setEmailBody(e.target.value)}
                   className="w-full px-3.5 py-2.5 text-sm bg-mca-card border border-white/15 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-sans"
-                />
+                 aria-label="Email body"/>
               </div>
 
               <div className="flex items-center justify-between pt-2">

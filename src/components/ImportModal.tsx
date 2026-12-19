@@ -417,7 +417,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -655,7 +655,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                         }}
                         placeholder="https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"
                         className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
-                      />
+                       aria-label="https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"/>
                       <button
                         type="button"
                         disabled={!googleSheetUrl.trim() || isProcessing}
@@ -716,7 +716,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     placeholder={`licenseNumber,businessName,city,state,zip,phone,gmbRating,gmbReviews,gmbCategory,gmbMapsUrl\n12345,Apex Plumbing,Portland,OR,97201,503-555-0100,4.8,42,Plumber,https://maps.google.com/...`}
                     rows={8}
                     className="w-full rounded-xl bg-slate-950 border border-slate-800 p-3.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500 placeholder:text-slate-600 resize-none"
-                  />
+                   aria-label="Pasted content"/>
                   <div className="flex items-center justify-between">
                     <button
                       type="button"
@@ -899,7 +899,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                               value={m.mappedField}
                               onChange={(e) => handleMappingChange(m.rawColumn, e.target.value)}
                               className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white"
-                            >
+                             aria-label="Mapped field">
                               <option value="ignore">Not Mapped / Do Not Import</option>
                               <option value="business_name">Business Name</option>
                               <option value="contact_name">Contact Name</option>

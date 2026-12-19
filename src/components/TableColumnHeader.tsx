@@ -95,7 +95,11 @@ export const TableColumnHeader: React.FC<TableColumnHeaderProps> = ({
               ? 'bg-slate-700 text-white'
               : 'text-slate-500 hover:text-slate-200 hover:bg-slate-800/80 opacity-60 group-hover:opacity-100'
           }`}
-        >
+         aria-label={
+            columnKey === 'business'
+              ? `Search & Filter Business / All Fields${isActive ? ' (Active)' : ''}`
+              : `Filter by ${title}${isActive ? ' (Active)' : ''}`
+          }>
           {columnKey === 'business' ? (
             <Search className="w-3 h-3" />
           ) : (

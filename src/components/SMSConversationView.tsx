@@ -14,6 +14,8 @@ import {
 } from '../services/messagingService';
 import { generateSMSReply } from '../services/geminiService';
 import { SMSHistoryModal } from './SMSHistoryModal';
+import { QueueStatusChip } from './a11y';
+import { describeQueueStatus } from '../lib/queueStatus.js';
 import { SMSMediaAttachments } from './SMSMediaAttachments';
 import { formatMmsPreviewText } from '../utils/smsMedia';
 import {
@@ -403,7 +405,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
   };
 
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col h-[560px]">
+    <section aria-label="SMS conversation" className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col h-[72dvh] sm:h-[560px]">
       {/* Thread Header */}
       <div className="p-3.5 border-b border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -445,7 +447,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
             id="open-sms-history-btn"
             type="button"
             onClick={() => setShowHistoryModal(true)}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors border border-slate-700/80"
+            className="min-h-[44px] sm:min-h-0 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors border border-slate-700/80"
             title="View full chronological SMS history for this lead"
           >
             <History className="w-3.5 h-3.5 text-sky-400" />
@@ -461,7 +463,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
           <button
             id="toggle-simulate-reply-btn"
             onClick={() => setShowSimulateDrawer(!showSimulateDrawer)}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1.5 transition-colors border border-slate-700/60"
+            className="min-h-[44px] sm:min-h-0 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1.5 transition-colors border border-slate-700/60"
             title="Simulate an inbound reply from the prospect for testing"
           >
             <FlaskConical className="w-3.5 h-3.5 text-amber-400" />
@@ -472,7 +474,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
             id="open-sms-composer-from-thread"
             onClick={() => onOpenComposer()}
             disabled={!eligibility.canSend}
-            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+            className="min-h-[44px] sm:min-h-0 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Compose SMS</span>
@@ -541,7 +543,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 if (e.key === 'Enter') handleSimulateReply();
               }}
               className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
-            />
+             aria-label="Or type a custom prospect reply"/>
             <button
               onClick={() => handleSimulateReply()}
               disabled={!simText.trim() || isSimulating}
@@ -554,9 +556,9 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       )}
 
       {/* Messages List Area */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div role="log" aria-label="Messages" aria-live="polite" className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-4">
         {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500">
+          <div role="status" className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
             <div className="w-12 h-12 rounded-full bg-slate-800/80 flex items-center justify-center mb-3">
               <MessageSquare className="w-6 h-6 text-slate-400" />
             </div>
@@ -609,7 +611,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
 
                 {/* Bubble */}
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-md ${
+                  className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-4 py-2.5 text-sm sm:text-xs leading-relaxed shadow-md ${
                     isOutbound
                       ? isSmsFailureStatus(msg.status)
                         ? 'bg-rose-950/70 border border-rose-500/50 text-rose-100 rounded-tr-none'
@@ -653,16 +655,19 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                               {msg.error_code ? ` (${msg.error_code})` : ''}
                             </span>
                           </>
-                        ) : String(msg.status || '').toUpperCase() === 'DELIVERED' ? (
+                        ) : describeQueueStatus(msg.status).claimsSent ? (
                           <>
-                            <CheckCheck className="w-3 h-3 text-sky-200" />
-                            <span>Delivered</span>
+                            {String(msg.status || '').toUpperCase() === 'DELIVERED' ? (
+                              <CheckCheck className="w-3 h-3 text-sky-200" aria-hidden="true" />
+                            ) : (
+                              <Check className="w-3 h-3 text-sky-200" aria-hidden="true" />
+                            )}
+                            <span>{describeQueueStatus(msg.status).label}</span>
                           </>
                         ) : (
-                          <>
-                            <Check className="w-3 h-3 text-sky-200" />
-                            <span>Sent</span>
-                          </>
+                          /* MCA-056: queued / processing / unknown is
+                             labelled honestly, never as "Sent". */
+                          <QueueStatusChip status={msg.status} />
                         )}
                       </span>
                     )}
@@ -779,7 +784,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 setAiReplyLoading(false);
               }}
               className="text-slate-500 hover:text-white text-xs"
-            >
+             aria-label="Close">
               ✕
             </button>
           </div>
@@ -813,7 +818,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                 value={aiReplyContent}
                 onChange={(e) => setAiReplyContent(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-purple-500 resize-none leading-relaxed"
-              />
+               aria-label="Ai reply content"/>
               <div className="flex items-center justify-between gap-2">
                 <span
                   className={`text-[11px] font-mono ${
@@ -864,9 +869,9 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
       )}
 
       {/* Bottom Composer Bar */}
-      <div className="p-3 border-t border-slate-800 bg-slate-950/70 space-y-2">
+      <div className="mca-safe-bottom sticky bottom-0 p-3 border-t border-slate-800 bg-slate-950/95 space-y-2">
         {sendError && (
-          <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 text-[11px] flex items-center justify-between gap-2">
+          <div role="alert" className="px-2.5 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 text-[11px] flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               <span>{sendError}</span>
@@ -875,7 +880,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
               type="button"
               onClick={() => setSendError(null)}
               className="text-rose-300/80 hover:text-white text-xs"
-            >
+             aria-label="Close">
               ✕
             </button>
           </div>
@@ -893,12 +898,14 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
                   handleSendInline();
                 }
               }}
-              className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 transition-colors"
-            />
+              className="min-h-[44px] flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-sky-500 transition-colors"
+             aria-label="Type an SMS response"/>
             <button
+              type="button"
               onClick={handleSendInline}
               disabled={!replyInput.trim() || isSending}
-              className="p-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              aria-label={isSending ? 'Sending message' : 'Send message'}
+              className="mca-touch flex items-center justify-center rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:pointer-events-none"
             >
               {isSending ? (
                 <RefreshCw className="w-4 h-4 animate-spin" />
@@ -908,7 +915,7 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
             </button>
           </div>
         ) : (
-          <div className="p-2 bg-rose-950/30 border border-rose-500/30 rounded-lg text-rose-300 text-xs flex items-center gap-2">
+          <div role="status" className="p-2 bg-rose-950/30 border border-rose-500/30 rounded-lg text-rose-300 text-xs flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
             <span>{eligibility.reason}</span>
           </div>
@@ -921,6 +928,6 @@ export const SMSConversationView: React.FC<SMSConversationViewProps> = ({
         isOpen={showHistoryModal}
         onClose={() => setShowHistoryModal(false)}
       />
-    </div>
+    </section>
   );
 };

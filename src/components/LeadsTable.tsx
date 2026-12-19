@@ -623,7 +623,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               setCurrentPage(1);
             }}
             className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
-          >
+           aria-label="Page size">
             <option value={25}>25</option>
             <option value={50}>50</option>
             <option value={100}>100 (Default)</option>
@@ -637,9 +637,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           onClick={() => {
             setCurrentPage(Math.max(1, currentPage - 1));
           }}
-          className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+          className="mca-touch flex items-center justify-center rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
           title="Previous Page"
-        >
+         aria-label="Previous Page">
           <ChevronLeft className="w-4 h-4" />
         </button>
         <span className="font-mono text-[var(--on-surface-variant)]">
@@ -650,9 +650,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           onClick={() => {
             setCurrentPage(Math.min(totalPages, currentPage + 1));
           }}
-          className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+          className="mca-touch flex items-center justify-center rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
           title="Next Page"
-        >
+         aria-label="Next Page">
           <ChevronRight className="w-4 h-4" />
         </button>
       </div>
@@ -697,30 +697,30 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             <button
               onClick={() => setShowColumnConverter(true)}
               title="Column Converter"
-              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
-            >
+              className="mca-touch flex items-center justify-center text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+             aria-label="Column Converter">
               <Table className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => onOpenImport?.('upload')}
               title="Import Leads"
-              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
-            >
+              className="mca-touch flex items-center justify-center text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+             aria-label="Import Leads">
               <Upload className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => handleExport('xlsx')}
               title="Export XLSX"
-              className="p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
-            >
+              className="mca-touch flex items-center justify-center text-slate-400 hover:text-white rounded-md hover:bg-slate-800"
+             aria-label="Export XLSX">
               <Download className="w-3.5 h-3.5" />
             </button>
             <button
               id="leads-duplicate-cleanup-btn"
               onClick={() => setShowDuplicateCleanup(true)}
               title="Duplicate Audit & Cleanup"
-              className="p-1.5 text-slate-400 hover:text-amber-300 rounded-md hover:bg-slate-800"
-            >
+              className="mca-touch flex items-center justify-center text-slate-400 hover:text-amber-300 rounded-md hover:bg-slate-800"
+             aria-label="Duplicate Audit & Cleanup">
               <Layers className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -1065,6 +1065,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                         <td className="p-2.5 text-center">
                           <input
                             type="checkbox"
+                            aria-label={`Select lead ${lead.business_name}`}
                             checked={isSelected}
                             onChange={(e) => {
                               e.stopPropagation();
@@ -1077,12 +1078,14 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                           {lead.id || lead.lead_id}
                         </td>
                         <td className="p-2.5 min-w-[170px]">
-                          <div
+                          <button
+                            type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               onSelectLead(lead);
                             }}
-                            className={`cursor-pointer group-hover:text-[var(--secondary)] flex items-center gap-1.5 ${
+                            aria-label={`Open lead ${lead.business_name}`}
+                            className={`min-h-[44px] text-left group-hover:text-[var(--secondary)] flex items-center gap-1.5 ${
                               hasUnreadSms ? 'font-extrabold text-white' : 'font-bold text-slate-100'
                             }`}
                           >
@@ -1104,18 +1107,20 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                             {lead.is_hot_target && (
                               <Flame className="w-3.5 h-3.5 text-amber-400 fill-amber-400 flex-shrink-0" />
                             )}
-                          </div>
+                          </button>
                           {hasUnreadSms && unreadInfo?.latestMessage && (
-                            <div
+                            <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSelectLead(lead);
                               }}
                               title={unreadInfo.latestMessage}
-                              className="cursor-pointer mt-0.5 truncate max-w-[190px] text-[10px] text-sky-300/85 font-normal"
+                              aria-label={`Open lead ${lead.business_name}, latest message: ${unreadInfo.latestMessage}`}
+                              className="block min-h-[44px] text-left mt-0.5 truncate max-w-[190px] text-[11px] text-sky-300 font-normal"
                             >
                               "{unreadInfo.latestMessage}"
-                            </div>
+                            </button>
                           )}
                         </td>
                         <td className="p-2.5 text-[var(--on-surface-variant)] whitespace-nowrap">
@@ -1319,7 +1324,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                               }}
                               className="text-rose-400 hover:text-rose-300 cursor-pointer"
                               title="Delete Lead"
-                            >
+                             aria-label="Delete Lead">
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -1415,7 +1420,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                   setCurrentPage(1);
                 }}
                 className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded px-2 py-0.5 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
-              >
+               aria-label="Page size">
                 <option value={25}>25</option>
                 <option value={50}>50</option>
                 <option value={100}>100 (Default)</option>
@@ -1429,9 +1434,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               onClick={() => {
                 setCurrentPage(Math.max(1, currentPage - 1));
               }}
-              className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              className="mca-touch flex items-center justify-center rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
               title="Previous Page"
-            >
+             aria-label="Previous Page">
               <ChevronLeft className="w-4 h-4" />
             </button>
             <span className="font-mono text-[var(--on-surface-variant)]">
@@ -1442,9 +1447,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               onClick={() => {
                 setCurrentPage(Math.min(totalPages, currentPage + 1));
               }}
-              className="p-1 rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+              className="mca-touch flex items-center justify-center rounded bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
               title="Next Page"
-            >
+             aria-label="Next Page">
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
@@ -1483,7 +1488,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               <button
                 onClick={() => setShowBulkReassignModal(false)}
                 className="text-[var(--outline)] hover:text-white"
-              >
+               aria-label="Close">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1499,7 +1504,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                   value={selectedMemberId}
                   onChange={(e) => setSelectedMemberId(e.target.value)}
                   className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)] focus:outline-none focus:border-indigo-500"
-                >
+                 aria-label="Selected member id">
                   <option value="">— Select a team member —</option>
                   {teamMembers.map((m) => (
                     <option key={m.id} value={String(m.id)}>
@@ -1583,7 +1588,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 disabled={isBulkUpdating}
                 onClick={() => setShowBulkStageModal(false)}
                 className="text-[var(--outline)] hover:text-white disabled:opacity-50"
-              >
+               aria-label="Close">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1599,7 +1604,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 }
               }}
               className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)]"
-            >
+             aria-label="Bulk stage target">
               <option value="New Lead">New Lead</option>
               <option value="Contacted">Contacted</option>
               <option value="Audit Sent">Audit Sent</option>

@@ -36,11 +36,11 @@ const post = (path: string, payload: any) =>
   api(path, { method: 'POST', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 function useAction() {
@@ -293,7 +293,7 @@ export function CampaignsPanel({ segments }: { segments: any[] }) {
           </div>
         ))}
         <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-          <select className={inputCls} value={assignSenderId} onChange={(e) => setAssignSenderId(e.target.value)}>
+          <select className={inputCls} value={assignSenderId} onChange={(e) => setAssignSenderId(e.target.value)} aria-label="Assign sender id">
             <option value="">Choose verified sender…</option>
             {senders.map((s) => (
               <option key={s.id} value={s.id} disabled={!s.assignableSms}>
@@ -326,24 +326,24 @@ export function CampaignsPanel({ segments }: { segments: any[] }) {
           Placeholders: {'{{business_name}} {{contact_name}} {{city}} {{state}}'}.
         </p>
         <div className="flex flex-wrap gap-2">
-          <input className={inputCls} placeholder="Campaign name" value={name} onChange={(e) => setName(e.target.value)} />
-          <select className={inputCls} value={channel} onChange={(e) => setChannel(e.target.value)}>
+          <input className={inputCls} placeholder="Campaign name" value={name} onChange={(e) => setName(e.target.value)}  aria-label="Campaign name"/>
+          <select className={inputCls} value={channel} onChange={(e) => setChannel(e.target.value)} aria-label="Channel">
             <option value="sms">SMS</option>
             <option value="email">Email</option>
           </select>
-          <select className={inputCls} value={segmentId} onChange={(e) => setSegmentId(e.target.value)}>
+          <select className={inputCls} value={segmentId} onChange={(e) => setSegmentId(e.target.value)} aria-label="Segment id">
             <option value="">Audience: lead ids below</option>
             {segments.map((s) => (
               <option key={s.id} value={s.id}>Segment: {s.name} ({s.count ?? '—'})</option>
             ))}
           </select>
-          <input className={inputCls} placeholder="Lead ids, comma separated" value={leadIds} onChange={(e) => setLeadIds(e.target.value)} />
-          <input className={inputCls} type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} />
+          <input className={inputCls} placeholder="Lead ids, comma separated" value={leadIds} onChange={(e) => setLeadIds(e.target.value)}  aria-label="Lead ids, comma separated"/>
+          <input className={inputCls} type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)}  aria-label="Scheduled at"/>
         </div>
         {channel === 'email' && (
           <div className="flex flex-wrap gap-2">
-            <input className={inputCls} placeholder="From email (verified domain)" value={fromEmail} onChange={(e) => setFromEmail(e.target.value)} />
-            <input className={inputCls} placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
+            <input className={inputCls} placeholder="From email (verified domain)" value={fromEmail} onChange={(e) => setFromEmail(e.target.value)}  aria-label="From email (verified domain)"/>
+            <input className={inputCls} placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)}  aria-label="Subject"/>
           </div>
         )}
         <textarea
@@ -352,7 +352,7 @@ export function CampaignsPanel({ segments }: { segments: any[] }) {
           placeholder="Message template"
           value={template}
           onChange={(e) => setTemplate(e.target.value)}
-        />
+         aria-label="Message template"/>
         <button className={primaryCls} disabled={!name.trim() || !template.trim()} onClick={() => act(async () => {
           const created = await post('/api/campaigns', {
             name,
@@ -505,10 +505,10 @@ export function EmailPanel() {
           </div>
         )}
         <div className="flex flex-wrap gap-2">
-          <input className={inputCls} placeholder="To email" value={toEmail} onChange={(e) => setToEmail(e.target.value)} />
-          <input className={inputCls} placeholder="From email (verified domain)" value={fromEmail} onChange={(e) => setFromEmail(e.target.value)} />
-          <input className={inputCls} placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
-          <select className={inputCls} value={kind} onChange={(e) => setKind(e.target.value)}>
+          <input className={inputCls} placeholder="To email" value={toEmail} onChange={(e) => setToEmail(e.target.value)}  aria-label="To email"/>
+          <input className={inputCls} placeholder="From email (verified domain)" value={fromEmail} onChange={(e) => setFromEmail(e.target.value)}  aria-label="From email (verified domain)"/>
+          <input className={inputCls} placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)}  aria-label="Subject"/>
+          <select className={inputCls} value={kind} onChange={(e) => setKind(e.target.value)} aria-label="Kind">
             <option value="marketing">Marketing (consent required)</option>
             <option value="transactional">Transactional</option>
           </select>
@@ -519,7 +519,7 @@ export function EmailPanel() {
           placeholder="Email body (unsubscribe footer is added automatically for marketing)"
           value={bodyText}
           onChange={(e) => setBodyText(e.target.value)}
-        />
+         aria-label="Email body (unsubscribe footer is added automatically for marketing)"/>
         <button className={primaryCls} disabled={!toEmail || !fromEmail || !subject || !bodyText}
           onClick={() => act(async () => {
             const r = await post('/api/email/send', {
@@ -547,8 +547,8 @@ export function EmailPanel() {
           active suppression. Unsubscribes suppress automatically.
         </p>
         <div className="flex flex-wrap gap-2">
-          <input className={inputCls} placeholder="Email" value={consentEmail} onChange={(e) => setConsentEmail(e.target.value)} />
-          <input className={inputCls} placeholder="Consent source (e.g. website form 2026-12-01)" value={consentSource} onChange={(e) => setConsentSource(e.target.value)} />
+          <input className={inputCls} placeholder="Email" value={consentEmail} onChange={(e) => setConsentEmail(e.target.value)}  aria-label="Email"/>
+          <input className={inputCls} placeholder="Consent source (e.g. website form 2026-12-01)" value={consentSource} onChange={(e) => setConsentSource(e.target.value)}  aria-label="Consent source (e.g. website form 2026-12-01)"/>
           <button className={btnCls} disabled={!consentEmail || !consentSource} onClick={() => act(async () => {
             await post('/api/email/consents', { email: consentEmail, source: consentSource, status: 'granted' });
             await load();

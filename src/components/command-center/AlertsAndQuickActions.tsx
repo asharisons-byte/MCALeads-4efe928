@@ -140,7 +140,7 @@ export const AlertsAndQuickActions: React.FC<AlertsAndQuickActionsProps> = ({
                     onClick={() => onDismissAlert(alert.id)}
                     className="text-slate-500 hover:text-slate-300 p-1 rounded transition-colors shrink-0"
                     title="Dismiss alert"
-                  >
+                   aria-label="Dismiss alert">
                     <X className="w-4 h-4" />
                   </button>
                 </div>

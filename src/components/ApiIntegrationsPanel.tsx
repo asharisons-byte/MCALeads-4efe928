@@ -30,11 +30,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 w-full';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400 w-full';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 const labelCls = 'text-xs font-semibold uppercase tracking-wide text-slate-400';
 
@@ -149,7 +149,7 @@ export function ApiIntegrationsPanel() {
         <div className={cardCls}>
           <div className={labelCls}>API keys</div>
           <input className={inputCls} placeholder="Key name (e.g. Zapier)" value={keyName}
-            onChange={(e) => setKeyName(e.target.value)} />
+            onChange={(e) => setKeyName(e.target.value)}  aria-label="Key name (e.g. Zapier)"/>
           {scopePicker(keyScopes, setKeyScopes)}
           <button className={primaryCls} disabled={!storeAvailable}
             onClick={async () => {
@@ -183,7 +183,7 @@ export function ApiIntegrationsPanel() {
         <div className={cardCls}>
           <div className={labelCls}>OAuth clients (client credentials)</div>
           <input className={inputCls} placeholder="Client name" value={clientName}
-            onChange={(e) => setClientName(e.target.value)} />
+            onChange={(e) => setClientName(e.target.value)}  aria-label="Client name"/>
           {scopePicker(clientScopes, setClientScopes)}
           <button className={primaryCls} disabled={!storeAvailable}
             onClick={async () => {
@@ -221,9 +221,9 @@ export function ApiIntegrationsPanel() {
         <div className={labelCls}>Webhook subscriptions (signed deliveries)</div>
         <div className="grid gap-2 md:grid-cols-2">
           <input className={inputCls} placeholder="Subscription name" value={hookName}
-            onChange={(e) => setHookName(e.target.value)} />
+            onChange={(e) => setHookName(e.target.value)}  aria-label="Subscription name"/>
           <input className={inputCls} placeholder="https://example.com/hooks/mca" value={hookUrl}
-            onChange={(e) => setHookUrl(e.target.value)} />
+            onChange={(e) => setHookUrl(e.target.value)}  aria-label="https://example.com/hooks/mca"/>
         </div>
         <div className="flex flex-wrap gap-2">
           {events.map((event) => (
@@ -321,9 +321,9 @@ export function ApiIntegrationsPanel() {
               Meeting-booked dispositions queue a calendar sync; unconfigured syncs are recorded, never faked.
             </p>
             <input className={inputCls} placeholder="Calendar ID (primary)" value={calendarId}
-              onChange={(e) => setCalendarId(e.target.value)} />
+              onChange={(e) => setCalendarId(e.target.value)}  aria-label="Calendar ID (primary)"/>
             <input className={inputCls} type="password" placeholder="Google refresh token (stored encrypted, never shown)"
-              value={refreshToken} onChange={(e) => setRefreshToken(e.target.value)} />
+              value={refreshToken} onChange={(e) => setRefreshToken(e.target.value)}  aria-label="Google refresh token (stored encrypted, never shown)"/>
             <button className={btnCls} disabled={!storeAvailable}
               onClick={async () => {
                 await act(
@@ -340,10 +340,10 @@ export function ApiIntegrationsPanel() {
           <div className="space-y-2">
             <div className={labelCls}>Generic CRM (webhook + CSV)</div>
             <input className={inputCls} placeholder="Outbound webhook URL (https)" value={crmUrl}
-              onChange={(e) => setCrmUrl(e.target.value)} />
+              onChange={(e) => setCrmUrl(e.target.value)}  aria-label="Outbound webhook URL (https)"/>
             <textarea className={inputCls} rows={2} value={crmMapping}
               onChange={(e) => setCrmMapping(e.target.value)}
-              placeholder='Field mapping JSON, e.g. {"company":"businessName","email_address":"email"}' />
+              placeholder='Field mapping JSON, e.g. {"company":"businessName","email_address":"email"}'  aria-label="Field mapping JSON, e.g. {&quot;company&quot;:&quot;businessName&quot;,&quot;email_address&quot;:&quot;email&quot;}"/>
             <div className="flex flex-wrap gap-2">
               <button className={btnCls} disabled={!storeAvailable}
                 onClick={async () => {
@@ -367,7 +367,7 @@ export function ApiIntegrationsPanel() {
             </div>
             <textarea className={inputCls} rows={3} value={csvText}
               onChange={(e) => setCsvText(e.target.value)}
-              placeholder="Paste CSV to import (field mapping applies; conflicts are last-write-wins and recorded)" />
+              placeholder="Paste CSV to import (field mapping applies; conflicts are last-write-wins and recorded)"  aria-label="Paste CSV to import (field mapping applies; conflicts are last-write-wins and recorded)"/>
             <button className={btnCls} disabled={!storeAvailable || !csvText.trim()}
               onClick={async () => {
                 const r = await act(

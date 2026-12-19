@@ -116,7 +116,7 @@ export const ExecutiveReportsView: React.FC<ExecutiveReportsViewProps> = ({
             disabled={isGenerating}
             className="p-2.5 rounded-xl bg-mca-hover hover:bg-slate-700 text-slate-200 text-xs transition-colors"
             title="Refresh Report"
-          >
+           aria-label="Refresh Report">
             <RefreshCw className={`w-4 h-4 ${isGenerating ? 'animate-spin' : ''}`} />
           </button>
 

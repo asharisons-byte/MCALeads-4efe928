@@ -218,14 +218,14 @@ export const CallIntelligenceDashboard: React.FC<CallIntelligenceDashboardProps>
                   value={objectionSearch}
                   onChange={(e) => setObjectionSearch(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
+                 aria-label="Search objections"/>
               </div>
 
               <select
                 value={selectedCategory}
                 onChange={(e) => setSelectedCategory(e.target.value)}
                 className="bg-slate-950 border border-slate-800 text-xs text-slate-300 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Selected category">
                 <option value="All">All Categories</option>
                 <option value="Timing">Timing</option>
                 <option value="Price">Price</option>

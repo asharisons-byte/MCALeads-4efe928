@@ -501,7 +501,7 @@ test('MCA-054 help search, categories and changelog are real and accurate', asyn
       assert.ok(all.body.total >= 12, `expected >=12 articles, got ${all.body.total}`);
       assert.ok(all.body.categories.includes('Calling & Sophia'));
       assert.ok(all.body.categories.includes('Client portal'));
-      assert.equal(all.body.changelog.length, 6);
+      assert.equal(all.body.changelog.length, 7);
       assert.match(JSON.stringify(all.body.changelog), /Sprint 6/);
 
       const sophia = await call(base, 'GET', '/api/help?q=sophia+sip+trunk', sdr());

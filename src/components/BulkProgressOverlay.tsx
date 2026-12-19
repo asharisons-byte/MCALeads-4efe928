@@ -125,7 +125,7 @@ export const BulkProgressOverlay: React.FC<BulkProgressOverlayProps> = ({
             onClick={() => setExpanded((e) => !e)}
             className="text-[var(--outline)] hover:text-[var(--on-surface)] p-1"
             title={expanded ? 'Collapse' : 'Expand'}
-          >
+           aria-label={expanded ? 'Collapse' : 'Expand'}>
             {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
           </button>
           {isComplete && (

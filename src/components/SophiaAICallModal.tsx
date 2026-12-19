@@ -884,7 +884,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
               }}
               className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
               title="Close Call Center"
-            >
+             aria-label="Close Call Center">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -1011,7 +1011,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                       value={editedObjective}
                       onChange={(e) => setEditedObjective(e.target.value)}
                       className="w-full h-20 p-2 text-xs bg-slate-950 border border-slate-700 rounded-lg text-white"
-                    />
+                     aria-label="Edited objective"/>
                   ) : (
                     <p className="text-xs text-slate-200 leading-relaxed font-medium">
                       {editedObjective || strategy.objective}
@@ -1041,7 +1041,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                         value={editedCta}
                         onChange={(e) => setEditedCta(e.target.value)}
                         className="w-full mt-1 p-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
-                      />
+                       aria-label="Edited cta"/>
                     ) : (
                       editedCta || strategy.call_to_action
                     )}
@@ -1180,7 +1180,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                     onClick={() => setIsAudioEnabled(!isAudioEnabled)}
                     className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
                     title={isAudioEnabled ? 'Mute AI speech synthesis' : 'Unmute AI speech'}
-                  >
+                   aria-label={isAudioEnabled ? 'Mute AI speech synthesis' : 'Unmute AI speech'}>
                     {isAudioEnabled ? (
                       <Volume2 className="w-4 h-4 text-purple-300" />
                     ) : (
@@ -1303,7 +1303,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                         disabled={isSophiaThinking || callStatus !== 'CONNECTED'}
                         placeholder="Type prospect reply or select quick response above..."
                         className="flex-1 p-2 text-xs bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"
-                      />
+                       aria-label="Type prospect reply or select quick response above"/>
                       <button
                         onClick={() => handleProspectUtterance(prospectInput)}
                         disabled={
@@ -1543,7 +1543,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
                               className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
                               onBlur={(e) => handleAttachLoom(e.target.value)}
                               onKeyDown={(e) => { if (e.key === 'Enter') handleAttachLoom((e.target as HTMLInputElement).value); }}
-                            />
+                             aria-label="Paste Loom URL here"/>
                             <span className="text-[10px] text-slate-500">Press enter to attach</span>
                           </div>
                         </>

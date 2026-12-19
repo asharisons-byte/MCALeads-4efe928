@@ -853,7 +853,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
                 value={leadsSearch}
                 onChange={(e) => { setLeadsSearch(e.target.value); setLeadsPage(0); setSelectedLeads([]); }}
                 style={{ marginLeft: 'auto', padding: '4px 10px', borderRadius: 6, border: '1px solid #444', background: '#1e293b', color: '#e2e8f0', fontSize: 12, width: 220 }}
-              />
+               aria-label="Search leads or owner"/>
               {leadsLoading && <CircularProgress size={18} />}
             </Box>
 

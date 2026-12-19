@@ -18,7 +18,7 @@ export const BulkTagModal: React.FC<BulkTagModalProps> = ({ isOpen, onClose, onC
       <div className="w-full max-w-sm bg-[var(--surface-container-lowest)] border border-[var(--hud-border-base)] rounded-lg p-6 shadow-2xl space-y-4">
         <div className="flex items-center justify-between border-b border-[var(--hud-border-base)] pb-3">
           <h3 className="text-sm font-bold text-white">Bulk Tag {selectedCount} Leads</h3>
-          <button onClick={onClose} className="text-[var(--outline)] hover:text-[var(--on-surface)]"><X className="w-4 h-4" /></button>
+          <button onClick={onClose} className="text-[var(--outline)] hover:text-[var(--on-surface)]" aria-label="Close"><X className="w-4 h-4" /></button>
         </div>
         
         <div className="space-y-2">
@@ -29,7 +29,7 @@ export const BulkTagModal: React.FC<BulkTagModalProps> = ({ isOpen, onClose, onC
             onChange={(e) => setTagName(e.target.value)}
             placeholder="e.g. VIP, Q4 Target"
             className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)] focus:outline-none focus:border-indigo-500"
-          />
+           aria-label="Tag name"/>
         </div>
 
         <div className="flex justify-end gap-2 pt-2">

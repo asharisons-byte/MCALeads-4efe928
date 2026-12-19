@@ -77,6 +77,20 @@ export const Header: React.FC<HeaderProps> = ({
   const wrapRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
+  // Escape closes any open header dropdown (MCA-055 keyboard parity)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setShowSearchDropdown(false);
+      setShowNotifications(false);
+      setShowSmsDropdown(false);
+      setIsStageOpen(false);
+      setIsLocationOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
   // Close dropdowns when clicking outside
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -236,13 +250,14 @@ export const Header: React.FC<HeaderProps> = ({
     <header
       id="mca-top-header"
       ref={wrapRef}
-      className="h-14 border-b border-mca-border bg-mca-surface/80 backdrop-blur px-6 flex items-center justify-between z-20 flex-shrink-0 sticky top-0"
+      className="min-h-14 border-b border-mca-border bg-mca-surface/80 backdrop-blur px-3 sm:px-6 py-2 sm:py-0 flex items-center justify-between gap-2 z-20 flex-shrink-0 sticky top-0"
       data-purpose="executive-header"
     >
       {/* Left: Omnibox Search + Filters */}
-      <div className="flex items-center gap-2">
-        <div className="w-96 relative">
-          <i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="relative w-full min-w-0 sm:w-96">
+          <i aria-hidden="true" className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+          <label htmlFor="global-search-input" className="sr-only">Search leads</label>
           <input
             id="global-search-input"
             type="text"
@@ -255,8 +270,8 @@ export const Header: React.FC<HeaderProps> = ({
               if (searchQuery.trim().length > 0) setShowSearchDropdown(true);
             }}
             placeholder="Search business, phone, email, niche, GMB... [Ctrl+K]"
-            className="w-full bg-mca-void/80 border border-mca-border rounded-lg pl-9 pr-14 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition"
-          />
+            aria-label="Search leads"
+            className="min-h-[44px] sm:min-h-0 w-full bg-mca-void/80 border border-mca-border rounded-lg pl-9 pr-14 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition"/>
           {searchQuery ? (
             <button
               onClick={() => {
@@ -291,9 +306,12 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
         
         {/* Filter Dropdowns */}
-        <div className="flex gap-2">
+        <div className="hidden gap-2 lg:flex">
           <div className="relative">
-            <button 
+            <button
+              type="button"
+              aria-expanded={isStageOpen}
+              aria-haspopup="true"
               onClick={() => { setIsStageOpen(!isStageOpen); setIsLocationOpen(false); }} 
               className="bg-mca-void/80 border border-mca-border rounded-lg px-3 py-1.5 text-[11px] min-w-[100px] text-left flex justify-between items-center text-slate-200"
             >
@@ -317,8 +335,11 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
           <div className="relative">
-            <button 
-              onClick={() => { setIsLocationOpen(!isLocationOpen); setIsStageOpen(false); }} 
+            <button
+              type="button"
+              aria-expanded={isLocationOpen}
+              aria-haspopup="true"
+              onClick={() => { setIsLocationOpen(!isLocationOpen); setIsStageOpen(false); }}
               className="bg-mca-void/80 border border-mca-border rounded-lg px-3 py-1.5 text-[11px] min-w-[100px] text-left flex justify-between items-center text-slate-200"
             >
               <span>Location ({filters.locations.length || 'All'})</span>
@@ -349,10 +370,11 @@ export const Header: React.FC<HeaderProps> = ({
         <button
           id="header-btn-sophia"
           onClick={onOpenSophia}
-          className="relative px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-purple-700 via-indigo-600 to-purple-600 hover:from-purple-600 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-2 shadow-neon-purple transition transform active:scale-95 border border-purple-400/40"
+          aria-label="Ask Sophia"
+          className="mca-touch relative px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-purple-700 via-indigo-600 to-purple-600 hover:from-purple-600 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-2 shadow-neon-purple transition transform active:scale-95 border border-purple-400/40"
         >
           <i className="fa-solid fa-wand-magic-sparkles text-cyan-300"></i>
-          <span>Ask Sophia</span>
+          <span className="hidden sm:inline">Ask Sophia</span>
           <span className="w-2 h-2 rounded-full bg-mca-neonGreen animate-ping"></span>
         </button>
 
@@ -367,8 +389,10 @@ export const Header: React.FC<HeaderProps> = ({
                   setShowNotifications(false);
                   setShowSmsDropdown((v) => !v);
                 }}
-                className="relative w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-blue-500/30 text-blue-400 hover:text-blue-300 flex items-center justify-center transition"
+                className="relative flex h-11 w-11 sm:h-8 sm:w-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-blue-500/30 text-blue-400 hover:text-blue-300 flex items-center justify-center transition"
                 aria-label={`${unreadSms.length} unread SMS messages`}
+                aria-expanded={showSmsDropdown}
+                aria-haspopup="true"
                 title={`${unreadSms.length} unread SMS message${unreadSms.length === 1 ? '' : 's'}`}
               >
                 <MessageSquare className="w-4 h-4 text-blue-400" />
@@ -387,7 +411,7 @@ export const Header: React.FC<HeaderProps> = ({
                       <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
                       <span className="text-xs font-semibold text-white">Unread SMS Messages</span>
                     </div>
-                    <span className="text-[11px] font-mono font-bold text-rose-400">
+                    <span role="status" className="text-[11px] font-mono font-bold text-rose-400">
                       {unreadSms.length} unread
                     </span>
                   </div>
@@ -454,8 +478,10 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 id="header-btn-notifications"
                 onClick={() => setShowNotifications((v) => !v)}
-                className="relative w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-slate-400 hover:text-white flex items-center justify-center transition"
+                className="relative flex h-11 w-11 sm:h-8 sm:w-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-slate-400 hover:text-white flex items-center justify-center transition"
                 aria-label="Notifications"
+                aria-expanded={showNotifications}
+                aria-haspopup="true"
               >
                 <i className="fa-regular fa-bell text-xs"></i>
                 {notificationsCount > 0 && (

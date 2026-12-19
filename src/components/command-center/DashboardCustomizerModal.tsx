@@ -81,7 +81,7 @@ export const DashboardCustomizerModal: React.FC<DashboardCustomizerModalProps> =
           <button
             onClick={onClose}
             className="p-1 rounded-lg text-slate-500 hover:text-slate-300 hover:bg-mca-hover transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -106,7 +106,7 @@ export const DashboardCustomizerModal: React.FC<DashboardCustomizerModalProps> =
                       : 'bg-mca-hover border-white/10 text-slate-500'
                   }`}
                   title={cfg.visible ? 'Hide widget' : 'Show widget'}
-                >
+                 aria-label={cfg.visible ? 'Hide widget' : 'Show widget'}>
                   {cfg.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
                 </button>
                 <div>
@@ -123,7 +123,7 @@ export const DashboardCustomizerModal: React.FC<DashboardCustomizerModalProps> =
                   onClick={() => moveItem(idx, 'up')}
                   className="p-1 rounded hover:bg-mca-hover text-slate-400 disabled:opacity-30"
                   title="Move up"
-                >
+                 aria-label="Move up">
                   <MoveUp className="w-4 h-4" />
                 </button>
                 <button
@@ -131,7 +131,7 @@ export const DashboardCustomizerModal: React.FC<DashboardCustomizerModalProps> =
                   onClick={() => moveItem(idx, 'down')}
                   className="p-1 rounded hover:bg-mca-hover text-slate-400 disabled:opacity-30"
                   title="Move down"
-                >
+                 aria-label="Move down">
                   <MoveDown className="w-4 h-4" />
                 </button>
               </div>

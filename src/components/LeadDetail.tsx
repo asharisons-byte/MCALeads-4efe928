@@ -446,12 +446,13 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
   };
 
   return (
-    <div id="mca-lead-profile" className="p-6 max-w-7xl mx-auto space-y-6">
+    <div id="mca-lead-profile" className="p-3 sm:p-6 max-w-7xl mx-auto space-y-4 sm:space-y-6">
       {/* Top Navigation & Fast Actions */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="sticky top-0 z-20 -mx-1 flex items-center justify-between gap-3 bg-mca-bg/95 px-1 py-2 backdrop-blur sm:static sm:bg-transparent sm:p-0">
         <button
+          type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--outline)] hover:text-[var(--on-surface)] transition-colors"
+          className="min-h-[44px] inline-flex items-center gap-2 text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Back to All Leads</span>
@@ -467,7 +468,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
             }}
             disabled={!resolvedNextLead || !onSelectNextLead}
             title={resolvedNextLead ? `Next: ${nextLeadDisplayName}` : 'No Next Lead'}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--secondary-container)] hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[var(--secondary-container)] text-xs font-semibold text-white transition-all shadow-sm max-w-full cursor-pointer"
+            className="min-h-[44px] flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--secondary-container)] hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[var(--secondary-container)] text-xs font-semibold text-white transition-all shadow-sm max-w-full cursor-pointer"
           >
             {resolvedNextLead ? (
               <>
@@ -487,7 +488,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
       </div>
 
       {/* Lead Profile Header Card */}
-      <div className="p-6 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--hud-border-base)] shadow-xl space-y-6">
+      <div className="p-4 sm:p-6 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--hud-border-base)] shadow-xl space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="space-y-2">
             <div className="flex items-center gap-3 flex-wrap">
@@ -525,8 +526,8 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 value={lead.pipeline_stage}
                 onChange={(e) => handleStageChange(e.target.value as PipelineStage)}
                 disabled={isUpdating}
-                className="mt-1 bg-[var(--surface-container)] border border-[var(--hud-border-bright)] text-xs font-bold text-white rounded-lg px-3 py-1.5 focus:border-indigo-500 disabled:opacity-50"
-              >
+                className="mt-1 min-h-[44px] bg-[var(--surface-container)] border border-[var(--hud-border-bright)] text-xs font-bold text-white rounded-lg px-3 py-1.5 focus:border-indigo-500 disabled:opacity-50"
+               aria-label="Pipeline stage">
                 <option value="New Lead">New Lead</option>
                 <option value="Contacted">Contacted</option>
                 <option value="Audit Sent">Audit Sent</option>
@@ -1024,7 +1025,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                         }}
                         className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
                         title="Edit Yelp URL"
-                      >
+                       aria-label="Edit Yelp URL">
                         <Edit2 className="w-3 h-3" />
                       </button>
                     </div>
@@ -1040,7 +1041,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                           }}
                           placeholder={YELP_URL_PLACEHOLDER}
                           className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-indigo-500"
-                        />
+                         aria-label="Yelp url draft"/>
                         <button
                           type="button"
                           disabled={isSavingYelpUrl}
@@ -1455,7 +1456,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                   value={newNoteType}
                   onChange={(e) => setNewNoteType(e.target.value as any)}
                   className="bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200 px-3 py-2"
-                >
+                 aria-label="New note type">
                   <option value="Note">General Note</option>
                   <option value="Call Log">Call Log</option>
                   <option value="Audit">Audit Note</option>
@@ -1470,8 +1471,8 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                 onChange={(e) => setNewNoteContent(e.target.value)}
                 placeholder="Log details of conversation, technical audit findings, or outreach progress..."
                 rows={3}
-                className="w-full bg-slate-800/80 border border-slate-700 rounded-xl p-3 text-xs text-white focus:outline-none focus:border-indigo-500 placeholder:text-slate-500"
-              />
+                className="w-full bg-slate-800/80 border border-slate-700 rounded-xl p-3 text-xs text-white focus:outline-none focus:border-indigo-500 placeholder:text-slate-400"
+               aria-label="Log details of conversation, technical audit findings, or outreach progress"/>
 
               <div className="flex justify-end">
                 <button
@@ -1510,7 +1511,7 @@ export const LeadDetail: React.FC<LeadDetailProps> = ({
                   <button
                     onClick={() => onDeleteNote(lead.lead_id, note.id)}
                     className="p-1.5 text-slate-500 hover:text-rose-400 transition-colors"
-                  >
+                   aria-label="Delete">
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>

@@ -282,7 +282,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
           <button
             onClick={onClose}
             className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-800 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -441,7 +441,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                     ? 'border-slate-700 text-white focus:border-blue-500'
                     : 'border-amber-500/40 text-amber-200 bg-amber-950/10 focus:border-amber-400'
                 }`}
-              />
+               aria-label="No verified email address available for this lead."/>
             </div>
 
             {/* SUBJECT FIELD WITH 3 OPTIONS SELECTOR */}
@@ -455,7 +455,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                       value={subject}
                       onChange={(e) => setSubject(e.target.value)}
                       className="bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-200 px-2 py-0.5 focus:outline-none focus:border-blue-500 cursor-pointer"
-                    >
+                     aria-label="Subject">
                       {subjectOptions.map((opt, i) => (
                         <option key={i} value={opt}>
                           Option {i + 1}: {opt.substring(0, 35)}...
@@ -471,7 +471,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                 onChange={(e) => setSubject(e.target.value)}
                 placeholder="Enter email subject line..."
                 className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white font-medium focus:outline-none focus:border-blue-500 transition-all"
-              />
+               aria-label="Enter email subject line"/>
             </div>
 
             {/* BODY FIELD */}
@@ -500,7 +500,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                   placeholder="Sophia will draft a personalized cold email grounded in actual lead data..."
                   rows={11}
                   className="w-full flex-1 bg-slate-950 border border-slate-700 rounded-xl p-3.5 text-sm text-slate-200 font-sans leading-relaxed focus:outline-none focus:border-blue-500 transition-all resize-none"
-                />
+                 aria-label="Sophia will draft a personalized cold email grounded in actual lead data"/>
 
                 {isLoading && (
                   <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-xs rounded-xl flex flex-col items-center justify-center gap-3">
@@ -629,7 +629,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                   handleGenerate(newType, selectedTone, personalizationLevel);
                 }}
                 className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Email type">
                 {EMAIL_TYPE_OPTIONS.map((t) => (
                   <option key={t} value={t}>
                     {t}

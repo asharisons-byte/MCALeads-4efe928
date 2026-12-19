@@ -2,7 +2,19 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- MCA-056: PWA-ready manifest + icons. No service worker is
+         registered: caching the authenticated shell risks serving a
+         stale session after sign-out/revocation, so installability
+         is offered without offline claims. See SPRINT-7-NOTES.md. -->
+    <meta name="theme-color" content="#0c0e15" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="MCA Leads" />
     <title>MCA Lead Agency Suite</title>
     <meta name="description" content="AI Lead Generation &amp; CRM foundation for Marketing Charm Agency with Sophia AI representative, automated Excel/CSV import, 0–100 lead scoring, marketing gap detection, and pipeline management." />
     <meta property="og:title" content="MCA Lead Agency Suite" />

@@ -85,7 +85,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   });
 
   return (
-    <div id="mca-dashboard" className="p-6 space-y-6 max-w-7xl mx-auto">
+    <div id="mca-dashboard" className="p-3 sm:p-6 space-y-4 sm:space-y-6 max-w-7xl mx-auto">
       {/* Primary Dashboard Message Banner */}
       {/* Stitch telemetry grid (same ten headline numbers as the Command Center) */}
       <ExecutiveTelemetryGrid
@@ -111,7 +111,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <button
           id="dashboard-btn-sophia-ask"
           onClick={onOpenSophia}
-          className="px-3 py-1.5 rounded-lg bg-purple-900/60 hover:bg-purple-800 border border-purple-600/50 text-xs font-semibold text-purple-200 flex items-center gap-2 transition shadow-neon-purple"
+          className="min-h-[44px] px-3 py-1.5 rounded-lg bg-purple-900/60 hover:bg-purple-800 border border-purple-600/50 text-xs font-semibold text-purple-200 flex items-center gap-2 transition shadow-neon-purple"
         >
           <i className="fa-solid fa-wand-magic-sparkles text-cyan-300"></i>
           <span>Ask Sophia</span>
@@ -120,11 +120,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* Activity Trend Chart */}
       <div className="p-6 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--hud-border-base)] space-y-4">
-        <h3 className="text-sm font-bold text-white flex items-center gap-2">
+        <h2 className="text-sm font-bold text-white flex items-center gap-2">
           <TrendingUp className="w-4 h-4 text-[var(--secondary)]" />
           <span>Activity Trends (Past 30 Days)</span>
-        </h3>
-        <DashboardActivityChart activities={activities} />
+        </h2>
+        <div role="img" aria-label="Activity trend chart for the past 30 days. The same activity data is listed in the sections below.">
+          <DashboardActivityChart activities={activities} />
+        </div>
       </div>
 
       {/* Sophia's Recommendations Section (Generated from actual CRM records) */}
@@ -213,10 +215,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <div className="space-y-3">
             {priorityLeads.map((lead) => (
-              <div
+              <button
+                type="button"
                 key={lead.lead_id}
                 onClick={() => onSelectLead(lead)}
-                className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-indigo-500/50 transition-all cursor-pointer group shadow-sm hover:shadow-indigo-500/5"
+                aria-label={`Open lead ${lead.business_name}`}
+                className="block w-full p-4 text-left rounded-xl bg-slate-900/80 border border-slate-800 hover:border-indigo-500/50 transition-all group shadow-sm hover:shadow-indigo-500/5"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-1">
@@ -261,7 +265,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <div className="text-sm font-extrabold text-indigo-300 font-mono">
                         {lead.lead_score}
                       </div>
-                      <div className="text-[8px] uppercase tracking-wider text-slate-400">Score</div>
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400">Score</div>
                     </div>
                   </div>
                 </div>
@@ -284,7 +288,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <span>{lead.recommended_service}</span>
                   </div>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         </div>

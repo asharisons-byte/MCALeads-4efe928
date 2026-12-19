@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "test:e2e": "tsx --test tests/e2e-critical-flows.test.ts tests/contract-api.test.ts"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

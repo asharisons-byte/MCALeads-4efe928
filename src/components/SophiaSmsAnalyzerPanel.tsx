@@ -430,7 +430,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
               onClick={() => setIsCollapsed((v) => !v)}
               className="ml-1 p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
               title={isCollapsed ? 'Expand analyzer panel' : 'Collapse analyzer panel'}
-            >
+             aria-label={isCollapsed ? 'Expand analyzer panel' : 'Collapse analyzer panel'}>
               {isCollapsed ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
             </button>
           </div>
@@ -513,7 +513,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </span>
-          <button type="button" onClick={() => setError(null)} className="text-rose-300 hover:text-white">
+          <button type="button" onClick={() => setError(null)} className="text-rose-300 hover:text-white" aria-label="Close">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -635,7 +635,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
                   }}
                   placeholder="Search all SMS, phone, text..."
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
-                />
+                 aria-label="Search all SMS, phone, text"/>
               </div>
             </div>
           </div>
@@ -906,7 +906,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
                   setDetailData(null);
                 }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
+               aria-label="Close">
                 <X className="w-4 h-4" />
               </button>
             </div>

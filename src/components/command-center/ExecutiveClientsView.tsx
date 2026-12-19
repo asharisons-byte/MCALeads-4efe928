@@ -366,7 +366,7 @@ export const ExecutiveClientsView: React.FC<ExecutiveClientsViewProps> = ({
               <button
                 onClick={() => setSelectedStrategyRenewal(null)}
                 className="text-slate-500 hover:text-slate-300 p-1 rounded-lg text-lg font-bold"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>

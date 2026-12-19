@@ -37,6 +37,20 @@
   --color-slate-850: #161924;
   --color-slate-900: #12141d;
   --color-slate-950: #07090e;
+  /* MCA-055 (WCAG 2.2 AA): re-base the two dimmest slate text steps.
+     Stock slate-500 #64748b is ~3.3:1 and slate-600 #475569 ~1.9:1
+     on the hover surface — both fail AA for normal text, and they
+     are used for hundreds of labels/captions. The re-based values
+     (design tokens textDim/textDimmer) are >= 4.5:1 on every MCA
+     surface, so existing text-slate-500/600 classes pass without a
+     rewrite. See src/design/tokens.ts + CONTRAST_PAIRS tests. */
+  --color-slate-500: #8494ad;
+  --color-slate-600: #7c8da6;
+  /* Text-safe accent tokens (neonPurple itself is decorative only) */
+  --color-mca-textMuted: #94a3b8;
+  --color-mca-textDim: #8494ad;
+  --color-mca-violetText: #c4b5fd;
+  --color-mca-focusRing: #00e5ff;
 }
 
 :root {
@@ -75,7 +89,7 @@
   --surface-container-highest: #262b3b;
   --on-surface: #e2e8f0;
   --on-surface-variant: #94a3b8;
-  --outline: #64748b;
+  --outline: #8494ad; /* AA dim text (was #64748b, ~3.3:1) */
   --outline-variant: rgba(255, 255, 255, 0.08);
   --primary: #f4fff3;
   --primary-container: #00ff9d;
@@ -138,7 +152,9 @@
   }
   input::placeholder,
   textarea::placeholder {
-    color: #64748b;
+    /* AA placeholder text (was #64748b, below 4.5:1 on dark fields) */
+    color: #94a3b8;
+    opacity: 1;
   }
   /* neon caret on dark fields */
   input,
@@ -283,7 +299,7 @@
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #64748b;
+  color: #94a3b8; /* AA table-header text (was #64748b) */
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   padding: 0.5rem;
 }
@@ -449,6 +465,78 @@
 .hud-text-cyan    { color: #22d3ee !important; }
 .hud-text-amber   { color: #fbbf24 !important; }
 .hud-text-dim     { color: #94a3b8 !important; }
-.hud-text-outline { color: #64748b !important; }
+.hud-text-outline { color: #8494ad !important; } /* AA dim text */
 .hud-font-display { font-family: var(--font-sans) !important; }
 .hud-font-mono    { font-family: var(--font-mono) !important; }
+
+/* =====================================================================
+   MCA-055 / MCA-056 — accessibility + mobile foundations (Sprint 7A)
+   Deliberately unlayered and last in the file so the focus indicator
+   wins over Tailwind `outline-none` utilities (119 usages) — keyboard
+   focus must never be invisible.
+   ===================================================================== */
+
+/* Visible focus for keyboard / switch users (WCAG 2.2 AA 2.4.7,
+   1.4.11): 2px cyan outline + offset on every interactive element.
+   :focus-visible keeps mouse/touch interaction free of the ring. */
+:focus-visible {
+  outline: 2px solid var(--color-mca-focusRing);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* Skip link: hidden until it receives keyboard focus. */
+.mca-skip-link {
+  position: fixed;
+  top: -100px;
+  left: 1rem;
+  z-index: 100;
+  padding: 0.75rem 1rem;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--color-mca-card);
+  color: #ffffff;
+  border: 2px solid var(--color-mca-focusRing);
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.mca-skip-link:focus-visible {
+  top: 1rem;
+}
+
+/* Minimum touch target for primary actions (44px convention). */
+.mca-touch {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+/* Respect notches / home indicators on phones (bottom nav, sticky
+   composer and dialer actions). */
+.mca-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Reduced motion (WCAG 2.2 AA 2.3.3 / prefers-reduced-motion):
+   stop pulsing/pinging/spinning decoration and smooth scrolling.
+   Loading spinners become static — the accompanying text label
+   (role="status") still communicates progress. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Forced-colours (Windows High Contrast): keep focus and borders
+   visible when the OS overrides the palette. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

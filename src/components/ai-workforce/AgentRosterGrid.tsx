@@ -127,7 +127,7 @@ export const AgentRosterGrid: React.FC<AgentRosterGridProps> = ({
                       ? 'bg-emerald-600/20 text-emerald-400 border-emerald-500/30 hover:bg-emerald-600/30'
                       : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-amber-300'
                   }`}
-                >
+                 aria-label={agent.is_paused ? 'Resume Agent' : 'Pause Agent'}>
                   {agent.is_paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
                 </button>
 

@@ -43,7 +43,7 @@ export const ActiveFilterChips: React.FC<ActiveFilterChipsProps> = ({
               onClick={() => onRemoveFilter(chip.key)}
               title={`Remove ${chip.label} filter`}
               className="text-indigo-400 hover:text-white hover:bg-indigo-800/60 rounded p-0.5 ml-0.5 transition-colors cursor-pointer"
-            >
+             aria-label={`Remove ${chip.label} filter`}>
               <X className="w-3 h-3" />
             </button>
           </span>

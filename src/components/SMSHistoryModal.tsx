@@ -218,7 +218,7 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Search history..."
                 className="w-full bg-slate-950 border border-slate-700/80 rounded-lg pl-8 pr-2.5 py-1 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
-              />
+               aria-label="Search history"/>
             </div>
 
             <button
@@ -226,7 +226,7 @@ export const SMSHistoryModal: React.FC<SMSHistoryModalProps> = ({
               onClick={() => setNewestFirst((v) => !v)}
               className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1 border border-slate-700/60 whitespace-nowrap"
               title="Toggle chronological sort order"
-            >
+             aria-label="Toggle chronological sort order">
               <ArrowUpDown className="w-3 h-3 text-sky-400" />
               <span>{newestFirst ? 'Newest First' : 'Oldest First'}</span>
             </button>

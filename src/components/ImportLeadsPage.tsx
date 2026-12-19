@@ -532,7 +532,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                 placeholder={`Business Name,Contact Name,Phone,Email,Website URL,City,State,Postal Code,Niche\nApex Plumbing,John Miller,503-555-0199,john@apexplumbing.com,https://apexplumbing.com,Portland,Oregon,97201,Plumber\nCascade Electric,David Vance,503-555-0144,david@cascadeelectric.com,https://cascadeelectric.com,Beaverton,Oregon,97005,Electrician`}
                 rows={10}
                 className="w-full rounded-xl bg-slate-950 border border-slate-800 p-4 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500 placeholder:text-slate-600 resize-none"
-              />
+               aria-label="Pasted content"/>
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -665,7 +665,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                           value={m.mappedField}
                           onChange={(e) => handleMappingChange(m.rawColumn, e.target.value)}
                           className="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-                        >
+                         aria-label="Mapped field">
                           <option value="ignore">Don't Import (Ignore)</option>
                           <option value="business_name">Business Name</option>
                           <option value="contact_name">Contact Name</option>
