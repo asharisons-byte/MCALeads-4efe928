@@ -24,6 +24,43 @@ import {
 // ---------- Sender registry ----------
 
 const memorySenders: SenderIdentity[] = [];
+let memorySenderSeq = 1;
+
+/** Coded store error so routes can answer 503 pre-migration, not fake data. */
+export class SenderStoreUnavailableError extends Error {
+  code = 'SENDER_STORE_UNAVAILABLE';
+  httpStatus = 503;
+  constructor(message = 'Sender/domain storage is not available yet (database migration 0011 not applied)') {
+    super(message);
+  }
+}
+
+export function isMissingTableOrColumnError(err: any): boolean {
+  return err?.code === '42P01' || err?.code === '42703';
+}
+
+function mapSenderRow(r: any): SenderIdentity {
+  return {
+    id: Number(r.id),
+    organizationId: Number(r.organization_id),
+    phoneE164: r.phone_e164,
+    senderType: r.sender_type,
+    channel: r.channel,
+    verificationStatus: r.verification_status,
+    provider: r.provider,
+    messagingProfileId: r.messaging_profile_id ?? null,
+    brandId: r.brand_id ?? null,
+    campaignId: r.campaign_id ?? null,
+    verifiedAt: r.verified_at ? new Date(r.verified_at) : null,
+    notes: r.notes ?? null,
+    proofReference: r.proof_reference ?? null,
+    attestedBy: r.attested_by ?? null,
+    attestedAt: r.attested_at ? new Date(r.attested_at) : null,
+    evidenceNote: r.evidence_note ?? null,
+    createdAt: r.created_at ? new Date(r.created_at) : null,
+    updatedAt: r.updated_at ? new Date(r.updated_at) : null,
+  };
+}
 
 export async function listSenderIdentities(organizationId: number): Promise<SenderIdentity[]> {
   if (isDbConfigured && db) {
@@ -31,26 +68,152 @@ export async function listSenderIdentities(organizationId: number): Promise<Send
       const res: any = await db.execute(sql`
         SELECT * FROM sender_identities WHERE organization_id = ${organizationId}
         ORDER BY id ASC`);
-      return (res.rows || res).map((r: any) => ({
-        id: Number(r.id),
-        organizationId: Number(r.organization_id),
-        phoneE164: r.phone_e164,
-        senderType: r.sender_type,
-        channel: r.channel,
-        verificationStatus: r.verification_status,
-        provider: r.provider,
-        messagingProfileId: r.messaging_profile_id,
-        brandId: r.brand_id,
-        campaignId: r.campaign_id,
-        verifiedAt: r.verified_at ? new Date(r.verified_at) : null,
-      }));
+      return (res.rows || res).map(mapSenderRow);
     } catch (err: any) {
       // Table may not exist pre-migration: fall through to bootstrap only,
       // which is explicit env configuration, never invented verification.
       console.warn('[sender-registry] DB read failed:', err?.message);
     }
   }
-  return memorySenders.filter((s) => s.organizationId === organizationId);
+  return memorySenders
+    .filter((s) => s.organizationId === organizationId)
+    .map((s) => ({ ...s }));
+}
+
+export async function getSenderIdentity(
+  organizationId: number,
+  id: number
+): Promise<SenderIdentity | null> {
+  if (isDbConfigured && db) {
+    try {
+      const res: any = await db.execute(sql`
+        SELECT * FROM sender_identities
+        WHERE id = ${id} AND organization_id = ${organizationId} LIMIT 1`);
+      const rows = res.rows || res;
+      return rows[0] ? mapSenderRow(rows[0]) : null;
+    } catch (err: any) {
+      if (isMissingTableOrColumnError(err)) throw new SenderStoreUnavailableError();
+      throw err;
+    }
+  }
+  const found = memorySenders.find(
+    (s) => s.id === id && s.organizationId === organizationId
+  );
+  return found ? { ...found } : null;
+}
+
+/** Insert only; returns null on (org, phone, channel) conflict. */
+export async function insertSenderIdentity(
+  sender: SenderIdentity
+): Promise<SenderIdentity | null> {
+  const phone = normalizeE164(sender.phoneE164);
+  if (!phone) throw new Error(`Invalid sender number: ${sender.phoneE164}`);
+  const now = new Date();
+  const normalized: SenderIdentity = {
+    ...sender,
+    phoneE164: phone,
+    createdAt: sender.createdAt ?? now,
+    updatedAt: now,
+  };
+  if (isDbConfigured && db) {
+    try {
+      const res: any = await db.execute(sql`
+        INSERT INTO sender_identities
+          (organization_id, phone_e164, sender_type, channel, verification_status,
+           provider, messaging_profile_id, brand_id, campaign_id, verified_at,
+           notes, proof_reference, attested_by, attested_at, evidence_note)
+        VALUES (${normalized.organizationId}, ${phone}, ${normalized.senderType},
+                ${normalized.channel}, ${normalized.verificationStatus},
+                ${normalized.provider}, ${normalized.messagingProfileId ?? null},
+                ${normalized.brandId ?? null}, ${normalized.campaignId ?? null},
+                ${normalized.verifiedAt ?? null}, ${normalized.notes ?? null},
+                ${normalized.proofReference ?? null}, ${normalized.attestedBy ?? null},
+                ${normalized.attestedAt ?? null}, ${normalized.evidenceNote ?? null})
+        ON CONFLICT (organization_id, phone_e164, channel) DO NOTHING
+        RETURNING *`);
+      const rows = res.rows || res;
+      return rows[0] ? mapSenderRow(rows[0]) : null;
+    } catch (err: any) {
+      if (isMissingTableOrColumnError(err)) throw new SenderStoreUnavailableError();
+      throw err;
+    }
+  }
+  const exists = memorySenders.some(
+    (s) =>
+      s.organizationId === normalized.organizationId &&
+      s.phoneE164 === phone &&
+      s.channel === normalized.channel
+  );
+  if (exists) return null;
+  const saved = { ...normalized, id: memorySenderSeq++ };
+  memorySenders.push(saved);
+  return { ...saved };
+}
+
+/** Org-scoped update by id; returns null when not found in this org. */
+export async function updateSenderIdentity(
+  organizationId: number,
+  id: number,
+  sender: SenderIdentity
+): Promise<SenderIdentity | null> {
+  const now = new Date();
+  if (isDbConfigured && db) {
+    try {
+      const res: any = await db.execute(sql`
+        UPDATE sender_identities SET
+          sender_type = ${sender.senderType},
+          channel = ${sender.channel},
+          verification_status = ${sender.verificationStatus},
+          provider = ${sender.provider},
+          messaging_profile_id = ${sender.messagingProfileId ?? null},
+          brand_id = ${sender.brandId ?? null},
+          campaign_id = ${sender.campaignId ?? null},
+          verified_at = ${sender.verifiedAt ?? null},
+          notes = ${sender.notes ?? null},
+          proof_reference = ${sender.proofReference ?? null},
+          attested_by = ${sender.attestedBy ?? null},
+          attested_at = ${sender.attestedAt ?? null},
+          evidence_note = ${sender.evidenceNote ?? null},
+          updated_at = now()
+        WHERE id = ${id} AND organization_id = ${organizationId}
+        RETURNING *`);
+      const rows = res.rows || res;
+      return rows[0] ? mapSenderRow(rows[0]) : null;
+    } catch (err: any) {
+      if (isMissingTableOrColumnError(err)) throw new SenderStoreUnavailableError();
+      throw err;
+    }
+  }
+  const idx = memorySenders.findIndex(
+    (s) => s.id === id && s.organizationId === organizationId
+  );
+  if (idx < 0) return null;
+  memorySenders[idx] = { ...sender, id, organizationId, updatedAt: now };
+  return { ...memorySenders[idx] };
+}
+
+export async function deleteSenderIdentity(
+  organizationId: number,
+  id: number
+): Promise<boolean> {
+  if (isDbConfigured && db) {
+    try {
+      const res: any = await db.execute(sql`
+        DELETE FROM sender_identities
+        WHERE id = ${id} AND organization_id = ${organizationId}
+        RETURNING id`);
+      return Boolean((res.rows || res)[0]);
+    } catch (err: any) {
+      if (isMissingTableOrColumnError(err)) throw new SenderStoreUnavailableError();
+      throw err;
+    }
+  }
+  const idx = memorySenders.findIndex(
+    (s) => s.id === id && s.organizationId === organizationId
+  );
+  if (idx < 0) return false;
+  memorySenders.splice(idx, 1);
+  return true;
 }
 
 export async function upsertSenderIdentity(sender: SenderIdentity): Promise<SenderIdentity> {
@@ -61,12 +224,16 @@ export async function upsertSenderIdentity(sender: SenderIdentity): Promise<Send
     const res: any = await db.execute(sql`
       INSERT INTO sender_identities
         (organization_id, phone_e164, sender_type, channel, verification_status,
-         provider, messaging_profile_id, brand_id, campaign_id, verified_at)
+         provider, messaging_profile_id, brand_id, campaign_id, verified_at,
+         notes, proof_reference, attested_by, attested_at, evidence_note)
       VALUES (${normalized.organizationId}, ${phone}, ${normalized.senderType},
               ${normalized.channel}, ${normalized.verificationStatus},
               ${normalized.provider}, ${normalized.messagingProfileId ?? null},
               ${normalized.brandId ?? null}, ${normalized.campaignId ?? null},
-              ${normalized.verificationStatus === 'verified' ? new Date() : null})
+              ${normalized.verifiedAt ?? (normalized.verificationStatus === 'verified' ? new Date() : null)},
+              ${normalized.notes ?? null}, ${normalized.proofReference ?? null},
+              ${normalized.attestedBy ?? null}, ${normalized.attestedAt ?? null},
+              ${normalized.evidenceNote ?? null})
       ON CONFLICT (organization_id, phone_e164, channel) DO UPDATE SET
         sender_type = EXCLUDED.sender_type,
         verification_status = EXCLUDED.verification_status,
@@ -75,9 +242,14 @@ export async function upsertSenderIdentity(sender: SenderIdentity): Promise<Send
         brand_id = EXCLUDED.brand_id,
         campaign_id = EXCLUDED.campaign_id,
         verified_at = EXCLUDED.verified_at,
+        notes = EXCLUDED.notes,
+        proof_reference = EXCLUDED.proof_reference,
+        attested_by = EXCLUDED.attested_by,
+        attested_at = EXCLUDED.attested_at,
+        evidence_note = EXCLUDED.evidence_note,
         updated_at = now()
-      RETURNING id`);
-    return { ...normalized, id: Number((res.rows || res)[0]?.id) };
+      RETURNING *`);
+    return mapSenderRow((res.rows || res)[0]);
   }
   const idx = memorySenders.findIndex(
     (s) =>
@@ -85,9 +257,13 @@ export async function upsertSenderIdentity(sender: SenderIdentity): Promise<Send
       s.phoneE164 === phone &&
       s.channel === normalized.channel
   );
-  if (idx >= 0) memorySenders[idx] = normalized;
-  else memorySenders.push(normalized);
-  return normalized;
+  if (idx >= 0) {
+    memorySenders[idx] = { ...normalized, id: memorySenders[idx].id };
+    return { ...memorySenders[idx] };
+  }
+  const saved = { ...normalized, id: memorySenderSeq++ };
+  memorySenders.push(saved);
+  return { ...saved };
 }
 
 /**
@@ -111,6 +287,7 @@ export async function checkSenderAllowed(params: {
 
 export function __resetMemorySendersForTest() {
   memorySenders.length = 0;
+  memorySenderSeq = 1;
 }
 
 // ---------- Audit log ----------

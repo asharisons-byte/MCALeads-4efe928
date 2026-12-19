@@ -82,6 +82,18 @@ import {
 } from './src/db/sprint2Repository.js';
 import { auditActorFromRequest, recordAudit } from './src/server/auditLog.js';
 import { createSprint2Router } from './src/routes/sprint2Routes.js';
+import { createBillingRouter } from './src/routes/billingRoutes.js';
+import { createOnboardingRouter } from './src/routes/onboardingRoutes.js';
+import { createSenderSetupRouter } from './src/routes/senderSetupRoutes.js';
+import { createTeamRouter } from './src/routes/teamRoutes.js';
+import {
+  checkUsageCap,
+  countSmsSegments,
+  extractAiCallUsage,
+  meterAiCall,
+  meterSmsSegments,
+  USAGE_METRICS,
+} from './src/server/usageMetering.js';
 import { drainJobQueue, UnknownOutcomeError } from './src/server/jobQueue.js';
 
 dotenv.config({ override: true });
@@ -367,6 +379,9 @@ app.get('/api/health', (req, res) => {
     sophiaAiBackend: Boolean(
       process.env.AI_BACKEND_URL?.trim() || process.env.VITE_AI_BACKEND_URL?.trim()
     ),
+    // Presence only (MCA-027); billing unconfigured is not "degraded"
+    // for the CRM — legacy orgs keep full access without Stripe.
+    stripe: Boolean(process.env.STRIPE_SECRET_KEY?.trim()),
   };
   const degraded = databaseMode === 'in-memory' || !providers.firebase;
   if (degraded) {
@@ -1481,6 +1496,46 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           };
         }
 
+        // Sprint 3 MCA-028: plan-cap check BEFORE dispatch, in SMS
+        // segments. Over cap (or expired/inactive subscription) blocks
+        // with an audited denial; legacy orgs are unlimited. Metering
+        // happens after a confirmed send below and never fakes success.
+        const smsSegments = countSmsSegments(sanitized.text);
+        const capDecision = await checkUsageCap({
+          organizationId: dbUser.organizationId,
+          metric: USAGE_METRICS.SMS_SEGMENT,
+          units: smsSegments,
+          actor: auditActorFromRequest(req),
+        });
+        if (!capDecision.allowed) {
+          await auditSmsSend('denied', `${capDecision.code}: ${capDecision.reason}`, publicLeadRef);
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'FAILED',
+            httpStatus: 402,
+            errorCode: capDecision.code,
+            errorMessage: capDecision.reason,
+          });
+          return {
+            httpStatus: 402,
+            body: {
+              success: false,
+              status: 'FAILED',
+              error: capDecision.reason,
+              code: capDecision.code,
+              httpStatus: 402,
+              batchId: batchId || undefined,
+              usage: {
+                metric: capDecision.metric,
+                used: capDecision.used,
+                cap: capDecision.cap,
+                remaining: capDecision.remaining,
+                periodKey: capDecision.periodKey,
+                planId: capDecision.planId,
+              },
+            },
+          };
+        }
+
         const apiKey = process.env.TELNYX_API_KEY;
         if (!apiKey) {
           await auditSmsSend('failed', 'MISSING_TELNYX_API_KEY: TELNYX_API_KEY not configured', publicLeadRef);
@@ -1558,6 +1613,16 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           await auditSmsSend('success', '', publicLeadRef, {
             providerMessageId: providerMessageId || null, from: usedFromNumber,
           });
+          // MCA-028 metering: idempotent per provider message id (send
+          // idempotency key as fallback). Failure is logged + audited
+          // inside meterSmsSegments; the sent message stands.
+          await meterSmsSegments({
+            organizationId: dbUser.organizationId,
+            segments: smsSegments,
+            providerMessageId: providerMessageId || null,
+            idempotencyKey: cleanIdempotencyKey,
+            actor: auditActorFromRequest(req),
+          });
           if (resolvedLeadIdentifier !== null) {
             contactedResult = await markDbLeadContacted(resolvedLeadIdentifier, {
               channel: 'SMS',
@@ -1591,6 +1656,9 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             ? Math.max(1, Math.ceil(telnyxResult.retryAfterMs / 1000))
             : undefined;
 
+        // UNKNOWN outcome: not metered — send is unconfirmed, and the
+        // reconciliation path has no segment count. Documented
+        // under-count risk; cap check already ran pre-dispatch.
         if (telnyxResult.outcome === 'UNKNOWN') {
           const httpStatus = telnyxResult.httpStatus || 504;
           console.error('[SMS Send] Indeterminate Telnyx outcome (UNKNOWN):', httpStatus, detail);
@@ -1714,6 +1782,26 @@ app.use('/api', createSprint2Router({
     return { httpStatus, body };
   },
 }));
+
+// Sprint 3 (MCA-027): Stripe billing core — plans, subscription state,
+// checkout/portal sessions, signed idempotent webhook. Fail-closed when
+// Stripe is unconfigured; pre-billing orgs stay on the legacy plan.
+app.use('/api', createBillingRouter());
+
+// Sprint 3 (MCA-029): self-serve signup + org provisioning + onboarding
+// checklist. Verified-email, no-membership users provision an org on the
+// local trial; invited users still claim invites, members are redirected.
+app.use('/api', createOnboardingRouter());
+
+// Sprint 3 (MCA-030): sender/domain setup wizard — attested sender
+// verification flow, email domain SPF/DKIM/DMARC DNS checks, and the
+// consent import step. Mutations are org-admin only and audited.
+app.use('/api', createSenderSetupRouter());
+
+// Sprint 3 (MCA-053): team members/roles/permissions — permission
+// matrix gates (requirePermission), seat-capped invites, last-admin
+// protection. Legacy /api/users* routes delegate to the same service.
+app.use('/api', createTeamRouter());
 
 // Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
 // Recording consent is an explicit operator action with source/date; the
@@ -5097,6 +5185,36 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     }
   }
 
+  // Sprint 3 MCA-028: plan-cap check BEFORE dialling (1 call against
+  // aiCallsPerMonth; minutes are metered as they become known). Over
+  // cap / expired trial / inactive subscription blocks, audited;
+  // legacy orgs unlimited.
+  const aiCapDecision = await checkUsageCap({
+    organizationId: dbUser.organizationId,
+    metric: USAGE_METRICS.AI_CALL_MINUTE,
+    units: 1,
+    actor: auditActorFromRequest(req),
+  });
+  if (!aiCapDecision.allowed) {
+    await recordAudit(getAuditStore(), {
+      organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
+      action: 'ai_call.start', resourceType: 'lead', resourceId: leadRef,
+      outcome: 'denied', reason: `${aiCapDecision.code}: ${aiCapDecision.reason}`,
+    });
+    return res.status(402).json({
+      error: aiCapDecision.reason,
+      code: aiCapDecision.code,
+      usage: {
+        metric: aiCapDecision.metric,
+        used: aiCapDecision.used,
+        cap: aiCapDecision.cap,
+        remaining: aiCapDecision.remaining,
+        periodKey: aiCapDecision.periodKey,
+        planId: aiCapDecision.planId,
+      },
+    });
+  }
+
   // Sprint 2 MCA-017: DB-backed attempt reservation BEFORE dialling.
   // Survives serverless instance churn; the in-memory guard below remains
   // as a same-instance fast path.
@@ -5123,6 +5241,13 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     attemptId = reservation.attempt.id;
     if (reservation.duplicate) {
       if (reservation.attempt.providerCallId) {
+        // Idempotent re-meter: covers a first metering failure without
+        // double-counting the call.
+        await meterAiCall({
+          organizationId: dbUser.organizationId,
+          callControlId: reservation.attempt.providerCallId,
+          actor: auditActorFromRequest(req),
+        });
         return res.json({ success: true, callControlId: reservation.attempt.providerCallId, duplicate: true });
       }
       return res.status(409).json({
@@ -5179,6 +5304,14 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
         organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
         action: 'ai_call.start', resourceType: 'lead', resourceId: leadRef,
         outcome: 'success', newData: { callControlId: entry.callControlId },
+      });
+      // MCA-028: meter the confirmed call now with 0 minutes (duration
+      // unknown — never invented); completion/status/callback raises
+      // the same idempotent record to the real minutes/tokens.
+      await meterAiCall({
+        organizationId: dbUser.organizationId,
+        callControlId: entry.callControlId,
+        actor: auditActorFromRequest(req),
       });
       return res.json(entry.result.body);
     }
@@ -5246,6 +5379,16 @@ app.get('/api/ai-calls/:cid/status', requireActiveUser, async (req: AuthRequest,
       await resolveAiCallAttemptsByProviderId(
         req.dbUser!.organizationId, String(req.params.cid), 'COMPLETED'
       ).catch(() => null);
+      // MCA-028: raise the call's metered minutes/tokens to whatever
+      // the provider actually reported (absent = stays 0, not invented).
+      const reported = extractAiCallUsage(data);
+      await meterAiCall({
+        organizationId: req.dbUser!.organizationId,
+        callControlId: String(req.params.cid),
+        durationSeconds: reported.durationSeconds,
+        tokens: reported.tokens,
+        actor: auditActorFromRequest(req),
+      });
     }
     return res.status(r.ok ? 200 : r.status).json(data);
   } catch (err: any) {
@@ -5271,6 +5414,14 @@ app.post('/api/ai-calls/:cid/hangup', requireActiveUser, async (req: AuthRequest
       await resolveAiCallAttemptsByProviderId(
         req.dbUser!.organizationId, String(req.params.cid), 'HUNG_UP'
       ).catch(() => null);
+      const reported = extractAiCallUsage(data);
+      await meterAiCall({
+        organizationId: req.dbUser!.organizationId,
+        callControlId: String(req.params.cid),
+        durationSeconds: reported.durationSeconds,
+        tokens: reported.tokens,
+        actor: auditActorFromRequest(req),
+      });
     }
     await recordAudit(getAuditStore(), {
       organizationId: req.dbUser!.organizationId, ...auditActorFromRequest(req),
@@ -5435,6 +5586,23 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
   const endedDate = endedAt ? new Date(endedAt) : new Date();
   const dur = Math.round(Number(duration) || 0);
 
+  // MCA-028: meter the completed call (minutes from the reported
+  // duration, tokens only if the provider reported usage). Only with a
+  // real callControlId — a CID-less save is not proven provider usage
+  // and keying it differently would double-count when the agent's
+  // CID-bearing callback lands. Idempotent per callControlId, so the
+  // browser + agent double-report collapses to one record.
+  const meterCompletedAiCall = async (cid: string | null | undefined) => {
+    if (!cid) return;
+    const reported = extractAiCallUsage(body);
+    await meterAiCall({
+      organizationId: leadOrganizationId,
+      callControlId: String(cid),
+      durationSeconds: dur > 0 ? dur : reported.durationSeconds,
+      tokens: reported.tokens,
+    });
+  };
+
   // ── idempotent: one row per Telnyx call ──
   let callRow: any = null;
   if (callControlId) {
@@ -5497,6 +5665,7 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
     if (numericLeadId && cat !== 'failed_call') {
       await markDbLeadContacted(numericLeadId, { channel: 'Call', reason: `AI outbound call update — outcome: ${label}` }).catch((e: any) => console.warn('[saveAiCall] markDbLeadContacted (update) failed:', e?.message));
     }
+    await meterCompletedAiCall(callControlId || callRow.externalCallId);
     return { http: 200, body: { status: 'updated', callId: callRow.id, leadId: numericLeadId } };
   }
 
@@ -5573,7 +5742,8 @@ async function saveAiCall(body: any, callerUser?: ActiveDbUser | null) {
   if (numericLeadId && cat !== 'failed_call') {
     await markDbLeadContacted(numericLeadId, { channel: 'Call', reason: `AI outbound call — outcome: ${label}` }).catch((e: any) => console.warn('[saveAiCall] markDbLeadContacted failed:', e?.message));
   }
-  
+  await meterCompletedAiCall(callControlId);
+
   return { http: 200, body: { status: 'saved', callId: callRow?.id, transcriptTurns: t.length, leadId: numericLeadId } };
 }
 

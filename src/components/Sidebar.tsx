@@ -24,6 +24,8 @@ export type NavigationItem =
   | 'revenue'
   | 'agency_settings'
   | 'integrations'
+  | 'billing'
+  | 'onboarding'
   | 'team'
   | 'ai_workforce'
   | 'ai_approvals'
@@ -395,6 +397,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onClick={go('integrations')}
                 icon="fa-puzzle-piece"
                 label="Integrations"
+              />
+            )}
+            <NavItem
+              id="nav-onboarding"
+              active={is('onboarding')}
+              onClick={go('onboarding')}
+              icon="fa-rocket"
+              label="Getting Started"
+            />
+            {!isSalesRep && (
+              <NavItem
+                id="nav-billing"
+                active={is('billing')}
+                onClick={go('billing')}
+                icon="fa-credit-card"
+                label="Billing & Usage"
               />
             )}
             {canAccessTeam && (

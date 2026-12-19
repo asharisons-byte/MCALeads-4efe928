@@ -5,11 +5,18 @@ import { sql, eq, and, desc, count, sum } from 'drizzle-orm';
 import {
   requireAuth,
   requireActiveUser,
+  requirePermission,
   requireRoles,
   resolveOptionalAuthUser,
   AuthRequest,
 } from '../middleware/auth.js';
-import { normalizeAppRole, canAccessTeamManagement, canAssignSophia } from '../utils/roleUtils.js';
+import {
+  changeMemberRole,
+  inviteMember,
+  setMemberStatus,
+} from '../server/teamService.js';
+import { sendTeamError } from './teamRoutes.js';
+import { normalizeAppRole, canAssignSophia } from '../utils/roleUtils.js';
 import { isRestrictedSalesRole } from '../db/repositoryShared.js';
 import { smsExportHandler } from './smsExport.js';
 import { getAuditStore } from '../db/sprint2Repository.js';
@@ -81,8 +88,7 @@ import {
   archiveNoReplySmsLeads,
   updateDbNoReplySmsArchiveSettings,
   runAutoArchiveNoReplySmsIfDue,
-  findDbUserByEmail,
-  createDbInviteUser,
+  listInMemoryUsersForOrganization,
   findDbInvitedUserByTokenCandidates,
   updateDbInviteUser,
 } from '../db/repository.js';
@@ -96,8 +102,49 @@ import {
   getSmsConversationAnalysisDetail,
 } from '../db/smsAnalysisRepository.js';
 import { runSmsConversationAnalysis } from '../services/smsConversationAnalyzer.js';
+import {
+  checkUsageCap,
+  meterContactCreated,
+  meterContactsCreated,
+  USAGE_METRICS,
+} from '../server/usageMetering.js';
 
 const router = express.Router();
+
+/**
+ * MCA-028: pre-action contact cap check for lead create/import.
+ * Returns true when the request was blocked (402 already sent).
+ * Imports are checked as a whole (rows requested vs remaining cap):
+ * an over-cap import is blocked entirely rather than partially
+ * applied — split the file or upgrade. Legacy orgs are unlimited.
+ */
+async function contactCapBlocked(
+  req: AuthRequest,
+  res: Response,
+  units: number
+): Promise<boolean> {
+  const decision = await checkUsageCap({
+    organizationId: req.dbUser!.organizationId,
+    metric: USAGE_METRICS.CONTACT_CREATED,
+    units,
+    actor: auditActorFromRequest(req),
+  });
+  if (decision.allowed) return false;
+  res.status(402).json({
+    success: false,
+    error: decision.reason,
+    code: decision.code,
+    usage: {
+      metric: decision.metric,
+      used: decision.used,
+      cap: decision.cap,
+      remaining: decision.remaining,
+      periodKey: decision.periodKey,
+      planId: decision.planId,
+    },
+  });
+  return true;
+}
 
 // ── AI Routes (must be first to avoid wildcard conflicts) ──────────────
 router.get(
@@ -461,7 +508,7 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
   }
 });
 
-router.get('/sms/export', requireActiveUser, async (req: AuthRequest, res: Response) => {
+router.get('/sms/export', requireActiveUser, requirePermission('leads.export'), async (req: AuthRequest, res: Response) => {
   await recordAudit(getAuditStore(), {
     organizationId: req.dbUser!.organizationId, ...auditActorFromRequest(req),
     action: 'sms.export', resourceType: 'sms', resourceId: 'export',
@@ -1016,16 +1063,9 @@ router.get(['/users/me', '/db/users/me'], requireAuth, async (req: AuthRequest, 
 });
 
 // Team Performance endpoint with proper authentication and authorization
-router.get('/team/performance', requireActiveUser, async (req: AuthRequest, res: Response) => {
+router.get('/team/performance', requireActiveUser, requirePermission('team.manage'), async (req: AuthRequest, res: Response) => {
   try {
     const dbUser = req.dbUser!;
-    if (!canAccessTeamManagement(dbUser.canonicalRole)) {
-      return res.status(403).json({
-        error: 'Forbidden: Only Agency Director or Sales Manager can access team management',
-        requiredRole: 'AGENCY_DIRECTOR',
-        userRole: dbUser.canonicalRole,
-      });
-    }
 
     const period = (req.query.period as string) || 'This Month';
     const performance = await getDbTeamPerformance(period, dbUser.organizationId);
@@ -1232,7 +1272,7 @@ router.get(
 router.post(
   '/leads/duplicates/cleanup',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('leads.delete'),
   async (req: AuthRequest, res: Response) => {
     try {
       const dbUser = req.dbUser!;
@@ -1253,7 +1293,7 @@ router.post(
 router.post(
   '/leads/duplicates/restore',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('leads.delete'),
   async (req: AuthRequest, res: Response) => {
     try {
       const { batchId } = req.body || {};
@@ -1272,7 +1312,7 @@ router.post(
 router.post(
   '/leads/duplicates/merge-pair',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('leads.delete'),
   async (req: AuthRequest, res: Response) => {
     try {
       const dbUser = req.dbUser!;
@@ -1339,7 +1379,7 @@ router.post(
 router.post(
   '/leads/duplicates/unlink-maps',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('leads.delete'),
   async (req: AuthRequest, res: Response) => {
     try {
       const dbUser = req.dbUser!;
@@ -1377,6 +1417,8 @@ router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, r
         }))
       : rows;
 
+    if (await contactCapBlocked(req, res, sanitizedRows.length)) return;
+
     const result = await batchImportDbLeads(sanitizedRows, {
       fileName: meta?.fileName || 'upload.csv',
       importedBy: dbUser.displayName || dbUser.email,
@@ -1385,6 +1427,12 @@ router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, r
         : meta?.allowPossibleRowIndices,
       allowPossible: Boolean(allowPossible ?? meta?.allowPossible),
       organizationId: dbUser.organizationId,
+    });
+    // MCA-028: meter actually-inserted contacts, idempotent per lead id.
+    await meterContactsCreated({
+      organizationId: dbUser.organizationId,
+      leadIds: (result.leads || []).map((l: any) => l.id).filter((id: any) => id != null),
+      actor: auditActorFromRequest(req),
     });
     return res.json({
       success: result.success,
@@ -1453,6 +1501,8 @@ router.post('/leads', requireActiveUser, async (req: AuthRequest, res: Response)
       body.yelp_url = yelpCheck.normalized ?? null;
     }
 
+    if (await contactCapBlocked(req, res, 1)) return;
+
     const allowPossibleDuplicate = body?.allowPossibleDuplicate === true;
     const lead: any = await createDbLead(body, assignment, {
       allowPossibleDuplicate,
@@ -1477,6 +1527,14 @@ router.post('/leads', requireActiveUser, async (req: AuthRequest, res: Response)
       return res.status(500).json({
         success: false,
         error: lead._error || 'Failed to persist lead to Neon database',
+      });
+    }
+    // MCA-028: meter the created contact (idempotent per lead id).
+    if (lead.id != null) {
+      await meterContactCreated({
+        organizationId: dbUser.organizationId,
+        leadId: lead.id,
+        actor: auditActorFromRequest(req),
       });
     }
     if (lead._dbSource === 'memory_only') {
@@ -1507,7 +1565,13 @@ router.post('/leads/bulk', requireActiveUser, async (req: AuthRequest, res: Resp
           owner: dbUser.displayName,
         }))
       : leads;
+    if (await contactCapBlocked(req, res, sanitizedLeads.length)) return;
     const result = await bulkSaveNewDbLeads(sanitizedLeads, dbUser.organizationId);
+    await meterContactsCreated({
+      organizationId: dbUser.organizationId,
+      leadIds: (result.leads || []).map((l: any) => l.id).filter((id: any) => id != null),
+      actor: auditActorFromRequest(req),
+    });
     return res.status(200).json({
       success: result.success,
       insertedCount: result.insertedCount,
@@ -1711,7 +1775,7 @@ router.put('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Respon
 });
 
 // 8. Leads: Bulk Delete / Archive (Multi-Page Selection & Per-Record Authorization Validation)
-router.post('/leads/bulk-delete', requireActiveUser, async (req: AuthRequest, res: Response) => {
+router.post('/leads/bulk-delete', requireActiveUser, requirePermission('leads.delete'), async (req: AuthRequest, res: Response) => {
   try {
     const dbUser = req.dbUser!;
 
@@ -1861,7 +1925,7 @@ router.post('/leads/bulk-stage', requireActiveUser, async (req: AuthRequest, res
 });
 
 // 8b. Leads: Delete / Archive
-router.delete('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Response) => {
+router.delete('/leads/:id', requireActiveUser, requirePermission('leads.delete'), async (req: AuthRequest, res: Response) => {
   try {
     const dbUser = req.dbUser!;
     const existingLead = await getDbLeadById(req.params.id);
@@ -1890,6 +1954,8 @@ router.delete('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Res
 router.delete(
   '/leads',
   requireActiveUser,
+  requirePermission('leads.delete'),
+  // Org-wide wipe stays director-only on top of leads.delete.
   requireRoles('AGENCY_DIRECTOR'),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -2137,7 +2203,7 @@ router.get('/activities', requireActiveUser, async (req: AuthRequest, res: Respo
 router.get(
   '/audit-logs',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER', 'OPERATIONS_ANALYST'),
+  requirePermission('audit.read'),
   async (req: AuthRequest, res: Response) => {
     try {
       const limit = req.query.limit ? Number(req.query.limit) : 100;
@@ -2157,9 +2223,10 @@ router.get(
 );
 
 // 20. Agency Settings
-router.get('/settings/agency', requireActiveUser, async (_req: AuthRequest, res: Response) => {
+router.get('/settings/agency', requireActiveUser, async (req: AuthRequest, res: Response) => {
   try {
-    const settings = await getDbAgencySettings();
+    // Org-scoped (MCA-030): a new org never sees legacy org settings.
+    const settings = await getDbAgencySettings(req.dbUser!.organizationId);
     return res.json({ settings });
   } catch (err: any) {
     return res.status(500).json({ error: 'Failed to fetch agency settings' });
@@ -2169,10 +2236,10 @@ router.get('/settings/agency', requireActiveUser, async (_req: AuthRequest, res:
 router.put(
   '/settings/agency',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR'),
+  requirePermission('settings.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const updated = await updateDbAgencySettings(req.body);
+      const updated = await updateDbAgencySettings(req.dbUser!.organizationId, req.body);
       return res.json({ settings: updated });
     } catch (err: any) {
       return res.status(500).json({ error: 'Failed to update agency settings' });
@@ -2271,68 +2338,38 @@ router.post('/import/google-sheet', requireActiveUser, async (req: AuthRequest, 
 // USER MANAGEMENT & INVITE FLOW
 // ==========================================
 
-// POST /api/users/invite - Create a new user invite
+// POST /api/users/invite - Create a new user invite (legacy alias of
+// POST /api/team/invite; same team.manage gate, seat cap and guards
+// via teamService so the old path cannot bypass them).
 router.post(
   '/users/invite',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('team.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const inviter = req.dbUser!;
       const { email, firstName, lastName, role } = req.body || {};
-
       if (!email || !firstName || !role) {
         return res.status(400).json({ error: 'Email, first name, and role are required' });
       }
-
-      const normalizedInviteRole = normalizeAppRole(String(role));
-      if (!normalizedInviteRole) {
-        return res.status(400).json({ error: 'Invalid role provided' });
-      }
-      if (normalizedInviteRole === 'AGENCY_DIRECTOR' && inviter.canonicalRole !== 'AGENCY_DIRECTOR') {
-        return res.status(403).json({ error: 'Forbidden: Only an Agency Director can invite another Agency Director' });
-      }
-
-      const existingUser = await findDbUserByEmail(String(email));
-      if (existingUser) {
-        return res.status(409).json({ error: 'Email already exists in the system' });
-      }
-
-      // MCA-008: only the SHA-256 hash is stored; plaintext lives in the link.
-      const inviteToken = crypto.randomUUID();
-      const inviteExpiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000);
-      const displayName = `${String(firstName).trim()} ${String(lastName || '').trim()}`.trim();
-
-      const newUser = await createDbInviteUser({
-        uid: `invite_${crypto.randomUUID()}`,
-        email: String(email).trim().toLowerCase(),
-        firstName: String(firstName).trim(),
-        lastName: lastName ? String(lastName).trim() : null,
-        displayName,
-        role: normalizedInviteRole,
-        inviteTokenHash: hashInviteToken(inviteToken),
-        inviteExpiresAt,
+      const result = await inviteMember({
         organizationId: inviter.organizationId,
-      });
-
-      await recordAudit(getAuditStore(), {
-        organizationId: inviter.organizationId, ...auditActorFromRequest(req),
-        action: 'user.invite', resourceType: 'user', resourceId: String(newUser.id),
-        newData: { email: newUser.email, role: normalizedInviteRole },
+        actor: { userId: inviter.id, email: inviter.email, role: inviter.canonicalRole },
+        ctx: { ip: req.ip || null, userAgent: req.headers['user-agent'] || null },
+        input: { email, firstName, lastName, role },
       });
       return res.json({
         success: true,
-        inviteLink: `/accept-invite?token=${inviteToken}`,
+        inviteLink: result.inviteLink,
         user: {
-          id: newUser.id,
-          email: newUser.email,
-          displayName: newUser.displayName,
-          role: newUser.role,
+          id: result.user.id,
+          email: result.user.email,
+          displayName: result.user.displayName,
+          role: result.user.role,
         },
       });
     } catch (error: any) {
-      console.error('Invite user error:', error);
-      return res.status(500).json({ error: 'Failed to create invite' });
+      return sendTeamError(res, error, 'Failed to create invite');
     }
   }
 );
@@ -2442,10 +2479,16 @@ router.post(
 router.get(
   '/users',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR', 'SALES_MANAGER'),
+  requirePermission('team.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const currentUser = req.dbUser!;
+      if (!db) {
+        // In-memory mode (dev/tests): same organisation scoping.
+        return res.json({
+          users: listInMemoryUsersForOrganization(currentUser.organizationId),
+        });
+      }
       const users = await db
         .select({
           id: schema.users.id,
@@ -2471,114 +2514,75 @@ router.get(
   }
 );
 
-// PUT /api/users/:id/role - Update user role (Director + same organization)
+// PUT /api/users/:id/role - Update user role (legacy alias of
+// PATCH /api/team/members/:id/role; team.manage + director/last-admin
+// guards in teamService).
 router.put(
   '/users/:id/role',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR'),
+  requirePermission('team.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const currentUser = req.dbUser!;
-      const { id } = req.params;
       const { role } = req.body || {};
-
       if (!role) {
         return res.status(400).json({ error: 'Role is required' });
       }
-      const canonicalRole = normalizeAppRole(role);
-      if (!canonicalRole) {
-        return res.status(400).json({ error: 'Invalid role provided' });
-      }
-      if (Number(id) === currentUser.id) {
-        return res.status(400).json({ error: 'Cannot update your own role' });
-      }
-
-      const targetUserResult = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.id, Number(id)))
-        .limit(1);
-
-      if (targetUserResult.length === 0) {
-        return res.status(404).json({ error: 'User not found' });
-      }
-      const targetUser = targetUserResult[0];
-      if (Number(targetUser.organizationId ?? 1) !== currentUser.organizationId) {
-        return res.status(403).json({ error: 'Forbidden: Cross-organization user modification denied' });
-      }
-
-      const [updatedUser] = await db
-        .update(schema.users)
-        .set({ role: canonicalRole, updatedAt: new Date() })
-        .where(eq(schema.users.id, Number(id)))
-        .returning();
-
+      const result = await changeMemberRole({
+        organizationId: currentUser.organizationId,
+        actor: { userId: currentUser.id, email: currentUser.email, role: currentUser.canonicalRole },
+        ctx: { ip: req.ip || null, userAgent: req.headers['user-agent'] || null },
+        userId: Number(req.params.id),
+        role,
+      });
       return res.json({
         success: true,
         user: {
-          id: updatedUser.id,
-          displayName: updatedUser.displayName,
-          email: updatedUser.email,
-          role: updatedUser.role,
+          id: result.user.id,
+          displayName: result.user.displayName,
+          email: result.user.email,
+          role: result.user.role,
         },
       });
     } catch (error: any) {
-      console.error('Update role error:', error);
-      return res.status(500).json({ error: 'Failed to update role' });
+      return sendTeamError(res, error, 'Failed to update role');
     }
   }
 );
 
-// PUT /api/users/:id/status - Update user status (Director + same organization)
+// PUT /api/users/:id/status - Update user status (legacy alias of
+// PATCH /api/team/members/:id/status; team.manage + guards in
+// teamService). Pending invites can no longer be force-activated
+// here — they must claim via the verified-email invite flow.
 router.put(
   '/users/:id/status',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR'),
+  requirePermission('team.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const currentUser = req.dbUser!;
-      const { id } = req.params;
       const { status } = req.body || {};
-
       if (!status || !['active', 'suspended', 'invited'].includes(status)) {
         return res.status(400).json({ error: 'Status must be "active", "suspended", or "invited"' });
       }
-      if (Number(id) === currentUser.id) {
-        return res.status(400).json({ error: 'Cannot suspend yourself' });
-      }
-
-      const targetUserResult = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.id, Number(id)))
-        .limit(1);
-
-      if (targetUserResult.length === 0) {
-        return res.status(404).json({ error: 'User not found' });
-      }
-      const targetUser = targetUserResult[0];
-      if (Number(targetUser.organizationId ?? 1) !== currentUser.organizationId) {
-        return res.status(403).json({ error: 'Forbidden: Cross-organization user modification denied' });
-      }
-
-      const [updatedUser] = await db
-        .update(schema.users)
-        .set({ status, updatedAt: new Date() })
-        .where(eq(schema.users.id, Number(id)))
-        .returning();
-
+      const result = await setMemberStatus({
+        organizationId: currentUser.organizationId,
+        actor: { userId: currentUser.id, email: currentUser.email, role: currentUser.canonicalRole },
+        ctx: { ip: req.ip || null, userAgent: req.headers['user-agent'] || null },
+        userId: Number(req.params.id),
+        status,
+      });
       return res.json({
         success: true,
         user: {
-          id: updatedUser.id,
-          displayName: updatedUser.displayName,
-          email: updatedUser.email,
-          status: updatedUser.status,
+          id: result.user.id,
+          displayName: result.user.displayName,
+          email: result.user.email,
+          status: result.user.status,
         },
       });
     } catch (error: any) {
-      console.error('Update status error:', error);
-      return res.status(500).json({ error: 'Failed to update status' });
+      return sendTeamError(res, error, 'Failed to update status');
     }
   }
 );

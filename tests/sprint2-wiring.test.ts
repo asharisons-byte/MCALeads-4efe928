@@ -77,21 +77,45 @@ test('MCA-018 cron drain requires secret; gate-blocked SMS job dead-letters, nev
   });
 });
 
-test('MCA-014 sender registry API rejects type mismatch, accepts verified toll-free', async () => {
+test('MCA-014 sender registry API rejects type mismatch; verification is attested (MCA-030)', async () => {
   const auth = setupTestAuth();
   await withServer(async (base) => {
     const headers = { 'Content-Type': 'application/json', ...auth.authHeaders };
     const bad = await fetch(`${base}/api/sender-identities`, {
       method: 'POST', headers,
-      body: JSON.stringify({ phoneE164: '+18333130053', senderType: '10dlc', channel: 'sms', verificationStatus: 'verified' }),
+      body: JSON.stringify({ phoneE164: '+18333130053', senderType: '10dlc', channel: 'sms' }),
     });
     assert.equal(bad.status, 400);
     assert.equal((await bad.json()).code, 'SENDER_TYPE_MISMATCH');
-    const good = await fetch(`${base}/api/sender-identities`, {
+    // No direct-to-verified creation: registration starts unverified.
+    const direct = await fetch(`${base}/api/sender-identities`, {
       method: 'POST', headers,
       body: JSON.stringify({ phoneE164: '+18333130053', senderType: 'toll_free', channel: 'both', verificationStatus: 'verified' }),
     });
+    assert.equal(direct.status, 400);
+    assert.equal((await direct.json()).code, 'SENDER_VERIFICATION_ATTESTATION_REQUIRED');
+    const good = await fetch(`${base}/api/sender-identities`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ phoneE164: '+18333130053', senderType: 'toll_free', channel: 'both' }),
+    });
     assert.equal(good.status, 201);
+    const sender = (await good.json()).sender;
+    assert.equal(sender.verificationStatus, 'unverified');
+    const pending = await fetch(`${base}/api/senders/${sender.id}`, {
+      method: 'PATCH', headers,
+      body: JSON.stringify({ verificationStatus: 'pending', evidenceNote: 'Submitted to Telnyx toll-free verification' }),
+    });
+    assert.equal(pending.status, 200);
+    const verified = await fetch(`${base}/api/senders/${sender.id}`, {
+      method: 'PATCH', headers,
+      body: JSON.stringify({
+        verificationStatus: 'verified',
+        evidenceNote: 'Telnyx portal shows toll-free verification approved',
+        proofReference: 'tfv-test-1',
+      }),
+    });
+    assert.equal(verified.status, 200);
+    assert.equal((await verified.json()).sender.verificationStatus, 'verified');
     const list = await fetch(`${base}/api/sender-identities`, { headers });
     assert.ok((await list.json()).senders.length >= 1);
   });

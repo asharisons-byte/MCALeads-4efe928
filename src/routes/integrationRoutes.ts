@@ -2,7 +2,7 @@ import express, { Response } from 'express';
 import {
   AuthRequest,
   requireActiveUser,
-  requireRoles,
+  requirePermission,
 } from '../middleware/auth.js';
 import {
   getDbWebhookEvents,
@@ -23,16 +23,15 @@ import { isPrivateOrRestrictedHostname } from '../utils/smsMedia.js';
 
 const router = express.Router();
 
-const INTEGRATION_ADMIN_ROLES = [
-  'AGENCY_DIRECTOR',
-  'SALES_MANAGER',
-  'OPERATIONS_ANALYST',
-] as const;
+// MCA-053: integrations.manage = director / sales manager / operations
+// analyst (the previous INTEGRATION_ADMIN_ROLES set). Webhook
+// simulation stays director-only via settings.manage.
+const integrationAdmins = requirePermission('integrations.manage');
 
 router.get(
   '/integrations/status',
   requireActiveUser,
-  requireRoles(...INTEGRATION_ADMIN_ROLES),
+  integrationAdmins,
   async (_req: AuthRequest, res: Response) => {
     try {
       const health = await getDbSystemHealth();
@@ -118,7 +117,7 @@ router.get(
 router.post(
   '/integrations/test/:service',
   requireActiveUser,
-  requireRoles(...INTEGRATION_ADMIN_ROLES),
+  integrationAdmins,
   async (req: AuthRequest, res: Response) => {
     const service = String(req.params.service || '').trim().toLowerCase();
     const started = Date.now();
@@ -196,7 +195,7 @@ router.post(
 router.get(
   '/integrations/webhooks/history',
   requireActiveUser,
-  requireRoles(...INTEGRATION_ADMIN_ROLES),
+  integrationAdmins,
   async (req: AuthRequest, res: Response) => {
     try {
       const rawLimit = Number(req.query.limit);
@@ -216,7 +215,7 @@ router.get(
 router.get(
   '/integrations/n8n/runs',
   requireActiveUser,
-  requireRoles(...INTEGRATION_ADMIN_ROLES),
+  integrationAdmins,
   async (_req: AuthRequest, res: Response) => {
     try {
       const runs = await getDbAutomationRuns();
@@ -231,7 +230,7 @@ router.get(
 router.post(
   '/integrations/n8n/trigger',
   requireActiveUser,
-  requireRoles(...INTEGRATION_ADMIN_ROLES),
+  integrationAdmins,
   async (req: AuthRequest, res: Response) => {
     try {
       const dbUser = req.dbUser!;
@@ -300,7 +299,7 @@ router.post(
 router.post(
   '/integrations/webhooks/simulate-sms',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR'),
+  requirePermission('settings.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const fromPhone = String(req.body?.fromPhone || req.body?.from || '').trim();
@@ -344,7 +343,7 @@ router.post(
 router.post(
   '/integrations/webhooks/simulate-voice',
   requireActiveUser,
-  requireRoles('AGENCY_DIRECTOR'),
+  requirePermission('settings.manage'),
   async (req: AuthRequest, res: Response) => {
     try {
       const eventType = String(req.body?.eventType || 'call.hangup').trim();

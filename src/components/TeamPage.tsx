@@ -22,6 +22,7 @@ import {
   Alert,
   CircularProgress,
   Tooltip,
+  TextField,
 } from '@mui/material';
 import BlockIcon from '@mui/icons-material/Block';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
@@ -31,19 +32,33 @@ import AssignmentIndIcon from '@mui/icons-material/AssignmentInd';
 import InviteMemberModal from './InviteMemberModal';
 
 import { auth } from '../lib/firebase';
-import { AppRole, ROLE_DISPLAY_TITLES, canAccessTeamManagement } from '../utils/roleUtils.js';
+import { AppRole, ROLE_DISPLAY_TITLES } from '../utils/roleUtils.js';
+import { hasPermission, permissionMatrixView } from '../utils/permissions.js';
 
 interface User {
   id: number;
-  uid: string;
   displayName: string;
   email: string;
   firstName: string | null;
   lastName: string | null;
   role: AppRole;
   status: string;
-  lastLoginAt: Date | null;
-  createdAt: Date;
+  lastLoginAt: string | null;
+  createdAt: string | null;
+  inviteExpiresAt?: string | null;
+  inviteExpired?: boolean;
+  deactivatedAt?: string | null;
+}
+
+interface SeatUsage {
+  used: number;
+  limit: number | null;
+  unlimited: boolean;
+  remaining: number | null;
+  planId: string;
+  planName: string | null;
+  subscriptionStatus: string;
+  grandfathered: boolean;
 }
 
 interface TeamPerformanceData {
@@ -101,6 +116,13 @@ const SALES_ROLES = ['SDR', 'ACCOUNT_EXECUTIVE', 'APPOINTMENT_SETTER', 'OUTREACH
 const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   const [activeTab, setActiveTab] = useState(0);
   const [users, setUsers] = useState<User[]>([]);
+  const [invites, setInvites] = useState<User[]>([]);
+  const [seats, setSeats] = useState<SeatUsage | null>(null);
+  const [teamError, setTeamError] = useState<string | null>(null);
+  const [teamNotice, setTeamNotice] = useState<string | null>(null);
+  const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [inviteForm, setInviteForm] = useState({ email: '', firstName: '', lastName: '', role: 'SDR' });
+  const [inviting, setInviting] = useState(false);
   const [performance, setPerformance] = useState<TeamPerformanceData | null>(null);
   const [logs, setLogs] = useState<AccessLog[]>([]);
   const [loading, setLoading] = useState(true);
@@ -131,23 +153,37 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   const [leadsFilter, setLeadsFilter] = useState<'all' | 'sophia' | 'unassigned' | 'assigned'>('all');
   const [leadsSearch, setLeadsSearch] = useState('');
 
-  const canInvite = currentUserRole === 'AGENCY_DIRECTOR' || currentUserRole === 'SALES_MANAGER';
-  const isManagement = ['AGENCY_DIRECTOR', 'SALES_MANAGER'].includes(currentUserRole as string);
+  // MCA-053: client gating mirrors the server permission matrix; the
+  // API re-checks team.manage on every call.
+  const canInvite = hasPermission(currentUserRole, 'team.manage');
+  const isManagement = canInvite;
+  const matrix = permissionMatrixView();
   const periods = ['Today', 'This Week', 'This Month', 'Last Month', 'All Time'];
 
   // ── Data fetching ────────────────────────────────────────────────────────
   const fetchUsers = useCallback(async () => {
     try {
       const token = await getCurrentToken();
-      const response = await fetch('/api/users', {
+      const response = await fetch('/api/team', {
         headers: { Authorization: `Bearer ${token}` },
       });
+      const data = await response.json().catch(() => ({}));
       if (response.ok) {
-        const data = await response.json();
-        setUsers(data.users || []);
+        setUsers(data.members || []);
+        setInvites(data.invites || []);
+        setSeats(data.seats || null);
+        setTeamError(null);
+      } else if (response.status === 403) {
+        setUsers([]);
+        setInvites([]);
+        setSeats(null);
+        setTeamError('Team management requires the team.manage permission (Agency Director or Sales Manager).');
+      } else {
+        setTeamError(data.error || 'Could not load the team.');
       }
     } catch (error) {
-      console.error('Failed to fetch users:', error);
+      console.error('Failed to fetch team:', error);
+      setTeamError('Could not load the team. Check your connection and retry.');
     }
   }, []);
 
@@ -301,39 +337,84 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   };
 
   // ── Role / status helpers ────────────────────────────────────────────────
+  const teamCall = async (path: string, method: string, body?: any) => {
+    const token = await getCurrentToken();
+    const response = await fetch(path, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      setTeamNotice(null);
+      setTeamError(data.error || 'Team action failed.');
+      return null;
+    }
+    setTeamError(null);
+    return data;
+  };
+
   const handleRoleChange = async (userId: number, newRole: string) => {
-    try {
-      const token = await getCurrentToken();
-      const response = await fetch(`/api/users/${userId}/role`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ role: newRole }),
-      });
-      if (response.ok) fetchUsers();
-      else {
-        const data = await response.json();
-        alert(data.error || 'Failed to update role');
-      }
-    } catch (error) {
-      console.error('Failed to update role:', error);
+    const data = await teamCall(`/api/team/members/${userId}/role`, 'PATCH', { role: newRole });
+    if (data) {
+      setTeamNotice(`Role updated to ${ROLE_DISPLAY_TITLES[newRole as AppRole] || newRole}.`);
+      fetchUsers();
     }
   };
 
   const handleStatusChange = async (userId: number, newStatus: string) => {
-    try {
-      const token = await getCurrentToken();
-      const response = await fetch(`/api/users/${userId}/status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ status: newStatus }),
-      });
-      if (response.ok) fetchUsers();
-      else {
-        const data = await response.json();
-        alert(data.error || 'Failed to update status');
-      }
-    } catch (error) {
-      console.error('Failed to update status:', error);
+    const data = await teamCall(`/api/team/members/${userId}/status`, 'PATCH', { status: newStatus });
+    if (data) {
+      setTeamNotice(newStatus === 'active' ? 'Member reactivated.' : 'Member suspended.');
+      fetchUsers();
+    }
+  };
+
+  const handleRemoveMember = async (user: User) => {
+    if (!window.confirm(`Remove ${user.displayName} (${user.email}) from the team? They will lose access immediately. Their history is kept.`)) return;
+    const data = await teamCall(`/api/team/members/${user.id}`, 'DELETE');
+    if (data) {
+      setTeamNotice(`${user.displayName} removed from the team.`);
+      fetchUsers();
+    }
+  };
+
+  const handleResendInvite = async (invite: User) => {
+    const data = await teamCall(`/api/team/invites/${invite.id}/resend`, 'POST');
+    if (data) {
+      setInviteLink(data.inviteLink || null);
+      setTeamNotice(`New invite link created for ${invite.email}. The previous link no longer works.`);
+      fetchUsers();
+    }
+  };
+
+  const handleRevokeInvite = async (invite: User) => {
+    if (!window.confirm(`Revoke the pending invite for ${invite.email}?`)) return;
+    const data = await teamCall(`/api/team/invites/${invite.id}/revoke`, 'POST');
+    if (data) {
+      setTeamNotice(`Invite for ${invite.email} revoked.`);
+      fetchUsers();
+    }
+  };
+
+  const handleInviteSubmit = async () => {
+    if (!inviteForm.email.trim()) {
+      setTeamError('Enter the invitee email address.');
+      return;
+    }
+    setInviting(true);
+    const data = await teamCall('/api/team/invite', 'POST', {
+      email: inviteForm.email.trim(),
+      firstName: inviteForm.firstName.trim(),
+      lastName: inviteForm.lastName.trim(),
+      role: inviteForm.role,
+    });
+    setInviting(false);
+    if (data) {
+      setInviteLink(data.inviteLink || null);
+      setTeamNotice(`Invite created for ${inviteForm.email.trim()}. Share the link below — no email is sent automatically.`);
+      setInviteForm({ email: '', firstName: '', lastName: '', role: 'SDR' });
+      fetchUsers();
     }
   };
 
@@ -344,7 +425,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
     return 'default';
   };
 
-  const formatDate = (date: Date | null) => {
+  const formatDate = (date: string | null) => {
     if (!date) return 'Never';
     return new Date(date).toLocaleDateString();
   };
@@ -365,80 +446,190 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
           <Tab label="Performance" />
           <Tab label="Access Logs" />
           <Tab label="Lead Assignment" />
+          <Tab label="Permissions" />
         </Tabs>
       </Card>
 
       {/* ─── TAB 0: MEMBERS ─────────────────────────────────────────────── */}
       {activeTab === 0 && (
-        <Card>
-          <Table>
-            <TableHead>
-              <TableRow>
-                <TableCell>Name</TableCell>
-                <TableCell>Email</TableCell>
-                <TableCell>Role</TableCell>
-                <TableCell>Status</TableCell>
-                <TableCell>Last Login</TableCell>
-                <TableCell>Actions</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {users
-                .slice(memberPage * memberRowsPerPage, memberPage * memberRowsPerPage + memberRowsPerPage)
-                .map((user) => (
-                  <TableRow key={user.id}>
-                    <TableCell>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        {user.displayName}
-                        <Chip label={ROLE_DISPLAY_TITLES[user.role] || user.role} size="small" color="primary" variant="outlined" />
-                      </Box>
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          {teamError && <Alert severity="error" onClose={() => setTeamError(null)}>{teamError}</Alert>}
+          {teamNotice && <Alert severity="success" onClose={() => setTeamNotice(null)}>{teamNotice}</Alert>}
+          {inviteLink && (
+            <Alert severity="info" onClose={() => setInviteLink(null)}>
+              Invite link (valid 72 hours, share it with the invitee):{' '}
+              <strong>{`${window.location.origin}${inviteLink}`}</strong>
+            </Alert>
+          )}
+          {seats && (
+            <Alert severity={seats.limit != null && seats.remaining === 0 ? 'warning' : 'info'}>
+              Seats: {seats.used} in use
+              {seats.unlimited
+                ? ` — unlimited on the ${seats.planName || seats.planId} plan${seats.grandfathered ? ' (grandfathered)' : ''}.`
+                : ` of ${seats.limit} on the ${seats.planName || seats.planId} plan (${seats.remaining} remaining).`}
+              {' '}Active members and pending invites count as seats; suspended/removed members and expired invites do not.
+            </Alert>
+          )}
+
+          {canInvite && (
+            <Card sx={{ p: 2 }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1.5 }}>Invite a team member</Typography>
+              <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'center' }}>
+                <TextField size="small" label="Email" type="email" value={inviteForm.email}
+                  onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })} sx={{ minWidth: 240 }} />
+                <TextField size="small" label="First name" value={inviteForm.firstName}
+                  onChange={(e) => setInviteForm({ ...inviteForm, firstName: e.target.value })} />
+                <TextField size="small" label="Last name" value={inviteForm.lastName}
+                  onChange={(e) => setInviteForm({ ...inviteForm, lastName: e.target.value })} />
+                <FormControl size="small" sx={{ minWidth: 200 }}>
+                  <InputLabel>Role</InputLabel>
+                  <Select label="Role" value={inviteForm.role}
+                    onChange={(e) => setInviteForm({ ...inviteForm, role: e.target.value })}>
+                    {Object.entries(ROLE_DISPLAY_TITLES).map(([value, label]) => (
+                      <MenuItem key={value} value={value}>{label}</MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+                <Button variant="contained" onClick={handleInviteSubmit} disabled={inviting || !inviteForm.email.trim()}>
+                  {inviting ? 'Inviting…' : 'Send invite'}
+                </Button>
+              </Box>
+              <Typography variant="caption" color="text.secondary">
+                Creates a 72-hour invite link to share manually. The invitee must sign in with a verified
+                email matching the invite to claim it.
+              </Typography>
+            </Card>
+          )}
+
+          <Card>
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableCell>Name</TableCell>
+                  <TableCell>Email</TableCell>
+                  <TableCell>Role</TableCell>
+                  <TableCell>Status</TableCell>
+                  <TableCell>Last Login</TableCell>
+                  <TableCell>Actions</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {users.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                      {canInvite ? 'No members yet.' : 'You do not have permission to view the team list.'}
                     </TableCell>
-                    <TableCell>{user.email}</TableCell>
+                  </TableRow>
+                )}
+                {users
+                  .slice(memberPage * memberRowsPerPage, memberPage * memberRowsPerPage + memberRowsPerPage)
+                  .map((user) => (
+                    <TableRow key={user.id}>
+                      <TableCell>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                          {user.displayName}
+                          <Chip label={ROLE_DISPLAY_TITLES[user.role] || user.role} size="small" color="primary" variant="outlined" />
+                          {user.deactivatedAt && <Chip label="removed" size="small" color="error" variant="outlined" />}
+                        </Box>
+                      </TableCell>
+                      <TableCell>{user.email}</TableCell>
+                      <TableCell>
+                        <FormControl size="small" sx={{ minWidth: 200 }}>
+                          <Select
+                            value={user.role}
+                            onChange={(e) => handleRoleChange(user.id, e.target.value)}
+                            disabled={user.status === 'suspended' || !canInvite}
+                          >
+                            {Object.entries(ROLE_DISPLAY_TITLES).map(([value, label]) => (
+                              <MenuItem key={value} value={value}>{label}</MenuItem>
+                            ))}
+                          </Select>
+                        </FormControl>
+                      </TableCell>
+                      <TableCell>
+                        <Chip label={user.status} color={getStatusColor(user.status) as any} size="small" />
+                      </TableCell>
+                      <TableCell>{formatDate(user.lastLoginAt)}</TableCell>
+                      <TableCell>
+                        <Tooltip title={user.status === 'active' ? 'Suspend member' : 'Reactivate member'}>
+                          <span>
+                            <IconButton
+                              size="small"
+                              onClick={() => handleStatusChange(user.id, user.status === 'active' ? 'suspended' : 'active')}
+                              disabled={!canInvite}
+                            >
+                              {user.status === 'active' ? <BlockIcon fontSize="small" /> : <CheckCircleIcon fontSize="small" color="success" />}
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                        {canInvite && !user.deactivatedAt && (
+                          <Button size="small" variant="outlined" color="error" onClick={() => handleRemoveMember(user)} sx={{ ml: 1, fontSize: '0.7rem', py: 0.3 }}>
+                            Remove
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+              </TableBody>
+            </Table>
+            <TablePagination
+              rowsPerPageOptions={[5, 10, 25]}
+              component="div"
+              count={users.length}
+              rowsPerPage={memberRowsPerPage}
+              page={memberPage}
+              onPageChange={(e, pg) => setMemberPage(pg)}
+              onRowsPerPageChange={(e) => { setMemberRowsPerPage(parseInt(e.target.value, 10)); setMemberPage(0); }}
+            />
+          </Card>
+
+          <Card>
+            <Box sx={{ p: 2, pb: 0 }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Pending invites</Typography>
+            </Box>
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableCell>Email</TableCell>
+                  <TableCell>Role</TableCell>
+                  <TableCell>Expires</TableCell>
+                  <TableCell>Actions</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {invites.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} align="center" sx={{ py: 3, color: 'text.secondary' }}>
+                      No pending invites.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {invites.map((invite) => (
+                  <TableRow key={invite.id}>
+                    <TableCell>{invite.email}</TableCell>
+                    <TableCell>{ROLE_DISPLAY_TITLES[invite.role] || invite.role}</TableCell>
                     <TableCell>
-                      <FormControl size="small" sx={{ minWidth: 200 }}>
-                        <Select
-                          value={user.role}
-                          onChange={(e) => handleRoleChange(user.id, e.target.value)}
-                          disabled={user.status === 'suspended' || !canInvite}
-                        >
-                          {Object.entries(ROLE_DISPLAY_TITLES).map(([value, label]) => (
-                            <MenuItem key={value} value={value}>{label}</MenuItem>
-                          ))}
-                        </Select>
-                      </FormControl>
+                      {invite.inviteExpiresAt ? new Date(invite.inviteExpiresAt).toLocaleString() : '—'}
+                      {invite.inviteExpired && <Chip label="expired" size="small" color="warning" sx={{ ml: 1 }} />}
                     </TableCell>
                     <TableCell>
-                      <Chip label={user.status} color={getStatusColor(user.status) as any} size="small" />
-                    </TableCell>
-                    <TableCell>{formatDate(user.lastLoginAt)}</TableCell>
-                    <TableCell>
-                      <IconButton
-                        size="small"
-                        onClick={() => handleStatusChange(user.id, user.status === 'active' ? 'suspended' : 'active')}
-                        disabled={user.status === 'invited' || !canInvite}
-                      >
-                        {user.status === 'active' ? <BlockIcon fontSize="small" /> : <CheckCircleIcon fontSize="small" color="success" />}
-                      </IconButton>
-                      {user.status === 'invited' && canInvite && (
-                        <Button size="small" variant="outlined" color="success" onClick={() => handleStatusChange(user.id, 'active')} sx={{ ml: 1, fontSize: '0.7rem', py: 0.3 }}>
-                          Activate
-                        </Button>
+                      {canInvite && (
+                        <>
+                          <Button size="small" variant="outlined" onClick={() => handleResendInvite(invite)} sx={{ fontSize: '0.7rem', py: 0.3 }}>
+                            Resend
+                          </Button>
+                          <Button size="small" variant="outlined" color="error" onClick={() => handleRevokeInvite(invite)} sx={{ ml: 1, fontSize: '0.7rem', py: 0.3 }}>
+                            Revoke
+                          </Button>
+                        </>
                       )}
                     </TableCell>
                   </TableRow>
                 ))}
-            </TableBody>
-          </Table>
-          <TablePagination
-            rowsPerPageOptions={[5, 10, 25]}
-            component="div"
-            count={users.length}
-            rowsPerPage={memberRowsPerPage}
-            page={memberPage}
-            onPageChange={(e, p) => setMemberPage(p)}
-            onRowsPerPageChange={(e) => { setMemberRowsPerPage(parseInt(e.target.value, 10)); setMemberPage(0); }}
-          />
-        </Card>
+              </TableBody>
+            </Table>
+          </Card>
+        </Box>
       )}
 
       {/* ─── TAB 1: PERFORMANCE ─────────────────────────────────────────── */}
@@ -764,6 +955,41 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
             />
           </Card>
         </Box>
+      )}
+
+      {/* ─── TAB 4: PERMISSION MATRIX ───────────────────────────────────── */}
+      {activeTab === 4 && (
+        <Card sx={{ overflowX: 'auto' }}>
+          <Box sx={{ p: 2, pb: 0 }}>
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Permission matrix</Typography>
+            <Typography variant="body2" color="text.secondary">
+              Enforced server-side on team, billing, sender, audit, export and delete routes.
+              Your role: {ROLE_DISPLAY_TITLES[currentUserRole] || currentUserRole}.
+            </Typography>
+          </Box>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Permission</TableCell>
+                {matrix.roles.map((r) => (
+                  <TableCell key={r.role} align="center">{r.label}</TableCell>
+                ))}
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {matrix.permissions.map((perm) => (
+                <TableRow key={perm.id}>
+                  <TableCell>{perm.label} <Typography variant="caption" color="text.secondary">({perm.id})</Typography></TableCell>
+                  {matrix.roles.map((r) => (
+                    <TableCell key={r.role} align="center">
+                      {r.permissions.includes(perm.id) ? '✓' : '—'}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Card>
       )}
 
       {/* ── Invite Modal ──────────────────────────────────────────────────── */}

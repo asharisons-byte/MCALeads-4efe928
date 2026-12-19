@@ -30,6 +30,16 @@ export interface SenderIdentity {
   brandId?: string | null;
   campaignId?: string | null;
   verifiedAt?: Date | null;
+  notes?: string | null;
+  /** Provider verification reference (e.g. Telnyx toll-free verification id). */
+  proofReference?: string | null;
+  /** Admin who attested the current verification status (MCA-030). */
+  attestedBy?: string | null;
+  attestedAt?: Date | null;
+  /** Evidence note supplied with the attested status change. */
+  evidenceNote?: string | null;
+  createdAt?: Date | null;
+  updatedAt?: Date | null;
 }
 
 const TOLL_FREE_AREA_CODES = new Set(['800', '833', '844', '855', '866', '877', '888']);

@@ -138,17 +138,64 @@ let inMemoryLeads: any[] = [];
 let inMemoryClients: any[] = [];
 let inMemoryActivities: any[] = [];
 let inMemoryAuditLogs: any[] = [];
-let inMemorySettings: any = {
-  id: 1,
-  companyName: 'Marketing Charm Agency',
-  productName: 'MCA Lead Agency Suite',
-  defaultSenderName: 'Sophia',
-  defaultAiAgent: 'Sophia',
-  currency: 'USD',
-  timezone: 'America/Los_Angeles',
-  createdAt: new Date(),
-  updatedAt: new Date(),
-};
+// Agency settings are per-organisation (MCA-030 Batch 3 residual): the
+// legacy org 1 keeps its branding defaults; every other org gets its
+// own row/defaults and must never see org 1's settings.
+const inMemorySettingsByOrg = new Map<number, any>();
+
+export function defaultAgencySettingsForOrg(organizationId: number): any {
+  const orgId = Number(organizationId) || 1;
+  if (orgId === 1) {
+    return {
+      id: 1,
+      organizationId: 1,
+      companyName: 'Marketing Charm Agency',
+      productName: 'MCA Lead Agency Suite',
+      companyLogo: null,
+      defaultSenderName: 'Sophia',
+      defaultAiAgent: 'Sophia',
+      currency: 'USD',
+      timezone: 'America/Los_Angeles',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+  }
+  return {
+    id: null,
+    organizationId: orgId,
+    companyName: '',
+    productName: 'MCA Lead Agency Suite',
+    companyLogo: null,
+    defaultSenderName: '',
+    defaultAiAgent: 'Sophia',
+    currency: 'USD',
+    timezone: 'UTC',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+function inMemorySettingsForOrg(organizationId: number): any {
+  const orgId = Number(organizationId) || 1;
+  let settings = inMemorySettingsByOrg.get(orgId);
+  if (!settings) {
+    settings = defaultAgencySettingsForOrg(orgId);
+    inMemorySettingsByOrg.set(orgId, settings);
+  }
+  return settings;
+}
+
+/** Seed a newly provisioned org's own settings (in-memory mirror). */
+export function seedInMemoryAgencySettings(organizationId: number, workspaceName: string) {
+  const settings = defaultAgencySettingsForOrg(organizationId);
+  settings.companyName = workspaceName;
+  settings.defaultSenderName = workspaceName;
+  inMemorySettingsByOrg.set(Number(organizationId), settings);
+}
+
+export function removeInMemoryAgencySettings(organizationId: number) {
+  inMemorySettingsByOrg.delete(Number(organizationId));
+}
 let inMemoryAiContent: any[] = [];
 let inMemoryWebhookEvents: any[] = [];
 let inMemoryAutomationRuns: any[] = [];
@@ -159,7 +206,7 @@ let inMemoryIntegrations: any[] = [
   { id: 4, provider: 'Gmail Workspace', integrationType: 'Email Outreach', status: 'Active', configurationReference: { oauth2: true }, lastSyncAt: new Date() },
   { id: 5, provider: 'n8n Automation', integrationType: 'Workflows', status: 'Connected', configurationReference: { webhookBus: 'active' }, lastSyncAt: new Date() },
 ];
-let inMemoryUsers: Array<{ id: number; uid: string; email: string; firstName?: string | null; lastName?: string | null; displayName: string; role: string; status: string; organizationId?: number; inviteToken?: string | null; inviteExpiresAt?: Date | null }> = [];
+let inMemoryUsers: Array<{ id: number; uid: string; email: string; firstName?: string | null; lastName?: string | null; displayName: string; role: string; status: string; organizationId?: number; inviteToken?: string | null; inviteExpiresAt?: Date | null; deactivatedAt?: Date | null; createdAt?: Date | null; lastLoginAt?: Date | null }> = [];
 let inMemorySmsReadStates: Array<{ id: number; smsMessageId: number; leadId: number; userId: number; isRead: boolean; readAt: Date | null; createdAt: Date }> = [];
 let inMemorySmsSendAttempts: Array<{
   id: number;
@@ -1455,6 +1502,9 @@ export async function createDbInviteUser(values: {
     organizationId: values.organizationId,
     inviteToken: values.inviteTokenHash,
     inviteExpiresAt: values.inviteExpiresAt,
+    deactivatedAt: null,
+    createdAt: new Date(),
+    lastLoginAt: null,
   };
   inMemoryUsers.push(created);
   return created;
@@ -1550,6 +1600,367 @@ export async function updateDbInviteUser(
   return user;
 }
 
+// --- Self-serve onboarding identity + counts (MCA-029) ---
+// Signup/status are pre-tenant bootstrap routes (the caller may have no
+// organisation yet), so identity lookup runs in 'service' RLS context —
+// the same bootstrap exception as resolveDbUserByAuth / invite claim.
+// Only the caller's own uid/email rows are read; tenant data queries
+// stay organisation-scoped.
+export interface OnboardingIdentityUser {
+  id: number;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  organizationId: number | null;
+  inviteExpiresAt: Date | null;
+}
+
+function shapeOnboardingIdentityUser(row: any): OnboardingIdentityUser {
+  return {
+    id: Number(row.id),
+    uid: String(row.uid || ''),
+    email: String(row.email || ''),
+    displayName: String(row.displayName || row.display_name || ''),
+    role: String(row.role || ''),
+    status: String(row.status || ''),
+    organizationId: row.organizationId != null ? Number(row.organizationId) : null,
+    inviteExpiresAt: row.inviteExpiresAt ? new Date(row.inviteExpiresAt) : null,
+  };
+}
+
+const ONBOARDING_USER_SELECT =
+  'SELECT id, uid, email, display_name AS "displayName", role, status, ' +
+  'organization_id AS "organizationId", invite_expires_at AS "inviteExpiresAt" FROM users';
+
+export async function lookupOnboardingIdentity(params: {
+  uid: string;
+  email?: string | null;
+}): Promise<{ byUid: OnboardingIdentityUser | null; byEmail: OnboardingIdentityUser | null }> {
+  const email = params.email?.trim().toLowerCase() || null;
+  if (isDbConfigured && db) {
+    return withOrganizationTransaction('service', async (client) => {
+      if (client) {
+        const uidRes = await client.query(`${ONBOARDING_USER_SELECT} WHERE uid = $1 LIMIT 1`, [
+          params.uid,
+        ]);
+        const byUid = uidRes.rows[0] ? shapeOnboardingIdentityUser(uidRes.rows[0]) : null;
+        let byEmail: OnboardingIdentityUser | null = null;
+        if (email) {
+          const emailRes = await client.query(
+            `${ONBOARDING_USER_SELECT} WHERE LOWER(email) = $1 LIMIT 1`,
+            [email]
+          );
+          byEmail = emailRes.rows[0] ? shapeOnboardingIdentityUser(emailRes.rows[0]) : null;
+        }
+        return { byUid, byEmail };
+      }
+      const uidRows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.uid, params.uid))
+        .limit(1);
+      const emailRows = email
+        ? await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
+        : [];
+      return {
+        byUid: uidRows[0] ? shapeOnboardingIdentityUser(uidRows[0]) : null,
+        byEmail: emailRows[0] ? shapeOnboardingIdentityUser(emailRows[0]) : null,
+      };
+    });
+  }
+  const byUidRow = inMemoryUsers.find((u) => u.uid === params.uid) || null;
+  const byEmailRow = email
+    ? inMemoryUsers.find((u) => u.email.toLowerCase() === email) || null
+    : null;
+  return {
+    byUid: byUidRow ? shapeOnboardingIdentityUser(byUidRow) : null,
+    byEmail: byEmailRow ? shapeOnboardingIdentityUser(byEmailRow) : null,
+  };
+}
+
+/** Register a provisioned admin in the in-memory mirror (no-DB mode). */
+export function registerInMemoryProvisionedUser(user: {
+  uid: string;
+  email: string;
+  displayName: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  role: string;
+  organizationId: number;
+}): OnboardingIdentityUser {
+  const created = {
+    id: inMemoryUsers.reduce((max, u) => Math.max(max, u.id), 0) + 1,
+    uid: user.uid,
+    email: user.email.toLowerCase(),
+    firstName: user.firstName ?? null,
+    lastName: user.lastName ?? null,
+    displayName: user.displayName,
+    role: user.role,
+    status: 'active',
+    organizationId: user.organizationId,
+    inviteToken: null,
+    inviteExpiresAt: null,
+    deactivatedAt: null,
+    createdAt: new Date(),
+    lastLoginAt: null,
+  };
+  inMemoryUsers.push(created);
+  return shapeOnboardingIdentityUser(created);
+}
+
+/** Org-scoped in-memory user list (team page fallback when no DB). */
+export function listInMemoryUsersForOrganization(organizationId: number) {
+  return inMemoryUsers
+    .filter((u) => Number(u.organizationId ?? 1) === organizationId)
+    .map((u) => ({
+      id: u.id,
+      uid: u.uid,
+      displayName: u.displayName,
+      email: u.email,
+      firstName: u.firstName ?? null,
+      lastName: u.lastName ?? null,
+      role: u.role,
+      status: u.status,
+      lastLoginAt: u.lastLoginAt ?? null,
+      createdAt: u.createdAt ?? null,
+      inviteExpiresAt: u.inviteExpiresAt ?? null,
+      deactivatedAt: u.deactivatedAt ?? null,
+    }));
+}
+
+
+// --- Team members / invites (MCA-053) ---
+// Organisation-scoped team reads/writes. Legacy rows with a NULL
+// organization_id belong to org 1 (same COALESCE rule as GET /users).
+// users.deactivated_at arrives with the MCA-053 section of migration
+// 0011; until it is applied, reads/writes fall back to status-only so
+// a legacy org is never locked out of team management.
+export interface TeamUserRecord {
+  id: number;
+  uid: string;
+  organizationId: number;
+  firstName: string | null;
+  lastName: string | null;
+  displayName: string;
+  email: string;
+  role: string;
+  status: string;
+  lastLoginAt: Date | null;
+  createdAt: Date | null;
+  inviteExpiresAt: Date | null;
+  deactivatedAt: Date | null;
+}
+
+function shapeTeamUser(row: any): TeamUserRecord {
+  return {
+    id: Number(row.id),
+    uid: String(row.uid || ''),
+    organizationId: Number(row.organizationId ?? 1),
+    firstName: row.firstName ?? null,
+    lastName: row.lastName ?? null,
+    displayName: String(row.displayName || row.email || ''),
+    email: String(row.email || ''),
+    role: String(row.role || ''),
+    status: String(row.status || ''),
+    lastLoginAt: row.lastLoginAt ? new Date(row.lastLoginAt) : null,
+    createdAt: row.createdAt ? new Date(row.createdAt) : null,
+    inviteExpiresAt: row.inviteExpiresAt ? new Date(row.inviteExpiresAt) : null,
+    deactivatedAt: row.deactivatedAt ? new Date(row.deactivatedAt) : null,
+  };
+}
+
+function isMissingDeactivatedAtColumn(err: any): boolean {
+  return err?.code === '42703' || /deactivated_at/.test(String(err?.message || ''));
+}
+
+const teamUserSelect = (withDeactivatedAt: boolean) => ({
+  id: schema.users.id,
+  uid: schema.users.uid,
+  organizationId: schema.users.organizationId,
+  firstName: schema.users.firstName,
+  lastName: schema.users.lastName,
+  displayName: schema.users.displayName,
+  email: schema.users.email,
+  role: schema.users.role,
+  status: schema.users.status,
+  lastLoginAt: schema.users.lastLoginAt,
+  createdAt: schema.users.createdAt,
+  inviteExpiresAt: schema.users.inviteExpiresAt,
+  ...(withDeactivatedAt ? { deactivatedAt: schema.users.deactivatedAt } : {}),
+});
+
+export async function listDbTeamUsers(organizationId: number): Promise<TeamUserRecord[]> {
+  if (db) {
+    const query = (withDeactivatedAt: boolean) =>
+      db!
+        .select(teamUserSelect(withDeactivatedAt))
+        .from(schema.users)
+        .where(sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`)
+        .orderBy(desc(schema.users.createdAt));
+    try {
+      return (await query(true)).map(shapeTeamUser);
+    } catch (err: any) {
+      if (!isMissingDeactivatedAtColumn(err)) throw err;
+      return (await query(false)).map(shapeTeamUser);
+    }
+  }
+  return inMemoryUsers
+    .filter((u) => Number(u.organizationId ?? 1) === organizationId)
+    .map(shapeTeamUser);
+}
+
+export async function getDbTeamUser(
+  organizationId: number,
+  userId: number
+): Promise<TeamUserRecord | null> {
+  const users = await listDbTeamUsers(organizationId);
+  return users.find((u) => u.id === userId) || null;
+}
+
+export interface TeamUserPatch {
+  uid?: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  displayName?: string;
+  role?: string;
+  status?: string;
+  inviteToken?: string | null;
+  inviteExpiresAt?: Date | null;
+  deactivatedAt?: Date | null;
+}
+
+/** Org-scoped team update; returns null when the row is not in the org. */
+export async function updateDbTeamUser(
+  organizationId: number,
+  userId: number,
+  patch: TeamUserPatch
+): Promise<TeamUserRecord | null> {
+  if (db) {
+    const run = async (values: Record<string, unknown>, withDeactivatedAt: boolean) => {
+      const rows = await db!
+        .update(schema.users)
+        .set({ ...values, updatedAt: new Date() } as any)
+        .where(
+          and(
+            eq(schema.users.id, userId),
+            sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`
+          )
+        )
+        .returning(teamUserSelect(withDeactivatedAt));
+      return rows[0] ? shapeTeamUser(rows[0]) : null;
+    };
+    try {
+      return await run({ ...patch }, true);
+    } catch (err: any) {
+      if (!isMissingDeactivatedAtColumn(err)) throw err;
+      const { deactivatedAt: _dropped, ...rest } = patch;
+      return run(rest, false);
+    }
+  }
+  const user = inMemoryUsers.find(
+    (u) => u.id === userId && Number(u.organizationId ?? 1) === organizationId
+  );
+  if (!user) return null;
+  Object.assign(user, patch);
+  return shapeTeamUser(user);
+}
+
+/**
+ * Hard-delete a never-claimed invite row (revoke). Claimed members are
+ * never deleted this way — removal soft-deactivates them instead.
+ */
+export async function deleteDbInvitedUser(
+  organizationId: number,
+  userId: number
+): Promise<boolean> {
+  if (db) {
+    const rows = await db
+      .delete(schema.users)
+      .where(
+        and(
+          eq(schema.users.id, userId),
+          eq(schema.users.status, 'invited'),
+          sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`
+        )
+      )
+      .returning({ id: schema.users.id });
+    return rows.length > 0;
+  }
+  const idx = inMemoryUsers.findIndex(
+    (u) =>
+      u.id === userId &&
+      u.status === 'invited' &&
+      Number(u.organizationId ?? 1) === organizationId
+  );
+  if (idx < 0) return false;
+  inMemoryUsers.splice(idx, 1);
+  return true;
+}
+
+export function removeInMemoryProvisionedUser(id: number): void {
+  inMemoryUsers = inMemoryUsers.filter((u) => u.id !== id);
+}
+
+/** Highest organisation id referenced by in-memory users (org 1 = legacy). */
+export function maxInMemoryOrganizationId(): number {
+  return inMemoryUsers.reduce(
+    (max, u) => Math.max(max, Number(u.organizationId ?? 0) || 0),
+    1
+  );
+}
+
+/**
+ * Org-scoped counts for onboarding checklist auto-detection. A null
+ * count means "could not be read" (e.g. table not migrated yet) — the
+ * step is then honestly not auto-completed rather than shown as zero.
+ */
+export async function getOnboardingAutoDetectCounts(organizationId: number): Promise<{
+  teamMembers: number | null;
+  leads: number | null;
+  consents: number | null;
+}> {
+  if (isDbConfigured && db) {
+    const countOrNull = async (query: () => Promise<any>): Promise<number | null> => {
+      try {
+        const res: any = await query();
+        const row = (res.rows || res)[0];
+        return row ? Number(row.n ?? row.count ?? 0) : 0;
+      } catch (err: any) {
+        console.warn('[onboarding] auto-detect count failed:', err?.message);
+        return null;
+      }
+    };
+    const [teamMembers, leads, consents] = await Promise.all([
+      countOrNull(() =>
+        db.execute(sql`SELECT count(*)::int AS n FROM users WHERE organization_id = ${organizationId}`)
+      ),
+      countOrNull(() =>
+        db.execute(
+          sql`SELECT count(*)::int AS n FROM leads WHERE organization_id = ${organizationId} AND deleted_at IS NULL`
+        )
+      ),
+      countOrNull(() =>
+        db.execute(
+          sql`SELECT count(*)::int AS n FROM contact_consents WHERE organization_id = ${organizationId}`
+        )
+      ),
+    ]);
+    return { teamMembers, leads, consents };
+  }
+  return {
+    teamMembers: inMemoryUsers.filter((u) => Number(u.organizationId ?? 0) === organizationId)
+      .length,
+    leads: inMemoryLeads.filter(
+      (l) => !l.deletedAt && Number(l.organizationId ?? 1) === organizationId
+    ).length,
+    consents: inMemoryContactConsents.filter(
+      (c) => Number(c.organizationId ?? 0) === organizationId
+    ).length,
+  };
+}
+
 export function __resetInMemorySmsTestState() {
   inMemoryLeads = [];
   inMemoryUsers = [];
@@ -1562,6 +1973,7 @@ export function __resetInMemorySmsTestState() {
   inMemorySmsSendAttempts = [];
   inMemorySmsOptOuts = [];
   inMemoryContactConsents = [];
+  inMemorySettingsByOrg.clear();
   inMemoryWebhookEvents = [];
   inMemoryDedupBackups = [];
   inMemoryDedupDismissals = new Map<string, number>();
@@ -6738,43 +7150,98 @@ export async function getDbAuditLogs(limit = 100, organizationId?: number) {
 // ==========================================
 // 7. AGENCY SETTINGS
 // ==========================================
-export async function getDbAgencySettings() {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
+const AGENCY_SETTINGS_FIELDS = [
+  'companyName',
+  'productName',
+  'companyLogo',
+  'defaultSenderName',
+  'defaultAiAgent',
+  'currency',
+  'timezone',
+] as const;
 
+export async function getDbAgencySettings(organizationId: number = 1) {
+  const orgId = Number(organizationId) || 1;
   if (isDbConfigured) {
     try {
-      const rows = await db.select().from(schema.agencySettings).limit(1);
-      if (rows && rows[0]) return rows[0];
+      const rows = await db
+        .select()
+        .from(schema.agencySettings)
+        .where(eq(schema.agencySettings.organizationId, orgId))
+        .limit(1);
+      if (rows && rows[0]) {
+        inMemorySettingsByOrg.set(orgId, rows[0]);
+        return rows[0];
+      }
+      // No row for THIS org: return this org's own defaults, never
+      // another organisation's (legacy) settings row.
+      return inMemorySettingsForOrg(orgId);
     } catch (error: any) {
       console.warn('getDbAgencySettings DB skipped:', error?.message);
     }
   }
-
-  return inMemorySettings;
+  return inMemorySettingsForOrg(orgId);
 }
 
-export async function updateDbAgencySettings(updates: any) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
-  Object.assign(inMemorySettings, updates, { updatedAt: new Date() });
+export async function updateDbAgencySettings(organizationId: number, updates: any) {
+  const orgId = Number(organizationId) || 1;
+  // Whitelist: callers can never overwrite id/organizationId or smuggle
+  // another org's identity into this org's row.
+  const clean: Record<string, unknown> = {};
+  for (const field of AGENCY_SETTINGS_FIELDS) {
+    if (updates && updates[field] !== undefined) clean[field] = updates[field];
+  }
+  const memory = inMemorySettingsForOrg(orgId);
+  Object.assign(memory, clean, { organizationId: orgId, updatedAt: new Date() });
 
   if (isDbConfigured) {
     try {
-      const current = await db.select().from(schema.agencySettings).limit(1);
+      const current = await db
+        .select()
+        .from(schema.agencySettings)
+        .where(eq(schema.agencySettings.organizationId, orgId))
+        .limit(1);
       if (current.length > 0) {
         const [updated] = await db
           .update(schema.agencySettings)
-          .set({ ...updates, updatedAt: new Date() })
-          .where(eq(schema.agencySettings.id, current[0].id))
+          .set({ ...clean, updatedAt: new Date() } as any)
+          .where(
+            and(
+              eq(schema.agencySettings.id, current[0].id),
+              eq(schema.agencySettings.organizationId, orgId)
+            )
+          )
           .returning();
-        return updated;
+        if (updated) {
+          inMemorySettingsByOrg.set(orgId, updated);
+          return updated;
+        }
+      } else {
+        const defaults = defaultAgencySettingsForOrg(orgId);
+        const [inserted] = await db
+          .insert(schema.agencySettings)
+          .values({
+            organizationId: orgId,
+            companyName: String(clean.companyName ?? defaults.companyName ?? ''),
+            productName: String(clean.productName ?? defaults.productName),
+            companyLogo: (clean.companyLogo as string) ?? null,
+            defaultSenderName: String(clean.defaultSenderName ?? defaults.defaultSenderName ?? ''),
+            defaultAiAgent: String(clean.defaultAiAgent ?? defaults.defaultAiAgent),
+            currency: String(clean.currency ?? defaults.currency),
+            timezone: String(clean.timezone ?? defaults.timezone),
+          })
+          .returning();
+        if (inserted) {
+          inMemorySettingsByOrg.set(orgId, inserted);
+          return inserted;
+        }
       }
     } catch (error: any) {
       console.warn('updateDbAgencySettings DB skipped:', error?.message);
     }
   }
 
-  return inMemorySettings;
+  return memory;
 }
 
 // ==========================================

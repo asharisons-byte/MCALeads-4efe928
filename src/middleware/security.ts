@@ -114,6 +114,12 @@ const ROUTE_LIMITS: RouteLimit[] = [
     test: (_m, p) => p.startsWith('/api/users/invite') || p.startsWith('/api/db/users/invite'),
   },
   {
+    name: 'onboarding-signup',
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    test: (m, p) => m === 'POST' && p === '/api/onboarding/signup',
+  },
+  {
     name: 'sms-send',
     windowMs: 60 * 1000,
     max: 120,
