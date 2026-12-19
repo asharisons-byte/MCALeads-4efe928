@@ -10,7 +10,9 @@ import { InMemoryAuditStore } from '../src/server/auditLog.js';
 import { createMigrationRouter } from '../src/routes/migrationRoutes.js';
 import {
   extractCreatedTables,
+  getMigrationStatus,
   getRegisteredMigration,
+  listRegisteredMigrations,
   migrationConfirmText,
   runMigration,
   splitSqlStatements,
@@ -978,8 +980,8 @@ test('0012 via API: status 21 tables, wrong confirm denied, APPLY 0012 completes
     assert.equal(statusBody.confirmText, 'APPLY 0012');
     assert.deepEqual(
       statusBody.available.map((m: any) => m.id),
-      ['0012', '0013'],
-      'both migrations listed, 0012 first'
+      ['0012', '0013', '0014'],
+      'all migrations listed in apply order'
     );
 
     const post = (payload: unknown) =>
@@ -1010,4 +1012,286 @@ test('0012 via API: status 21 tables, wrong confirm denied, APPLY 0012 completes
   const { entries } = await audit.list(1, { action: 'migration.run' });
   assert.ok(entries.some((e) => e.resourceId === '0012' && e.outcome === 'success'));
   assert.ok(entries.some((e) => e.resourceId === '0012' && e.outcome === 'denied'));
+});
+
+/**
+ * Migration 0014 (Sprint 6 batch D): API/portal tables for
+ * MCA-044/051 (batch A), MCA-049/050 (batch B), MCA-052/054
+ * (batch C). Hardened phased shape from the start like 0012/0013,
+ * registered in the runner after 0013, confirm "APPLY 0014".
+ */
+const migration0014 = getRegisteredMigration('0014')!;
+
+const TABLES_0014 = [
+  'ai_cost_entries', 'ai_budgets', 'ai_budget_alerts',
+  'ai_model_routing_policies', 'pii_redaction_policies',
+  'attribution_report_definitions', 'attribution_report_snapshots',
+  'api_keys', 'oauth_clients', 'webhook_subscriptions',
+  'webhook_deliveries', 'connector_configs', 'connector_sync_logs',
+  'calendar_events', 'portal_clients', 'portal_invites',
+  'portal_grants', 'portal_sessions', 'portal_approval_items',
+  'portal_feedback', 'portal_settings', 'support_tickets',
+  'support_ticket_messages',
+];
+
+test('0014 registry: 23 tables, bundled SQL identical to drizzle file, listed after 0013', () => {
+  assert.deepEqual([...migration0014.tables], TABLES_0014);
+  assert.deepEqual(extractCreatedTables(migration0014.sql), TABLES_0014);
+  const drizzleSql = fs.readFileSync(
+    path.join(process.cwd(), 'drizzle', migration0014.sourceFile),
+    'utf8'
+  );
+  assert.equal(migration0014.sql, drizzleSql, 'bundled SQL must match drizzle file byte-for-byte');
+  assert.equal(
+    crypto.createHash('sha256').update(drizzleSql, 'utf8').digest('hex'),
+    migration0014.sha256
+  );
+  // Phased shape: 23 creates + 23 add-column alters + 23 backfill/PK
+  // DO + 23 FK DO + 7 unique-index DO + 26 plain indexes + 23 RLS
+  // DO = 148 statements, 53 guarded FKs.
+  assert.equal(splitSqlStatements(migration0014.sql).length, 148);
+  assert.equal((migration0014.sql.match(/ADD CONSTRAINT/g) || []).length, 53);
+  assert.equal(migrationConfirmText('0014'), 'APPLY 0014');
+  assert.deepEqual(
+    listRegisteredMigrations().map((m) => m.id),
+    ['0012', '0013', '0014'],
+    'recommended apply order'
+  );
+});
+
+test('0014 columns match the three Sprint 6 repositories exactly', () => {
+  const snake = (f: string) =>
+    f.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  const repoTables: Record<string, string[]> = {};
+  for (const file of [
+    'src/db/costAttributionRepository.ts',
+    'src/db/publicApiRepository.ts',
+    'src/db/portalSupportRepository.ts',
+  ]) {
+    const src = fs.readFileSync(path.join(process.cwd(), file), 'utf8');
+    for (const m of src.matchAll(/spec\('([a-z_]+)',\s*\[([\s\S]*?)\]/g)) {
+      const fields = [...m[2].matchAll(/'([A-Za-z]+)'/g)].map((x) => snake(x[1]));
+      repoTables[m[1]] = ['id', 'organization_id', ...fields, 'created_at', 'updated_at'];
+    }
+  }
+  assert.equal(Object.keys(repoTables).length, 23);
+  for (const m of migration0014.sql.matchAll(
+    /CREATE TABLE IF NOT EXISTS "([a-z_]+)" \(([\s\S]*?)\n\);/g
+  )) {
+    const cols = [...m[2].matchAll(/^\s+"([a-z_]+)"/gm)].map((x) => x[1]);
+    assert.deepEqual(cols, repoTables[m[1]], `${m[1]} columns vs repository spec`);
+    // No inline FKs in phase 1; timestamps are plain timestamp like
+    // 0012/0013 (notes corrected from timestamptz in batch D).
+    assert.equal(m[2].includes('REFERENCES'), false, `${m[1]} inline FK`);
+    assert.equal(m[2].includes('timestamptz'), false, `${m[1]} timestamptz drift`);
+  }
+});
+
+test('0014 phased shape: columns before indexes/FKs/RLS, unique = ON CONFLICT targets, service RLS', () => {
+  const statements = splitSqlStatements(migration0014.sql);
+  const lastAddColumn = statements.reduce(
+    (acc, s, i) => (s.includes('ADD COLUMN IF NOT EXISTS') ? i : acc), -1
+  );
+  const firstIndex = statements.findIndex((s) => /CREATE (UNIQUE )?INDEX/.test(s));
+  const firstFk = statements.findIndex((s) => s.includes('ADD CONSTRAINT'));
+  const firstRls = statements.findIndex((s) => s.includes('ROW LEVEL SECURITY'));
+  assert.ok(lastAddColumn > 0 && lastAddColumn < firstIndex, 'columns before indexes');
+  assert.ok(lastAddColumn < firstFk, 'columns before foreign keys');
+  assert.ok(lastAddColumn < firstRls, 'columns before RLS');
+  for (let i = 0; i < statements.length; i += 1) {
+    const create = /CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)" \(([\s\S]*?)\n\);/.exec(statements[i]);
+    if (!create) continue;
+    const alter = statements[i + 1];
+    assert.match(alter, new RegExp(`^ALTER TABLE "${create[1]}"`));
+    for (const m of create[2].matchAll(/^\s+"([a-z0-9_]+)"/gm)) {
+      assert.ok(
+        alter.includes(`ADD COLUMN IF NOT EXISTS "${m[1]}"`),
+        `${create[1]}.${m[1]} missing from phase-1 alter`
+      );
+    }
+    // Added columns never carry NOT NULL (legacy rows must not fail).
+    assert.equal(/ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" [a-z ]+NOT NULL/.test(alter), false);
+  }
+  for (const s of statements) {
+    if (s.includes('CREATE UNIQUE INDEX')) {
+      assert.ok(s.includes('DO $mca$') && s.includes('MCA_MIGRATION_WARNING'), s.slice(0, 80));
+    }
+  }
+  // Exactly the repositories' ON CONFLICT targets are unique.
+  const uniqueTargets = [
+    ...migration0014.sql.matchAll(
+      /CREATE UNIQUE INDEX IF NOT EXISTS "[a-z0-9_]+"\s+ON "([a-z0-9_]+)" \(([^)]+)\)/g
+    ),
+  ].map((m) => `${m[1]}(${m[2].replace(/"/g, '').replace(/\s/g, '')})`).sort();
+  assert.deepEqual(uniqueTargets, [
+    'ai_budget_alerts(organization_id,budget_id,period_key,threshold_percent)',
+    'ai_cost_entries(organization_id,usage_record_id)',
+    'ai_model_routing_policies(organization_id,task_type)',
+    'calendar_events(organization_id,source_type,source_id)',
+    'oauth_clients(client_id)',
+    'pii_redaction_policies(organization_id)',
+    'webhook_deliveries(organization_id,idempotency_key)',
+  ]);
+  // Pre-org auth lookup indexes exist.
+  for (const idx of [
+    'api_keys_key_prefix_idx', 'oauth_clients_client_id_uniq',
+    'portal_invites_token_hash_idx', 'portal_sessions_token_hash_idx',
+  ]) {
+    assert.ok(migration0014.sql.includes(`"${idx}"`), `${idx} present`);
+  }
+  // FORCE RLS + tenant_isolation with 'service' allowance on all 23
+  // (service context is what the pre-org auth lookups run in).
+  assert.equal(
+    (migration0014.sql.match(/FORCE ROW LEVEL SECURITY/g) || []).length, 23);
+  assert.equal(
+    (migration0014.sql.match(/CREATE POLICY "tenant_isolation"/g) || []).length, 23);
+  assert.equal(
+    (migration0014.sql.match(/current_setting\(''app\.current_organization_id'', true\) = ''service''/g) || []).length,
+    46, 'USING + WITH CHECK service allowance per table');
+  // Additive only; secrets stored hashed/encrypted, never plain.
+  assert.equal(/DROP TABLE|DELETE FROM|TRUNCATE/.test(migration0014.sql), false);
+  for (const col of ['key_hash', 'client_secret_hash', 'token_hash', 'secret_encrypted']) {
+    assert.ok(migration0014.sql.includes(`"${col}"`), `${col} present`);
+  }
+  assert.equal(/"(api_key|client_secret|portal_token|signing_secret)"/.test(migration0014.sql), false);
+});
+
+test('0014 run against legacy partial tables completes; re-run idempotent', async () => {
+  const executor = new LegacyExecutor();
+  executor.columns.clear();
+  executor.columnTypes.clear();
+  // Truncated-first-run partials: tables exist, most columns missing.
+  executor.columns.set('api_keys', new Set(['id', 'organization_id', 'name']));
+  executor.columns.set('portal_sessions', new Set(['id']));
+  executor.columns.set('webhook_deliveries', new Set(['id', 'organization_id']));
+  executor.columns.set('ai_cost_entries', new Set(['id', 'organization_id', 'period_key']));
+  const result = await runMigration(executor, migration0014);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.statementsExecuted, 148);
+  assert.equal(result.warningCount, 0, result.warnings.join(' | '));
+  for (const table of TABLES_0014) {
+    assert.ok(executor.columns.has(table), `${table} present`);
+  }
+  // Partial tables gained every column their phase-1 alter lists.
+  for (const s of splitSqlStatements(migration0014.sql)) {
+    const alter = /^ALTER TABLE "([a-z0-9_]+)"/.exec(s);
+    if (!alter || !s.includes('ADD COLUMN IF NOT EXISTS')) continue;
+    for (const m of s.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z0-9_]+)"/g)) {
+      assert.ok(executor.columns.get(alter[1])!.has(m[1]), `${alter[1]}.${m[1]}`);
+    }
+  }
+  assert.ok(executor.columns.get('api_keys')!.has('key_hash'));
+  assert.ok(executor.columns.get('portal_sessions')!.has('token_hash'));
+  const rerun = await runMigration(executor, migration0014);
+  assert.equal(rerun.success, true);
+  assert.equal(rerun.statementsExecuted, 148);
+  assert.equal(rerun.warningCount, 0, rerun.warnings.join(' | '));
+});
+
+test('0014 guarded-step warnings surface (legacy duplicates + orphan FK), run still succeeds', async () => {
+  const executor = new LegacyExecutor();
+  executor.columns.clear();
+  executor.columnTypes.clear();
+  executor.warnOnUniqueIndex = 'oauth_clients_client_id_uniq';
+  executor.warnOnForeignKey = 'portal_grants.portal_client_id';
+  const result = await runMigration(executor, migration0014);
+  assert.equal(result.success, true);
+  assert.equal(result.warningCount, 2, result.warnings.join(' | '));
+  assert.match(result.warnings[0], /foreign key portal_grants\.portal_client_id -> portal_clients\.id/);
+  assert.match(result.warnings[1], /unique index oauth_clients_client_id_uniq/);
+});
+
+test('0014 status via runner: present/missing tables + leads counts', async () => {
+  const executor = new MockExecutor();
+  executor.present = new Set(['api_keys', 'portal_clients']);
+  executor.leadsTotal = 2;
+  executor.leadsInOrg = 2;
+  const status = await getMigrationStatus(executor, migration0014, 1);
+  assert.equal(status.expectedTables, 23);
+  assert.equal(status.presentCount, 2);
+  assert.equal(status.missingTables.length, 21);
+  assert.ok(status.missingTables.includes('support_tickets'));
+  assert.equal(status.complete, false);
+  assert.equal(status.leadsTotal, 2);
+});
+
+test('0014 via API: status 23 tables, wrong confirm denied, APPLY 0014 completes + audited', async () => {
+  const executor = new MockExecutor();
+  executor.leadsTotal = 5198;
+  executor.leadsInOrg = 5198;
+  const audit = new InMemoryAuditStore();
+  await withMigrationServer(executor, audit, async (base, headers) => {
+    const statusRes = await fetch(`${base}/api/admin/migrations/status?migration=0014`, {
+      headers,
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.status.expectedTables, 23);
+    assert.equal(statusBody.status.presentCount, 0);
+    assert.ok(statusBody.status.missingTables.includes('api_keys'));
+    assert.ok(statusBody.status.missingTables.includes('portal_sessions'));
+    assert.equal(statusBody.status.leadsTotal, 5198);
+    assert.equal(statusBody.confirmText, 'APPLY 0014');
+    assert.deepEqual(
+      statusBody.available.map((m: any) => m.id),
+      ['0012', '0013', '0014'],
+      'all migrations listed in apply order'
+    );
+
+    const post = (payload: unknown) =>
+      fetch(`${base}/api/admin/migrations/run`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    const wrong = await post({ migration: '0014', confirm: 'APPLY 0013' });
+    assert.equal(wrong.status, 400);
+    assert.equal((await wrong.json()).code, 'MIGRATION_CONFIRM_MISMATCH');
+    assert.equal(executor.executed.length, 0);
+
+    const run = await post({ migration: '0014', confirm: 'APPLY 0014' });
+    assert.equal(run.status, 200);
+    const runBody = await run.json();
+    assert.equal(runBody.success, true);
+    assert.equal(runBody.result.statementsExecuted, 148);
+    assert.equal(runBody.result.warningCount, 0);
+    assert.equal(runBody.status.presentCount, 23);
+    assert.equal(runBody.status.complete, true);
+    assert.equal(runBody.status.leadsTotal, 5198);
+    assert.equal(JSON.stringify(runBody).includes('CREATE TABLE'), false);
+
+    const rerun = await post({ migration: '0014', confirm: 'APPLY 0014' });
+    assert.equal(rerun.status, 200);
+    assert.equal((await rerun.json()).status.presentCount, 23);
+  });
+  const { entries } = await audit.list(1, { action: 'migration.run' });
+  assert.ok(entries.some((e) => e.resourceId === '0014' && e.outcome === 'success'));
+  assert.ok(entries.some((e) => e.resourceId === '0014' && e.outcome === 'denied'));
+});
+
+test('0014 service-context auth lookups + dead legacy portal removed (batch D)', () => {
+  const read = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+  // Pre-org lookups run in service RLS context; without this the
+  // FORCE-RLS policy would return zero rows once 0014 is applied.
+  const publicApi = read('src/server/publicApiService.ts');
+  assert.match(publicApi, /runWithServiceContext\(\(\) => authenticateApiCredentialInner/);
+  assert.match(publicApi, /runWithServiceContext\(\(\) => oauthTokenExchangeInner/);
+  const portal = read('src/server/portalService.ts');
+  assert.match(portal, /runWithServiceContext\(\(\) => acceptPortalInviteInner/);
+  assert.match(portal, /runWithServiceContext\(\(\) => authenticatePortalSessionInner/);
+  // Portal handler queries run in the resolved org context.
+  assert.match(
+    read('src/routes/portalSupportRoutes.ts'),
+    /runWithOrganizationContext\(req\.portal\.organizationId/
+  );
+  // Legacy localStorage portal files deleted, keys gone from src.
+  for (const rel of [
+    'src/components/client-portal/ClientPortalAgencyHub.tsx',
+    'src/components/client-portal/ClientLoginView.tsx',
+    'src/services/clientPortalService.ts',
+    'src/types/clientPortal.ts',
+  ]) {
+    assert.equal(fs.existsSync(path.join(process.cwd(), rel)), false, `${rel} deleted`);
+  }
+  assert.equal(read('src/types.ts').includes("from './types/clientPortal'"), false);
 });

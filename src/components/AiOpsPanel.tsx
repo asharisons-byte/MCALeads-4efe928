@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { authFetch } from '../lib/authHeaders.js';
+import { CostAttributionPanel } from './CostAttributionPanel.js';
 
 /**
  * Sprint 5 batch B UI (MCA-040..043): AI Ops.
@@ -586,6 +587,9 @@ export function AiOpsPanel() {
           </div>
         ))}
       </section>
+
+      {/* Sprint 6 batch A (MCA-044/051) */}
+      <CostAttributionPanel />
     </div>
   );
 }

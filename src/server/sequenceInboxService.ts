@@ -1161,6 +1161,24 @@ export async function handleInboundReply(params: {
       console.error('[automation] reply workflow trigger failed', err?.message || err);
     }
 
+    // MCA-049: conversation.reply webhook (lazy import; never throws
+    // into the inbound path, idempotent per external ref).
+    if (item) {
+      try {
+        const { emitWebhookEvent } = await import('./publicApiService.js');
+        await emitWebhookEvent({
+          organizationId: params.organizationId, eventType: 'conversation.reply',
+          data: {
+            leadId: lead.id, channel: params.channel, body: params.body,
+            externalRef: params.externalRef, optOut,
+          },
+          idempotencySuffix: `reply-${params.channel}-${params.externalRef}`,
+        });
+      } catch (err: any) {
+        console.error('[webhooks] conversation.reply emit failed', err?.message || err);
+      }
+    }
+
     return {
       recorded: Boolean(item), duplicate: !item, optOut,
       exitedEnrolments: exited, workflowRuns, storeAvailable: true,

@@ -5,6 +5,9 @@ import * as schema from '../db/schema.js';
 import { eq, and, sql, desc } from 'drizzle-orm';
 import { isRestrictedSalesRole } from '../db/repositoryShared.js';
 import ExcelJS from 'exceljs';
+import { effectivePiiPolicy, redactRecord } from '../server/piiRedaction.js';
+import { getAuditStore } from '../db/sprint2Repository.js';
+import { auditActorFromRequest, recordAudit } from '../server/auditLog.js';
 
 function escapeCsvCell(val: any): string {
   if (val === null || val === undefined) return '""';
@@ -310,6 +313,20 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
       };
     });
 
+    // MCA-044: export redaction per org PII policy (opt-in; default
+    // off so the legitimate export is unchanged). When applied, the
+    // redacted export is audited with the field list, never values.
+    const piiPolicy = await effectivePiiPolicy(userOrgId).catch(() => null);
+    let exportRows = mappedRows;
+    if (piiPolicy && piiPolicy.isActive && piiPolicy.applyToExports && piiPolicy.fields.length) {
+      exportRows = mappedRows.map((row) => redactRecord(row, piiPolicy, 'exports'));
+      await recordAudit(getAuditStore(), {
+        organizationId: userOrgId, ...auditActorFromRequest(req),
+        action: 'sms.export.redacted', resourceType: 'sms', resourceId: 'export',
+        newData: { fields: piiPolicy.fields, maskStyle: piiPolicy.maskStyle, rowCount: exportRows.length, format },
+      });
+    }
+
     const dateSuffix = new Date().toISOString().slice(0, 10);
     const safeFilter = filter.toLowerCase();
 
@@ -339,7 +356,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
       const csvLines: string[] = [];
       csvLines.push(headers.map(escapeCsvCell).join(','));
 
-      for (const row of mappedRows) {
+      for (const row of exportRows) {
         const line = headers.map((h) => escapeCsvCell((row as any)[h])).join(',');
         csvLines.push(line);
       }
@@ -381,7 +398,7 @@ export async function smsExportHandler(req: AuthRequest, res: Response) {
         { header: 'Error Details', key: 'Error Details', width: 30 },
       ];
 
-      for (const row of mappedRows) {
+      for (const row of exportRows) {
         sheet.addRow(row);
       }
 

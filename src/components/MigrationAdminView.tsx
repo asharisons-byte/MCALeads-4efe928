@@ -45,7 +45,7 @@ interface RunResult {
   warningCount?: number;
 }
 
-const MIGRATION_IDS = ['0012', '0013'] as const;
+const MIGRATION_IDS = ['0012', '0013', '0014'] as const;
 
 export function MigrationAdminView() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
@@ -184,10 +184,14 @@ export function MigrationAdminView() {
         <span className="font-medium text-slate-100">Recommended order:</span>{' '}
         apply <span className="font-mono">0012</span> (Sprint 4 lead
         management) first, then <span className="font-mono">0013</span>{' '}
-        (Sprint 5 calling + AI). If 0013 already ran with foreign-key
+        (Sprint 5 calling + AI), then <span className="font-mono">0014</span>{' '}
+        (Sprint 6 API keys/OAuth/webhooks, connectors, client portal,
+        support, AI cost ledger). If 0013 already ran with foreign-key
         warnings naming <span className="font-mono">lead_segments</span> or{' '}
         <span className="font-mono">campaigns</span>, apply 0012 and then
-        re-run 0013 to add those foreign keys.
+        re-run 0013 to add those foreign keys. Until 0014 is applied, the
+        Sprint 6 tabs show storage-unavailable states and API-key/portal
+        sign-in fails closed — core CRM is unaffected.
       </div>
 
       {!loading &&

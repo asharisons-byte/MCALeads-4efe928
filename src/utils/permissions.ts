@@ -45,6 +45,10 @@
  *   OUTREACH_SPECIALIST) and CLIENT_SUCCESS: day-to-day lead work, SMS
  *   and (except Client Success) AI calls; no export, delete, billing,
  *   team, sender, settings or audit access.
+ * - portal.manage / support.manage (Sprint 6 batch C, MCA-052/054):
+ *   director + sales manager own portal invites/grants/approvals and
+ *   the support-ticket status workflow; any active org member can
+ *   read help/status and create/view their own tickets.
  * - Unknown roles get no permissions (fail closed on gated routes;
  *   ungated own-data routes still require an active org member).
  */
@@ -75,6 +79,8 @@ export const PERMISSIONS = [
   'migrations.manage',
   'audit.read',
   'integrations.manage',
+  'portal.manage',
+  'support.manage',
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -103,6 +109,8 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'migrations.manage': 'Run database migrations (Agency Director only)',
   'audit.read': 'Read audit log',
   'integrations.manage': 'Manage integrations',
+  'portal.manage': 'Manage client portal invites, grants and approvals',
+  'support.manage': 'Manage support tickets (status workflow, internal notes)',
 };
 
 const ALL: Permission[] = [...PERMISSIONS];
@@ -131,6 +139,8 @@ export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
     'sender.manage',
     'audit.read',
     'integrations.manage',
+    'portal.manage',
+    'support.manage',
   ],
   SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
   ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],

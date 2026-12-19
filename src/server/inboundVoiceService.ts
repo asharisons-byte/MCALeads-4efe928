@@ -1686,7 +1686,7 @@ export async function syncAgentCallResult(auth: AgentAuthResult, input: any) {
     }).catch(() => null);
   }
   if (disposition) {
-    await insertCallDispositionRecord({
+    const dispositionRecord = await insertCallDispositionRecord({
       id: null, organizationId, leadId,
       inboundCallId: inboundCall?.id ?? null, dialerItemId: null,
       disposition, note: summary,
@@ -1694,6 +1694,22 @@ export async function syncAgentCallResult(auth: AgentAuthResult, input: any) {
       recordedByLabel: `Sophia agent (${auth.agent?.agentKey || 'home-pc'})`,
       createdAt: null, updatedAt: null,
     }).catch(() => null);
+    // MCA-050: appointment_booked queues calendar/connector sync +
+    // meeting.booked webhook; never throws into the sync path.
+    if (disposition === 'appointment_booked') {
+      try {
+        const { onMeetingBooked } = await import('./connectorService.js');
+        await onMeetingBooked({
+          organizationId, leadId,
+          dispositionRecordId: dispositionRecord?.id ?? null,
+          sourceRef: `agent-sync-${inserted.id}`,
+          note: summary,
+          startsAt: input?.meetingStartsAt ? new Date(input.meetingStartsAt) : undefined,
+        });
+      } catch (err: any) {
+        console.error('[connectors] meeting-booked hook failed', err?.message || err);
+      }
+    }
   }
   await logLeadTimeline({
     organizationId, leadId,

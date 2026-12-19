@@ -8,7 +8,6 @@ import {
   ProposalStatus,
   AuditStatus,
 } from '../types';
-import { ClientPortalUser } from '../types/clientPortal';
 import {
   getAudits,
   getProposals,
@@ -51,14 +50,12 @@ interface AuditsProposalsViewProps {
   leads: Lead[];
   onSelectLead?: (lead: Lead) => void;
   onRefreshLeads?: () => void;
-  onLaunchClientPortal?: (user: ClientPortalUser) => void;
 }
 
 export const AuditsProposalsView: React.FC<AuditsProposalsViewProps> = ({
   leads,
   onSelectLead,
   onRefreshLeads,
-  onLaunchClientPortal,
 }) => {
   const [subTab, setSubTab] = useState<'overview' | 'audits' | 'proposals' | 'clients' | 'packages'>('overview');
 
@@ -910,7 +907,6 @@ export const AuditsProposalsView: React.FC<AuditsProposalsViewProps> = ({
           client={selectedClient}
           onClose={() => setSelectedClient(null)}
           onUpdate={refreshData}
-          onLaunchPortal={onLaunchClientPortal}
         />
       )}
 

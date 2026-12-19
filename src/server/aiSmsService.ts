@@ -58,6 +58,8 @@ import {
   requireOrgLead,
   type AutomationLead,
 } from './automationCore.js';
+import { checkAiBudget, resolveModelForTask } from './aiCostService.js';
+import { effectivePiiPolicy, redactRecord, redactText } from './piiRedaction.js';
 
 export const AI_SMS_MODES: AiSmsMode[] = ['off', 'suggest', 'approve', 'auto'];
 
@@ -305,7 +307,12 @@ async function callProvider(
   settings: AiSmsSettings,
   lead: AutomationLead,
   inboundText: string | null,
-  prompt: string
+  prompt: string,
+  // MCA-044: redacted lead copy + routing-policy model preference.
+  // The provider decides what actually runs; its reported model is
+  // what gets recorded. preferredModel is null when unconfigured.
+  promptLead?: Record<string, unknown>,
+  preferredModel?: string | null
 ): Promise<ProviderDraft> {
   const doFetch = fetchOverride ?? fetch;
   const controller = new AbortController();
@@ -324,12 +331,13 @@ async function callProvider(
         configVersion: settings.configVersion,
         disclosureText: settings.aiDisclosureText,
         knowledgeRefs: settings.knowledgeRefs ?? [],
-        lead: {
+        lead: promptLead ?? {
           id: lead.id, businessName: lead.businessName,
           contactName: lead.contactName, city: lead.city, state: lead.state,
           niche: lead.niche, pipelineStage: lead.pipelineStage,
         },
         inboundText,
+        preferredModel: preferredModel ?? null,
       }),
       signal: controller.signal,
     });
@@ -418,7 +426,36 @@ export async function generateAiSmsDraft(
   const inboundText = String(input?.inboundText || '').trim().slice(0, 2000) || null;
   const settings = await getOrCreateAiSmsSettings(organizationId);
   const provider = aiSmsProviderConfig(opts.env);
-  const prompt = buildPrompt(settings, lead, inboundText);
+  // MCA-044: the prompt sent to the provider (and stored as the
+  // trace) is a redacted copy per the org PII policy. Stored lead
+  // data is untouched; the lead payload in callProvider is redacted
+  // the same way.
+  const piiPolicy = await effectivePiiPolicy(organizationId);
+  const knownPii = {
+    phone: lead.phoneE164 || lead.phone,
+    email: lead.email,
+    contact_name: lead.contactName,
+    business_name: lead.businessName,
+  };
+  const prompt = piiPolicy.applyToPrompts
+    ? redactText(buildPrompt(settings, lead, inboundText), piiPolicy, knownPii)
+    : buildPrompt(settings, lead, inboundText);
+  const promptLead = piiPolicy.applyToPrompts
+    ? redactRecord(
+        {
+          id: lead.id, businessName: lead.businessName,
+          contactName: lead.contactName, city: lead.city, state: lead.state,
+          niche: lead.niche, pipelineStage: lead.pipelineStage,
+        },
+        piiPolicy, 'prompts')
+    : {
+        id: lead.id, businessName: lead.businessName,
+        contactName: lead.contactName, city: lead.city, state: lead.state,
+        niche: lead.niche, pipelineStage: lead.pipelineStage,
+      };
+  const promptInboundText = inboundText && piiPolicy.applyToPrompts
+    ? redactText(inboundText, piiPolicy, knownPii)
+    : inboundText;
 
   const base: AiSmsDraft = {
     id: null, organizationId, leadId: lead.id, mode: settings.mode,
@@ -464,9 +501,31 @@ export async function generateAiSmsDraft(
     };
   }
 
+  // MCA-044 budget gate: AI-spend action, fail closed when an active
+  // blocking budget is reached/unverifiable. Core CRM unaffected.
+  const budget = await checkAiBudget({
+    organizationId, action: 'ai_sms.draft.generate', actor, ctx,
+    now: opts.now, env: opts.env,
+  });
+  if (!budget.allowed) {
+    const blocked = await insertAiSmsDraft({
+      ...base, status: 'blocked',
+      gateCode: budget.code,
+      gateReason: budget.reason,
+    });
+    await auditCalling(organizationId, actor, ctx, 'ai_sms.draft.generate',
+      'ai_sms_draft', String(blocked!.id), 'denied', budget.code,
+      { leadId: lead.id, budgetId: budget.budgetId, spentUsd: budget.spentUsd, limitUsd: budget.limitUsd });
+    throw callingForbidden(budget.reason, budget.code);
+  }
+  const routing = await resolveModelForTask(organizationId, 'sms_draft', opts.env)
+    .catch(() => null);
+
   let provided: ProviderDraft;
   try {
-    provided = await callProvider(provider, settings, lead, inboundText, prompt);
+    provided = await callProvider(
+      provider, settings, lead, promptInboundText, prompt,
+      promptLead as Record<string, unknown>, routing?.model ?? null);
   } catch (err: any) {
     const failed = await insertAiSmsDraft({
       ...base, status: 'failed',

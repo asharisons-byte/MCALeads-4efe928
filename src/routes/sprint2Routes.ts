@@ -35,6 +35,8 @@ import { powerDialerJobHandler } from '../server/powerDialerService.js';
 import { agentRunJobHandler } from '../server/agentRuntimeService.js';
 import { sequenceStepJobHandler } from '../server/sequenceInboxService.js';
 import { workflowRunJobHandler } from '../server/workflowService.js';
+import { webhookDeliveryJobHandler } from '../server/publicApiService.js';
+import { connectorSyncJobHandler } from '../server/connectorService.js';
 
 export interface Sprint2RouteDeps {
   /** Execute one SMS dispatch with a synthetic request; returns status+body. */
@@ -207,6 +209,11 @@ export function createSprint2Router(deps: Sprint2RouteDeps) {
         // execution; external actions queue on the gated queues.
         sequence_step: sequenceStepJobHandler,
         workflow_run: workflowRunJobHandler,
+        // MCA-049/050: signed webhook deliveries (UNKNOWN-parked on
+        // timeout) + calendar/CRM connector syncs (honest
+        // not_configured outcomes recorded, never faked).
+        webhook_delivery: webhookDeliveryJobHandler,
+        connector_sync: connectorSyncJobHandler,
       }, { workerId: `cron-${process.pid}`, maxJobs })
     );
     return res.json({ success: true, ...stats, ranAt: new Date().toISOString() });

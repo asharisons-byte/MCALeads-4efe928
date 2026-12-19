@@ -91,6 +91,9 @@ import { createCampaignEmailRecordingRouter } from './src/routes/campaignEmailRe
 import { createCallingRouter } from './src/routes/callingRoutes.js';
 import { createAiOpsRouter } from './src/routes/aiOpsRoutes.js';
 import { createAutomationRouter } from './src/routes/automationRoutes.js';
+import { createCostAttributionRouter } from './src/routes/costAttributionRoutes.js';
+import { createPublicApiRouter } from './src/routes/publicApiRoutes.js';
+import { createPortalSupportRouter } from './src/routes/portalSupportRoutes.js';
 import { createMigrationRouter } from './src/routes/migrationRoutes.js';
 import { handleInboundReply } from './src/server/sequenceInboxService.js';
 import {
@@ -1826,7 +1829,7 @@ app.use('/api', createSprint2Router({
       dbUser: {
         id: actor.id ?? job.createdByUserId,
         email: actor.email || null,
-        role: actor.role || 'Sales',
+        role: actor.role || 'Admin',
         organizationId: job.organizationId,
       },
       headers: {},
@@ -1907,6 +1910,25 @@ app.use(createAiOpsRouter());
 // root for the cron no-reply sweep; tenant API under
 // /api/automation/*.
 app.use(createAutomationRouter());
+
+// Sprint 6 batch A (MCA-044/051): AI cost ledger + budgets + model
+// routing + PII redaction policy, attribution + cost-per-meeting +
+// report definitions/snapshots. Tenant API under /api/ai-cost/* and
+// /api/attribution/*; reads degrade pre-0014, mutations fail closed.
+app.use('/api', createCostAttributionRouter());
+
+// Sprint 6 batch B (MCA-049/050): public API v1 (API keys / OAuth,
+// scoped, per-credential rate limited, plan-gated), webhook
+// subscriptions on the durable queue, calendar/CRM connector
+// framework. Management under /api/integrations/api|connectors/*;
+// credential auth fails closed pre-0014.
+app.use('/api', createPublicApiRouter());
+
+// Sprint 6 batch C (MCA-052/054): server-side client portal
+// (grant-scoped external viewers, magic-link invites, signed
+// sessions, audited) + help centre / live status / support tickets.
+// Portal auth fails closed pre-0014 / unconfigured signing secret.
+app.use('/api', createPortalSupportRouter());
 
 // Sprint 5 follow-up: server-side migration runner. Director-only,
 // exact typed confirmation, audited; replaces manual Neon SQL-editor

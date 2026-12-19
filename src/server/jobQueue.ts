@@ -23,7 +23,11 @@
 export type JobType =
   | 'sms' | 'ai_call' | 'email' | 'lead_import' | 'power_dialer' | 'agent_run'
   // Sprint 5 batch C (MCA-047/048): durable sequence steps + workflow runs.
-  | 'sequence_step' | 'workflow_run';
+  | 'sequence_step' | 'workflow_run'
+  // Sprint 6 batch B (MCA-049/050): signed webhook deliveries + connector
+  // syncs (calendar/CRM). Payloads carry ids only; handlers re-load the
+  // org-scoped delivery/config rows and re-check configuration at run time.
+  | 'webhook_delivery' | 'connector_sync';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'

@@ -39,9 +39,10 @@ import {
   AutomationRunRecord,
   IntegrationTestResult,
 } from '../services/integrationService';
+import { ApiIntegrationsPanel } from './ApiIntegrationsPanel';
 
 export const IntegrationsView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'status' | 'testing' | 'webhooks' | 'automations'>('status');
+  const [activeTab, setActiveTab] = useState<'status' | 'testing' | 'webhooks' | 'automations' | 'api'>('status');
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
   const [statusData, setStatusData] = useState<Record<string, IntegrationItem>>({});
   const [testingService, setTestingService] = useState<string | null>(null);
@@ -350,6 +351,18 @@ export const IntegrationsView: React.FC = () => {
         </button>
 
         <button
+          onClick={() => setActiveTab('api')}
+          className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition-all ${
+            activeTab === 'api'
+              ? 'border-indigo-500 text-indigo-400 bg-indigo-500/5'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Terminal className="w-4 h-4" />
+          <span>API &amp; Connectors</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('automations')}
           className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition-all ${
             activeTab === 'automations'
@@ -361,6 +374,8 @@ export const IntegrationsView: React.FC = () => {
           <span>n8n Workflow Runs ({automationRuns.length})</span>
         </button>
       </div>
+
+      {activeTab === 'api' && <ApiIntegrationsPanel />}
 
       {/* TAB 1: INTEGRATION STATUS PANEL */}
       {activeTab === 'status' && (
