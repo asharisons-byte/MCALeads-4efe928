@@ -71,6 +71,7 @@ import {
   insertInboundRoutingConfig,
   insertSophiaAgent,
   insertVoicemailMessage,
+  isUuidString,
   listAgentCallSyncs,
   listCallFollowupTasks,
   listCallNotifications,
@@ -545,7 +546,11 @@ export async function listRoutingConfigsView(
   const calls = await listInboundCalls(organizationId).catch(() => [] as InboundCall[]);
   const lastSipCall = [...calls]
     .filter((c) => c.transport === 'sip_trunk')
-    .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0] ?? null;
+    .sort(
+      (a, b) =>
+        (b.startedAt?.getTime() ?? b.createdAt?.getTime() ?? 0) -
+        (a.startedAt?.getTime() ?? a.createdAt?.getTime() ?? 0)
+    )[0] ?? null;
   return {
     storeAvailable,
     configs: configs.map(publicRoutingConfig),
@@ -943,7 +948,7 @@ async function createMissedCallTaskAndNotification(params: {
 export interface InboundEventResult {
   handled: boolean;
   organizationId?: number;
-  inboundCallId?: number | null;
+  inboundCallId?: string | null;
   decision?: InboundRoutingDecision;
   reason?: string;
   commands?: CallControlResult[];
@@ -1573,7 +1578,10 @@ export async function syncAgentCallResult(auth: AgentAuthResult, input: any) {
   const externalCallId =
     String(input?.callControlId || input?.externalCallId || '').trim() || null;
   if (input?.inboundCallId != null) {
-    inboundCall = await getInboundCall(organizationId, Number(input.inboundCallId));
+    if (!isUuidString(input.inboundCallId)) {
+      throw callingBad('inboundCallId must be a UUID', 'INBOUND_CALL_ID_INVALID');
+    }
+    inboundCall = await getInboundCall(organizationId, input.inboundCallId.trim());
     if (!inboundCall) throw callingNotFound('Inbound call');
   } else if (externalCallId) {
     inboundCall =
@@ -1774,7 +1782,9 @@ export async function listInboundCallsView(organizationId: number, limit = 100) 
   const { data, storeAvailable } = await readDegradingCalling(
     () => listInboundCalls(organizationId), [] as InboundCall[]
   );
-  const sorted = [...data].sort((a, b) => (b.id ?? 0) - (a.id ?? 0));
+  const sorted = [...data].sort(
+    (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
+  );
   return {
     storeAvailable,
     total: sorted.length,

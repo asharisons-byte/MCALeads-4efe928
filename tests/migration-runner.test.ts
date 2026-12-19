@@ -17,6 +17,23 @@ import {
   type MigrationExecutor,
 } from '../src/server/migrationRunner.js';
 import { hasPermission } from '../src/utils/permissions.js';
+import {
+  __resetMemoryCallingForTest,
+  getInboundCall,
+  insertAgentCallSync,
+  insertCallDispositionRecord,
+  insertCallFollowupTask,
+  insertHumanHandoffRequest,
+  insertInboundCall,
+  insertVoicemailMessage,
+  isUuidString,
+  listAgentCallSyncs,
+  listCallDispositionRecords,
+  listCallFollowupTasks,
+  listHumanHandoffRequests,
+  listVoicemailMessages,
+  updateInboundCall,
+} from '../src/db/callingRepository.js';
 
 /**
  * Server-side migration runner (Sprint 5 follow-up): replaces Neon
@@ -175,10 +192,11 @@ test('0013 registry: 43 tables, bundled SQL identical to drizzle file', () => {
     migration.sha256
   );
   const statements = splitSqlStatements(migration.sql);
-  // Phased legacy-proof shape: 43 creates + 43 add-column alters +
-  // 43 backfill/PK DO + 43 FK DO + 21 unique-index DO + 54 plain
-  // indexes + 43 RLS DO = 290 (was 310 before the restructure).
-  assert.equal(statements.length, 290);
+  // Phased legacy-proof shape: 1 pgcrypto guard + 43 creates + 43
+  // add-column alters + 1 UUID-alignment DO + 43 backfill/PK DO +
+  // 43 FK DO + 21 unique-index DO + 54 plain indexes + 43 RLS DO
+  // = 292 (was 310 before the restructure, 290 before UUID fix).
+  assert.equal(statements.length, 292);
   assert.equal(migrationConfirmText('0013'), 'APPLY 0013');
   assert.equal(getRegisteredMigration('9999'), null);
   assert.equal(getRegisteredMigration('../../etc/passwd'), null);
@@ -354,7 +372,45 @@ class LegacyExecutor implements MigrationExecutor {
   /** Simulate legacy duplicates / orphan rows in guarded steps. */
   warnOnUniqueIndex: string | null = null;
   warnOnForeignKey: string | null = null;
+  /**
+   * Column types for the UUID-alignment simulation. Legacy
+   * inbound_calls.id is uuid (confirmed live on staging); the five
+   * inbound_call_id columns were created integer by the first
+   * applied 0013 and must convert on re-run when empty/all-NULL.
+   */
+  columnTypes = new Map<string, Map<string, string>>([
+    ['inbound_calls', new Map([['id', 'uuid']])],
+  ]);
+  /** 'table.column' entries holding non-null values. */
+  nonNullValues = new Set<string>();
+  /** FKs actually added: 'table.column'. */
+  foreignKeys = new Set<string>();
   private notices: string[] = [];
+
+  typeOf(table: string, column: string): string | undefined {
+    return this.columnTypes.get(table)?.get(column);
+  }
+
+  private setType(table: string, column: string, type: string) {
+    if (!this.columnTypes.has(table)) this.columnTypes.set(table, new Map());
+    this.columnTypes.get(table)!.set(column, type);
+  }
+
+  /** Seed the already-applied state: 5 integer inbound_call_id columns. */
+  seedIntegerInboundRefs(nonNullTables: string[] = []) {
+    for (const table of [
+      'voicemail_messages', 'call_followup_tasks', 'agent_call_syncs',
+      'call_disposition_records', 'human_handoff_requests',
+    ]) {
+      if (!this.columns.has(table)) {
+        this.columns.set(table, new Set(['id', 'organization_id', 'inbound_call_id']));
+      }
+      this.setType(table, 'inbound_call_id', 'integer');
+      if (nonNullTables.includes(table)) {
+        this.nonNullValues.add(`${table}.inbound_call_id`);
+      }
+    }
+  }
 
   takeNotices(): string[] {
     return this.notices.splice(0, this.notices.length);
@@ -395,6 +451,9 @@ class LegacyExecutor implements MigrationExecutor {
       if (!this.columns.has(create[1])) {
         const cols = [...create[2].matchAll(/^\s+"([a-z0-9_]+)"/gm)].map((m) => m[1]);
         this.columns.set(create[1], new Set(cols));
+        for (const m of create[2].matchAll(/^\s+"([a-z0-9_]+)"\s+([a-z]+)/gm)) {
+          this.setType(create[1], m[1], m[2] === 'serial' ? 'integer' : m[2]);
+        }
       }
       this.executed.push(sql);
       return { rows: [] };
@@ -407,8 +466,60 @@ class LegacyExecutor implements MigrationExecutor {
         err.code = '42P01';
         throw err;
       }
-      for (const m of sql.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z0-9_]+)"/g)) {
+      for (const m of sql.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z0-9_]+)"\s+([a-z]+)/g)) {
+        if (!have.has(m[1])) {
+          this.setType(alterAdd[1], m[1], m[2] === 'serial' ? 'integer' : m[2]);
+        }
         have.add(m[1]);
+      }
+      this.executed.push(sql);
+      return { rows: [] };
+    }
+    // Phase 1.5 UUID alignment: mirror the guarded DO semantics —
+    // integer inbound_call_id converts only when empty/all-NULL,
+    // non-null values warn by name and stay; integer inbound_calls.id
+    // converts only with no ids present; uuid id is never touched.
+    if (sql.includes('MCA_UUID_ALIGNMENT')) {
+      for (const table of [
+        'voicemail_messages', 'call_followup_tasks', 'agent_call_syncs',
+        'call_disposition_records', 'human_handoff_requests',
+      ]) {
+        const type = this.typeOf(table, 'inbound_call_id');
+        if (type === 'uuid') continue;
+        if (['integer', 'bigint', 'smallint'].includes(type || '')) {
+          if (this.nonNullValues.has(`${table}.inbound_call_id`)) {
+            this.notices.push(
+              `MCA_MIGRATION_WARNING: ${table}.inbound_call_id left as ${type}: ` +
+              'non-null integer values exist and will not be destroyed; ' +
+              'reconcile manually, then re-run'
+            );
+          } else {
+            this.setType(table, 'inbound_call_id', 'uuid');
+            this.foreignKeys.delete(`${table}.inbound_call_id`);
+          }
+        } else {
+          this.notices.push(
+            `MCA_MIGRATION_WARNING: ${table}.inbound_call_id left unchanged: ` +
+            `unexpected type ${type} (expected uuid)`
+          );
+        }
+      }
+      const inboundType = this.typeOf('inbound_calls', 'id');
+      if (['integer', 'bigint', 'smallint'].includes(inboundType || '')) {
+        if (this.nonNullValues.has('inbound_calls.id')) {
+          this.notices.push(
+            `MCA_MIGRATION_WARNING: inbound_calls.id left as ${inboundType}: ` +
+            'rows with ids exist and will not be converted or rewritten; ' +
+            'reconcile manually, then re-run'
+          );
+        } else {
+          this.setType('inbound_calls', 'id', 'uuid');
+        }
+      } else if (inboundType !== 'uuid') {
+        this.notices.push(
+          'MCA_MIGRATION_WARNING: inbound_calls.id left unchanged: ' +
+          `unexpected type ${inboundType} (expected uuid)`
+        );
       }
       this.executed.push(sql);
       return { rows: [] };
@@ -429,6 +540,18 @@ class LegacyExecutor implements MigrationExecutor {
     for (const m of sql.matchAll(/ALTER TABLE "([a-z0-9_]+)" ADD CONSTRAINT "[a-z0-9_]+"\s+FOREIGN KEY \("([a-z0-9_]+)"\) REFERENCES "([a-z0-9_]+)"/g)) {
       this.requireColumns(m[1], [m[2]]);
       if (migration.tables.includes(m[3])) this.requireColumns(m[3], ['id']);
+      const sourceType = this.typeOf(m[1], m[2]);
+      const targetType = this.typeOf(m[3], 'id');
+      if (sourceType && targetType && sourceType !== targetType) {
+        // Exact live-staging failure: integer -> uuid FK cannot be
+        // implemented; guarded DO warns and leaves the FK unadded.
+        this.notices.push(
+          `MCA_MIGRATION_WARNING: foreign key ${m[1]}.${m[2]} -> ${m[3]}.id ` +
+          `not added: foreign key constraint "${m[1]}_${m[2]}_fk" cannot be implemented`
+        );
+      } else if (!this.warnOnForeignKey || this.warnOnForeignKey !== `${m[1]}.${m[2]}`) {
+        this.foreignKeys.add(`${m[1]}.${m[2]}`);
+      }
       if (this.warnOnForeignKey === `${m[1]}.${m[2]}`) {
         this.notices.push(
           `MCA_MIGRATION_WARNING: foreign key ${m[1]}.${m[2]} -> ${m[3]}.id ` +
@@ -487,7 +610,7 @@ test('run against legacy inbound_calls missing lead_id + partial tables complete
   const executor = new LegacyExecutor();
   const result = await runMigration(executor, migration);
   assert.equal(result.success, true, JSON.stringify(result));
-  assert.equal(result.statementsExecuted, 290);
+  assert.equal(result.statementsExecuted, 292);
   assert.equal(result.warningCount, 0);
   assert.equal(executor.columns.size, 43);
   const inbound = executor.columns.get('inbound_calls')!;
@@ -507,7 +630,7 @@ test('run against legacy inbound_calls missing lead_id + partial tables complete
   }
   const rerun = await runMigration(executor, migration);
   assert.equal(rerun.success, true);
-  assert.equal(rerun.statementsExecuted, 290);
+  assert.equal(rerun.statementsExecuted, 292);
 });
 
 test('guarded-step warnings surface in result (legacy duplicates + orphan FK), run still succeeds', async () => {
@@ -541,4 +664,193 @@ test('run via API: warnings in response + audit newData', async () => {
   const success = entries.find((e) => e.outcome === 'success')!;
   assert.equal((success.newData as any).warningCount, 1);
   assert.match((success.newData as any).warnings[0], /unique index/);
+});
+
+const INBOUND_REF_TABLES = [
+  'voicemail_messages', 'call_followup_tasks', 'agent_call_syncs',
+  'call_disposition_records', 'human_handoff_requests',
+];
+
+test('0013 UUID shape: fresh inbound_calls.id uuid PK + uuid inbound_call_id columns', () => {
+  const sql = migration.sql;
+  assert.match(
+    sql,
+    /CREATE TABLE IF NOT EXISTS "inbound_calls" \(\s+"id" uuid PRIMARY KEY DEFAULT gen_random_uuid\(\)/
+  );
+  assert.match(sql, /CREATE EXTENSION IF NOT EXISTS pgcrypto/);
+  assert.equal((sql.match(/"inbound_call_id" uuid/g) || []).length, 10,
+    '5 creates + 5 add-column alters are uuid');
+  assert.equal(sql.includes('"inbound_call_id" integer'), false);
+  // Conversion is guarded: non-null check before any type change,
+  // USING NULL (never a value-rewriting cast), warnings by name, and
+  // no statement drops/rewrites inbound_calls data.
+  const conversion = splitSqlStatements(sql)
+    .find((s) => s.includes('MCA_UUID_ALIGNMENT'))!;
+  assert.ok(conversion, 'UUID alignment DO present');
+  assert.match(conversion, /EXISTS \(SELECT 1 FROM %I WHERE "inbound_call_id" IS NOT NULL\)/);
+  assert.match(conversion, /TYPE uuid USING NULL::uuid/);
+  assert.match(conversion, /non-null integer values exist and will not be destroyed/);
+  assert.match(conversion, /rows with ids exist and will not be converted or rewritten/);
+  assert.equal(/UPDATE "inbound_calls" SET "id"/.test(sql), false);
+  assert.equal(/DROP TABLE/.test(sql), false);
+  // Alignment runs after every phase-1 column add, before FK phase.
+  const statements = splitSqlStatements(sql);
+  const alignIndex = statements.findIndex((s) => s.includes('MCA_UUID_ALIGNMENT'));
+  const lastAddColumn = statements.reduce(
+    (acc, s, i) => (s.includes('ADD COLUMN IF NOT EXISTS') ? i : acc), -1
+  );
+  const firstFk = statements.findIndex((s) => s.includes('ADD CONSTRAINT'));
+  assert.ok(lastAddColumn < alignIndex && alignIndex < firstFk);
+});
+
+test('legacy uuid inbound_calls + empty integer inbound_call_id columns convert; 0 warnings; re-run idempotent', async () => {
+  // Exact already-applied staging state: legacy uuid PK, five integer
+  // referencing columns, no values in them.
+  const executor = new LegacyExecutor();
+  executor.seedIntegerInboundRefs();
+  const result = await runMigration(executor, migration);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.statementsExecuted, 292);
+  assert.equal(result.warningCount, 0, result.warnings.join(' | '));
+  assert.equal(executor.typeOf('inbound_calls', 'id'), 'uuid');
+  for (const table of INBOUND_REF_TABLES) {
+    assert.equal(executor.typeOf(table, 'inbound_call_id'), 'uuid', table);
+    assert.ok(executor.foreignKeys.has(`${table}.inbound_call_id`), `${table} FK added`);
+  }
+  const rerun = await runMigration(executor, migration);
+  assert.equal(rerun.success, true);
+  assert.equal(rerun.warningCount, 0, rerun.warnings.join(' | '));
+});
+
+test('non-null integer inbound_call_id warns by name, data untouched, others convert', async () => {
+  const executor = new LegacyExecutor();
+  executor.seedIntegerInboundRefs(['voicemail_messages']);
+  const result = await runMigration(executor, migration);
+  assert.equal(result.success, true);
+  assert.equal(executor.typeOf('voicemail_messages', 'inbound_call_id'), 'integer');
+  assert.ok(executor.nonNullValues.has('voicemail_messages.inbound_call_id'));
+  assert.equal(executor.foreignKeys.has('voicemail_messages.inbound_call_id'), false);
+  for (const table of INBOUND_REF_TABLES.slice(1)) {
+    assert.equal(executor.typeOf(table, 'inbound_call_id'), 'uuid', table);
+    assert.ok(executor.foreignKeys.has(`${table}.inbound_call_id`), table);
+  }
+  // Conversion warning + phase-3 FK warning, both naming the column.
+  assert.equal(result.warningCount, 2, result.warnings.join(' | '));
+  assert.match(result.warnings[0], /voicemail_messages\.inbound_call_id left as integer/);
+  assert.match(result.warnings[1], /foreign key voicemail_messages\.inbound_call_id/);
+  // Re-run: same two warnings, no further change (idempotent).
+  const rerun = await runMigration(executor, migration);
+  assert.equal(rerun.warningCount, 2, rerun.warnings.join(' | '));
+  assert.equal(executor.typeOf('voicemail_messages', 'inbound_call_id'), 'integer');
+});
+
+test('fresh install: uuid everywhere, 0 warnings', async () => {
+  const executor = new LegacyExecutor();
+  executor.columns.clear();
+  executor.columnTypes.clear();
+  const result = await runMigration(executor, migration);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.warningCount, 0, result.warnings.join(' | '));
+  assert.equal(executor.typeOf('inbound_calls', 'id'), 'uuid');
+  for (const table of INBOUND_REF_TABLES) {
+    assert.equal(executor.typeOf(table, 'inbound_call_id'), 'uuid', table);
+    assert.ok(executor.foreignKeys.has(`${table}.inbound_call_id`), table);
+  }
+});
+
+test('integer inbound_calls.id: empty converts to uuid; rows present warn and stay', async () => {
+  const empty = new LegacyExecutor();
+  empty.columnTypes.get('inbound_calls')!.set('id', 'integer');
+  empty.seedIntegerInboundRefs();
+  const emptyResult = await runMigration(empty, migration);
+  assert.equal(emptyResult.success, true);
+  assert.equal(emptyResult.warningCount, 0, emptyResult.warnings.join(' | '));
+  assert.equal(empty.typeOf('inbound_calls', 'id'), 'uuid');
+
+  const withRows = new LegacyExecutor();
+  withRows.columnTypes.get('inbound_calls')!.set('id', 'integer');
+  withRows.nonNullValues.add('inbound_calls.id');
+  withRows.seedIntegerInboundRefs();
+  const rowsResult = await runMigration(withRows, migration);
+  assert.equal(rowsResult.success, true);
+  assert.equal(withRows.typeOf('inbound_calls', 'id'), 'integer',
+    'real integer ids are never converted/rewritten');
+  assert.match(rowsResult.warnings[0], /inbound_calls\.id left as integer/);
+  // Referencing columns still align to uuid; their FKs then warn.
+  for (const table of INBOUND_REF_TABLES) {
+    assert.equal(withRows.typeOf(table, 'inbound_call_id'), 'uuid', table);
+  }
+  assert.equal(rowsResult.warningCount, 6, rowsResult.warnings.join(' | '));
+});
+
+test('app round-trip: inbound call UUID string id + referencing rows keep it verbatim', async () => {
+  __resetMemoryCallingForTest();
+  const call = await insertInboundCall({
+    id: null, organizationId: 1, callControlId: 'cc-uuid-1',
+    callSessionId: null, callLegId: null,
+    fromNumber: '+15035550101', toNumber: '+15035550201',
+    leadId: null, agentId: null, status: 'ringing',
+    routingDecision: 'sophia', routingReason: 'agent online',
+    ivrChoice: null, disposition: null, summary: null,
+    transcriptStatus: 'none', durationSeconds: null,
+    sophiaConfigVersion: null,
+    startedAt: new Date(), answeredAt: null, endedAt: null,
+    sourceEventId: null, createdAt: null, updatedAt: null,
+  });
+  assert.ok(call);
+  assert.equal(typeof call!.id, 'string');
+  assert.ok(isUuidString(call!.id), `generated id is a UUID: ${call!.id}`);
+  const fetched = await getInboundCall(1, call!.id!);
+  assert.equal(fetched?.id, call!.id);
+  const updated = await updateInboundCall(1, call!.id!, { status: 'ended' });
+  assert.equal(updated?.id, call!.id);
+  assert.equal(updated?.status, 'ended');
+  assert.equal(isUuidString('123'), false);
+  assert.equal(isUuidString(123), false);
+
+  const inboundCallId = call!.id!;
+  await insertVoicemailMessage({
+    id: null, organizationId: 1, inboundCallId, leadId: null,
+    fromNumber: '+15035550101', toNumber: '+15035550201',
+    telnyxRecordingId: 'rec-uuid', callControlId: 'cc-uuid-1',
+    durationSeconds: 10, status: 'new', transcriptStatus: 'none',
+    transcriptText: null, transcriptProvider: null, taskId: null,
+    notificationId: null, receivedAt: new Date(), listenedAt: null,
+    listenedByUserId: null, createdAt: null, updatedAt: null,
+  });
+  await insertCallFollowupTask({
+    id: null, organizationId: 1, leadId: null, inboundCallId,
+    voicemailId: null, title: 'Call back', description: null,
+    status: 'open', priority: 'high', dueAt: null, assignedUserId: null,
+    completedAt: null, completedByUserId: null,
+    createdAt: null, updatedAt: null,
+  });
+  await insertAgentCallSync({
+    id: null, organizationId: 1, agentId: null, leadId: null,
+    inboundCallId, idempotencyKey: 'sync-uuid-1', externalCallId: 'cc-uuid-1',
+    outcome: 'completed', disposition: null, summary: null,
+    transcript: null, durationSeconds: 10, recordingTelnyxId: null,
+    recordingCallControlId: null, payloadHash: null,
+    sophiaConfigVersionId: null, sophiaConfigVersion: null,
+    latencyMs: null, bargeInCount: null,
+    createdAt: null, updatedAt: null,
+  });
+  await insertCallDispositionRecord({
+    id: null, organizationId: 1, leadId: null, inboundCallId,
+    dialerItemId: null, disposition: 'completed', note: null,
+    recordedByUserId: null, recordedByLabel: 'test',
+    createdAt: null, updatedAt: null,
+  });
+  await insertHumanHandoffRequest({
+    id: null, organizationId: 1, leadId: null, inboundCallId,
+    dialerItemId: null, conversationKey: null, reason: 'test',
+    priority: 'normal', status: 'queued', requestedByLabel: 'test',
+    assignedUserId: null, acceptedByUserId: null, acceptedAt: null,
+    outcome: null, completedAt: null, createdAt: null, updatedAt: null,
+  });
+  assert.equal((await listVoicemailMessages(1))[0].inboundCallId, inboundCallId);
+  assert.equal((await listCallFollowupTasks(1))[0].inboundCallId, inboundCallId);
+  assert.equal((await listAgentCallSyncs(1))[0].inboundCallId, inboundCallId);
+  assert.equal((await listCallDispositionRecords(1))[0].inboundCallId, inboundCallId);
+  assert.equal((await listHumanHandoffRequests(1))[0].inboundCallId, inboundCallId);
 });

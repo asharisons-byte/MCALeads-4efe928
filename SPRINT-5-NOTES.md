@@ -718,3 +718,42 @@ Re-run steps (staging): push branch -> preview redeploys -> Settings
 `APPLY 0013` -> expect 290/290, 43/43 tables, leads still 2, warnings
 listed if legacy data blocks any guarded step. Production: same
 after merge, banner Production, leads 5,198 unchanged.
+
+## Migration 0013 inbound_calls UUID alignment (2026-12-20)
+
+Staging re-run after the phased hardening: **43/43 tables,
+290/290 statements, leads 2**, with exactly 5 guarded warnings —
+FKs `voicemail_messages` / `call_followup_tasks` /
+`agent_call_syncs` / `call_disposition_records` /
+`human_handoff_requests` `.inbound_call_id -> inbound_calls.id`
+"cannot be implemented". Operator query confirmed the legacy
+`inbound_calls.id` data_type is **uuid**; Sprint 5 had created the
+five referencing columns as integer and typed `inboundCallId` as
+number in the app.
+
+Fix (production-safe; production `inbound_calls` may hold real UUID
+rows and is never converted/dropped/rewritten):
+
+- Fresh shape: `inbound_calls.id uuid PRIMARY KEY DEFAULT
+  gen_random_uuid()` (guarded `CREATE EXTENSION IF NOT EXISTS
+  pgcrypto`; core since PG13), five `inbound_call_id uuid` columns.
+- New phase 1.5 (one guarded DO, after all column adds, before
+  FKs): an already-applied integer `inbound_call_id` converts to
+  uuid ONLY when empty/all-NULL (`USING NULL::uuid`); non-null
+  integer values warn by name and are left untouched. An integer
+  `inbound_calls.id` (earlier 0013 fresh shape) converts only when
+  no row carries an id; real rows warn and stay. A uuid id only
+  gains a `gen_random_uuid()` default when it has none.
+- App: `InboundCall.id` and every `inboundCallId` are
+  `string | null` (UUID); repository generates the UUID app-side on
+  insert (works even if a legacy column has no DB default), maps
+  UUIDs verbatim (no `Number()` coercion), agent-sync/handoff APIs
+  validate UUID shape (`INBOUND_CALL_ID_INVALID`), inbound lists
+  sort by timestamp, not id.
+- Statement count now **292**. Staging re-run expectation:
+  **292/292, 43/43 tables, leads 2, 0 warnings** (the five integer
+  columns are empty and convert; the five FKs then add). Production
+  after merge: same page, banner Production, leads 5,198 unchanged,
+  0 warnings expected unless a referencing column somehow holds
+  non-null integers (then it warns by name instead of destroying
+  data).

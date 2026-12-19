@@ -33,6 +33,20 @@
 --     invented for legacy rows. The app always writes these columns;
 --     legacy rows with NULL organization_id stay invisible to org
 --     RLS contexts (service context only), as under migration 0009.
+-- Phase 1.5 (one guarded DO block): inbound_calls UUID alignment.
+--   The legacy runtime-created inbound_calls has id uuid (confirmed
+--   live on staging 2026-12-20: 43/43 tables, 290/290 statements, 5
+--   FK warnings because the five inbound_call_id columns were created
+--   integer). Fresh shape is therefore inbound_calls.id uuid PRIMARY
+--   KEY DEFAULT gen_random_uuid() and uuid inbound_call_id columns.
+--   On re-run against an already-applied integer inbound_call_id,
+--   the column converts to uuid ONLY when empty/all-NULL; non-null
+--   integer values warn by name and are left untouched. An integer
+--   inbound_calls.id (earlier 0013 fresh shape) converts only when
+--   the table has no non-null ids; real rows warn and are never
+--   converted/dropped/rewritten. A uuid inbound_calls.id (legacy /
+--   production) is never altered except gaining a gen_random_uuid()
+--   default when it has none.
 -- Phase 2 (per table, DO block): backfill NULLs from the default
 --   and SET NOT NULL for defaulted NOT NULL columns, and add the
 --   primary key on "id" if the table has none. Each step is
@@ -84,6 +98,19 @@
 -- ===========================================================================
 -- Phase 1: create tables + add every column (legacy-table proof)
 -- ===========================================================================
+
+-- gen_random_uuid() is core since PostgreSQL 13; pgcrypto provides
+-- it on older versions. Guarded: a permission failure warns instead
+-- of aborting (the app also generates inbound-call UUIDs itself).
+DO $mca$
+BEGIN
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pgcrypto;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'MCA_MIGRATION_WARNING: pgcrypto extension not created (%); relying on core gen_random_uuid() (PostgreSQL 13+)', SQLERRM;
+  END;
+END
+$mca$;
 
 -- sophia_agents
 CREATE TABLE IF NOT EXISTS "sophia_agents" (
@@ -165,7 +192,7 @@ ALTER TABLE "inbound_routing_configs"
 
 -- inbound_calls
 CREATE TABLE IF NOT EXISTS "inbound_calls" (
-  "id" serial PRIMARY KEY,
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   "organization_id" integer NOT NULL,
   "call_control_id" text NOT NULL,
   "call_session_id" text,
@@ -190,7 +217,7 @@ CREATE TABLE IF NOT EXISTS "inbound_calls" (
   "updated_at" timestamp NOT NULL DEFAULT now()
 );
 ALTER TABLE "inbound_calls"
-  ADD COLUMN IF NOT EXISTS "id" serial,
+  ADD COLUMN IF NOT EXISTS "id" uuid DEFAULT gen_random_uuid(),
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
   ADD COLUMN IF NOT EXISTS "call_control_id" text,
   ADD COLUMN IF NOT EXISTS "call_session_id" text,
@@ -225,7 +252,7 @@ ALTER TABLE "inbound_calls"
 CREATE TABLE IF NOT EXISTS "voicemail_messages" (
   "id" serial PRIMARY KEY,
   "organization_id" integer NOT NULL,
-  "inbound_call_id" integer,
+  "inbound_call_id" uuid,
   "lead_id" integer,
   "from_number" text,
   "to_number" text,
@@ -247,7 +274,7 @@ CREATE TABLE IF NOT EXISTS "voicemail_messages" (
 ALTER TABLE "voicemail_messages"
   ADD COLUMN IF NOT EXISTS "id" serial,
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
-  ADD COLUMN IF NOT EXISTS "inbound_call_id" integer,
+  ADD COLUMN IF NOT EXISTS "inbound_call_id" uuid,
   ADD COLUMN IF NOT EXISTS "lead_id" integer,
   ADD COLUMN IF NOT EXISTS "from_number" text,
   ADD COLUMN IF NOT EXISTS "to_number" text,
@@ -271,7 +298,7 @@ CREATE TABLE IF NOT EXISTS "call_followup_tasks" (
   "id" serial PRIMARY KEY,
   "organization_id" integer NOT NULL,
   "lead_id" integer,
-  "inbound_call_id" integer,
+  "inbound_call_id" uuid,
   "voicemail_id" integer,
   "title" text NOT NULL,
   "description" text,
@@ -288,7 +315,7 @@ ALTER TABLE "call_followup_tasks"
   ADD COLUMN IF NOT EXISTS "id" serial,
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
   ADD COLUMN IF NOT EXISTS "lead_id" integer,
-  ADD COLUMN IF NOT EXISTS "inbound_call_id" integer,
+  ADD COLUMN IF NOT EXISTS "inbound_call_id" uuid,
   ADD COLUMN IF NOT EXISTS "voicemail_id" integer,
   ADD COLUMN IF NOT EXISTS "title" text,
   ADD COLUMN IF NOT EXISTS "description" text,
@@ -336,7 +363,7 @@ CREATE TABLE IF NOT EXISTS "agent_call_syncs" (
   "organization_id" integer NOT NULL,
   "agent_id" integer,
   "lead_id" integer,
-  "inbound_call_id" integer,
+  "inbound_call_id" uuid,
   "idempotency_key" text NOT NULL,
   "external_call_id" text,
   "outcome" text,
@@ -355,7 +382,7 @@ ALTER TABLE "agent_call_syncs"
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
   ADD COLUMN IF NOT EXISTS "agent_id" integer,
   ADD COLUMN IF NOT EXISTS "lead_id" integer,
-  ADD COLUMN IF NOT EXISTS "inbound_call_id" integer,
+  ADD COLUMN IF NOT EXISTS "inbound_call_id" uuid,
   ADD COLUMN IF NOT EXISTS "idempotency_key" text,
   ADD COLUMN IF NOT EXISTS "external_call_id" text,
   ADD COLUMN IF NOT EXISTS "outcome" text,
@@ -576,7 +603,7 @@ CREATE TABLE IF NOT EXISTS "call_disposition_records" (
   "id" serial PRIMARY KEY,
   "organization_id" integer NOT NULL,
   "lead_id" integer,
-  "inbound_call_id" integer,
+  "inbound_call_id" uuid,
   "dialer_item_id" integer,
   "disposition" text NOT NULL,
   "note" text,
@@ -589,7 +616,7 @@ ALTER TABLE "call_disposition_records"
   ADD COLUMN IF NOT EXISTS "id" serial,
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
   ADD COLUMN IF NOT EXISTS "lead_id" integer,
-  ADD COLUMN IF NOT EXISTS "inbound_call_id" integer,
+  ADD COLUMN IF NOT EXISTS "inbound_call_id" uuid,
   ADD COLUMN IF NOT EXISTS "dialer_item_id" integer,
   ADD COLUMN IF NOT EXISTS "disposition" text,
   ADD COLUMN IF NOT EXISTS "note" text,
@@ -947,7 +974,7 @@ CREATE TABLE IF NOT EXISTS "human_handoff_requests" (
   "id" serial PRIMARY KEY,
   "organization_id" integer NOT NULL,
   "lead_id" integer,
-  "inbound_call_id" integer,
+  "inbound_call_id" uuid,
   "dialer_item_id" integer,
   "conversation_key" text,
   "reason" text,
@@ -966,7 +993,7 @@ ALTER TABLE "human_handoff_requests"
   ADD COLUMN IF NOT EXISTS "id" serial,
   ADD COLUMN IF NOT EXISTS "organization_id" integer,
   ADD COLUMN IF NOT EXISTS "lead_id" integer,
-  ADD COLUMN IF NOT EXISTS "inbound_call_id" integer,
+  ADD COLUMN IF NOT EXISTS "inbound_call_id" uuid,
   ADD COLUMN IF NOT EXISTS "dialer_item_id" integer,
   ADD COLUMN IF NOT EXISTS "conversation_key" text,
   ADD COLUMN IF NOT EXISTS "reason" text,
@@ -1637,6 +1664,126 @@ ALTER TABLE "workflow_approvals"
   ADD COLUMN IF NOT EXISTS "execution_result" jsonb,
   ADD COLUMN IF NOT EXISTS "created_at" timestamp DEFAULT now(),
   ADD COLUMN IF NOT EXISTS "updated_at" timestamp DEFAULT now();
+
+-- ===========================================================================
+-- Phase 1.5: inbound_calls UUID alignment (guarded; see header note)
+-- ===========================================================================
+
+DO $mca$
+-- MCA_UUID_ALIGNMENT
+DECLARE
+  inbound_id_type text;
+  ref record;
+  ref_type text;
+  has_values boolean;
+  fk record;
+BEGIN
+  -- Referencing columns first: convert integer -> uuid only when the
+  -- column holds no values. Non-null integer values are NEVER
+  -- destroyed: warn by name and leave the column (phase 3 then warns
+  -- again on the FK, which is the operator's signal to reconcile).
+  FOR ref IN
+    SELECT unnest(ARRAY[
+      'voicemail_messages', 'call_followup_tasks', 'agent_call_syncs',
+      'call_disposition_records', 'human_handoff_requests'
+    ]) AS table_name
+  LOOP
+    BEGIN
+      SELECT format_type(a.atttypid, a.atttypmod) INTO ref_type
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = ref.table_name
+         AND a.attname = 'inbound_call_id' AND NOT a.attisdropped;
+      IF ref_type = 'uuid' THEN
+        NULL; -- already aligned
+      ELSIF ref_type IN ('integer', 'bigint', 'smallint') THEN
+        EXECUTE format(
+          'SELECT EXISTS (SELECT 1 FROM %I WHERE "inbound_call_id" IS NOT NULL)',
+          ref.table_name
+        ) INTO has_values;
+        IF has_values THEN
+          RAISE NOTICE 'MCA_MIGRATION_WARNING: %.inbound_call_id left as %: non-null integer values exist and will not be destroyed; reconcile manually, then re-run', ref.table_name, ref_type;
+        ELSE
+          FOR fk IN
+            SELECT con.conname
+              FROM pg_constraint con
+              JOIN pg_class c ON c.oid = con.conrelid
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_attribute a
+                ON a.attrelid = c.oid AND a.attnum = ANY (con.conkey)
+             WHERE n.nspname = 'public' AND c.relname = ref.table_name
+               AND con.contype = 'f' AND a.attname = 'inbound_call_id'
+          LOOP
+            EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I',
+              ref.table_name, fk.conname);
+          END LOOP;
+          EXECUTE format(
+            'ALTER TABLE %I ALTER COLUMN "inbound_call_id" TYPE uuid USING NULL::uuid',
+            ref.table_name
+          );
+        END IF;
+      ELSE
+        RAISE NOTICE 'MCA_MIGRATION_WARNING: %.inbound_call_id left unchanged: unexpected type % (expected uuid)', ref.table_name, ref_type;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE NOTICE 'MCA_MIGRATION_WARNING: %.inbound_call_id uuid conversion skipped: %', ref.table_name, SQLERRM;
+    END;
+  END LOOP;
+
+  -- inbound_calls.id itself: legacy/production uuid is never
+  -- converted, dropped or rewritten. An integer id from the earlier
+  -- 0013 fresh shape converts only when no row carries an id.
+  BEGIN
+    SELECT format_type(a.atttypid, a.atttypmod) INTO inbound_id_type
+      FROM pg_attribute a
+      JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname = 'inbound_calls'
+       AND a.attname = 'id' AND NOT a.attisdropped;
+    IF inbound_id_type = 'uuid' THEN
+      IF NOT EXISTS (
+        SELECT 1
+          FROM pg_attrdef d
+          JOIN pg_attribute a
+            ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+          JOIN pg_class c ON c.oid = a.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = 'inbound_calls'
+           AND a.attname = 'id'
+      ) THEN
+        BEGIN
+          ALTER TABLE "inbound_calls"
+            ALTER COLUMN "id" SET DEFAULT gen_random_uuid();
+        EXCEPTION WHEN OTHERS THEN
+          RAISE NOTICE 'MCA_MIGRATION_WARNING: inbound_calls.id gen_random_uuid() default not set: %', SQLERRM;
+        END;
+      END IF;
+    ELSIF inbound_id_type IN ('integer', 'bigint', 'smallint') THEN
+      SELECT EXISTS (
+        SELECT 1 FROM "inbound_calls" WHERE "id" IS NOT NULL
+      ) INTO has_values;
+      IF has_values THEN
+        RAISE NOTICE 'MCA_MIGRATION_WARNING: inbound_calls.id left as %: rows with ids exist and will not be converted or rewritten; reconcile manually, then re-run', inbound_id_type;
+      ELSE
+        ALTER TABLE "inbound_calls" ALTER COLUMN "id" DROP DEFAULT;
+        ALTER TABLE "inbound_calls"
+          ALTER COLUMN "id" TYPE uuid USING NULL::uuid;
+        BEGIN
+          ALTER TABLE "inbound_calls"
+            ALTER COLUMN "id" SET DEFAULT gen_random_uuid();
+        EXCEPTION WHEN OTHERS THEN
+          RAISE NOTICE 'MCA_MIGRATION_WARNING: inbound_calls.id gen_random_uuid() default not set: %', SQLERRM;
+        END;
+      END IF;
+    ELSE
+      RAISE NOTICE 'MCA_MIGRATION_WARNING: inbound_calls.id left unchanged: unexpected type % (expected uuid)', inbound_id_type;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'MCA_MIGRATION_WARNING: inbound_calls.id uuid alignment skipped: %', SQLERRM;
+  END;
+END
+$mca$;
 
 -- ===========================================================================
 -- Phase 2: backfill + SET NOT NULL (defaulted columns) + primary keys

@@ -25,6 +25,7 @@ import {
   insertAmdDecision,
   insertHumanHandoffRequest,
   insertQaReview,
+  isUuidString,
   listAgentCallSyncs,
   listAmdDecisions,
   listHumanHandoffRequests,
@@ -213,7 +214,11 @@ export async function requestHandoff(
       throw callingNotFound('Lead');
     }
   }
-  const inboundCallId = input?.inboundCallId != null ? Number(input.inboundCallId) : null;
+  const inboundCallId =
+    input?.inboundCallId != null ? String(input.inboundCallId).trim() : null;
+  if (inboundCallId != null && !isUuidString(inboundCallId)) {
+    throw callingBad('inboundCallId must be a UUID', 'INBOUND_CALL_ID_INVALID');
+  }
   if (inboundCallId != null) {
     const call = await getInboundCall(organizationId, inboundCallId);
     if (!call) throw callingNotFound('Inbound call');

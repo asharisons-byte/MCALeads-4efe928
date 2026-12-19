@@ -19,6 +19,7 @@
  * caller must already hold a verified webhook signature or an agent
  * token, and results are immediately re-scoped to the resolved org.
  */
+import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { db, isDbConfigured } from './index.js';
 import { isMissingTableOrColumnError } from './sprint2Repository.js';
@@ -107,7 +108,8 @@ export type InboundRoutingDecision =
   | 'sophia' | 'ivr' | 'voicemail' | 'after_hours_voicemail' | 'unrouted';
 
 export interface InboundCall {
-  id: number | null;
+  /** UUID: legacy runtime-created inbound_calls.id is uuid (migration 0013). */
+  id: string | null;
   organizationId: number;
   callControlId: string;
   callSessionId: string | null;
@@ -145,7 +147,7 @@ export interface InboundCall {
 export interface VoicemailMessage {
   id: number | null;
   organizationId: number;
-  inboundCallId: number | null;
+  inboundCallId: string | null;
   leadId: number | null;
   fromNumber: string | null;
   toNumber: string | null;
@@ -170,7 +172,7 @@ export interface CallFollowupTask {
   id: number | null;
   organizationId: number;
   leadId: number | null;
-  inboundCallId: number | null;
+  inboundCallId: string | null;
   voicemailId: number | null;
   title: string;
   description: string | null;
@@ -204,7 +206,7 @@ export interface AgentCallSync {
   organizationId: number;
   agentId: number | null;
   leadId: number | null;
-  inboundCallId: number | null;
+  inboundCallId: string | null;
   idempotencyKey: string;
   externalCallId: string | null;
   outcome: string | null;
@@ -345,7 +347,7 @@ export interface CallDispositionRecord {
   id: number | null;
   organizationId: number;
   leadId: number | null;
-  inboundCallId: number | null;
+  inboundCallId: string | null;
   dialerItemId: number | null;
   disposition: string;
   note: string | null;
@@ -560,7 +562,7 @@ export interface HumanHandoffRequest {
   id: number | null;
   organizationId: number;
   leadId: number | null;
-  inboundCallId: number | null;
+  inboundCallId: string | null;
   dialerItemId: number | null;
   conversationKey: string | null;
   reason: string | null;
@@ -974,6 +976,19 @@ export interface WorkflowApproval {
 // Generic org-scoped CRUD core (hardcoded whitelist; bound values only)
 // ---------------------------------------------------------------------------
 
+/** Canonical UUID string (any version); inbound_calls.id is uuid. */
+export function isUuidString(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value.trim()
+    )
+  );
+}
+
+/** Tables whose primary key is a UUID string, not a serial integer. */
+const UUID_ID_TABLES = new Set<string>(['inboundCalls']);
+
 interface TableSpec {
   table: string;
   columns: Record<string, string>;
@@ -1315,6 +1330,8 @@ function mapRow(table: TableName, row: any): any {
     let v = row[column];
     if (v === undefined) v = null;
     if (s.dateFields.has(field)) v = v ? new Date(v) : null;
+    else if (field === 'id' && UUID_ID_TABLES.has(table)) v = v == null ? null : String(v);
+    else if (field === 'inboundCallId') v = v == null ? null : String(v);
     else if (field === 'id' || field === 'organizationId') v = v == null ? null : Number(v);
     else if (s.boolFields.has(field)) v = Boolean(v);
     else if (typeof v === 'string' && /^-?\d+$/.test(v) && column.endsWith('_id')) v = Number(v);
@@ -1373,16 +1390,20 @@ async function listRows<T>(
         (organizationId == null || r.organizationId === organizationId) &&
         Object.entries(where).every(([f, v]) => r[f] === v)
     )
-    .sort((a, b) => a.id - b.id)
+    .sort((a, b) =>
+      typeof a.id === 'number' && typeof b.id === 'number'
+        ? a.id - b.id
+        : String(a.id).localeCompare(String(b.id))
+    )
     .map(memoryClone);
 }
 
-async function getRow<T>(table: TableName, organizationId: number, id: number): Promise<T | null> {
+async function getRow<T>(table: TableName, organizationId: number, id: number | string): Promise<T | null> {
   const rows = await listRows<T>(table, organizationId, { id });
   return rows[0] ?? null;
 }
 
-async function insertRow<T extends { id: number | null; organizationId: number }>(
+async function insertRow<T extends { id: number | string | null; organizationId: number }>(
   table: TableName,
   record: T,
   opts: { conflictFields?: string[]; conflictMode?: 'nothing' | 'update' } = {}
@@ -1390,8 +1411,14 @@ async function insertRow<T extends { id: number | null; organizationId: number }
   const s = SPECS[table];
   const now = new Date();
   const normalized: any = { ...record, createdAt: (record as any).createdAt ?? now, updatedAt: now };
+  // UUID-keyed tables: generate the id app-side so inserts work even
+  // on a legacy table whose uuid column has no database default.
+  if (UUID_ID_TABLES.has(table) && normalized.id == null) {
+    normalized.id = randomUUID();
+  }
   const fields = Object.keys(s.columns).filter(
-    (f) => f !== 'id' && normalized[f] !== undefined
+    (f) =>
+      (f !== 'id' || UUID_ID_TABLES.has(table)) && normalized[f] !== undefined
   );
 
   if (isDbConfigured && db) {
@@ -1435,7 +1462,7 @@ async function insertRow<T extends { id: number | null; organizationId: number }
       return memoryClone(existing);
     }
   }
-  const saved = { ...normalized, id: memorySeq[table]++ };
+  const saved = { ...normalized, id: normalized.id ?? memorySeq[table]++ };
   memory[table].push(saved);
   return memoryClone(saved);
 }
@@ -1443,7 +1470,7 @@ async function insertRow<T extends { id: number | null; organizationId: number }
 async function updateRow<T>(
   table: TableName,
   organizationId: number,
-  id: number,
+  id: number | string,
   patch: Record<string, unknown>
 ): Promise<T | null> {
   const s = SPECS[table];
@@ -1539,10 +1566,10 @@ export const updateInboundRoutingConfig = (org: number, id: number, patch: Parti
   updateRow<InboundRoutingConfig>('inboundRoutingConfigs', org, id, patch as any);
 
 export const listInboundCalls = (org: number) => listRows<InboundCall>('inboundCalls', org);
-export const getInboundCall = (org: number, id: number) => getRow<InboundCall>('inboundCalls', org, id);
+export const getInboundCall = (org: number, id: string) => getRow<InboundCall>('inboundCalls', org, id);
 export const insertInboundCall = (r: InboundCall) =>
   insertRow('inboundCalls', r, { conflictFields: ['organizationId', 'callControlId'], conflictMode: 'nothing' });
-export const updateInboundCall = (org: number, id: number, patch: Partial<InboundCall>) =>
+export const updateInboundCall = (org: number, id: string, patch: Partial<InboundCall>) =>
   updateRow<InboundCall>('inboundCalls', org, id, patch as any);
 /** Service-context only: verified Telnyx webhook follow-up events. */
 export const findInboundCallsByCallControlIdServiceLookup = (callControlId: string) =>
