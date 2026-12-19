@@ -30,6 +30,7 @@ const TAB_TO_PATH: Record<NavigationItem, string> = {
   billing: '/billing',
   onboarding: '/onboarding',
   team: '/team',
+  migrations: '/admin-migrations',
   ai_workforce: '/ai-workforce',
   ai_approvals: '/ai-approvals',
   client_portal: '/client-portal',

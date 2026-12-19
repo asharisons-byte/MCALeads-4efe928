@@ -91,6 +91,7 @@ import { createCampaignEmailRecordingRouter } from './src/routes/campaignEmailRe
 import { createCallingRouter } from './src/routes/callingRoutes.js';
 import { createAiOpsRouter } from './src/routes/aiOpsRoutes.js';
 import { createAutomationRouter } from './src/routes/automationRoutes.js';
+import { createMigrationRouter } from './src/routes/migrationRoutes.js';
 import { handleInboundReply } from './src/server/sequenceInboxService.js';
 import {
   markCampaignCompleteIfDone,
@@ -1906,6 +1907,13 @@ app.use(createAiOpsRouter());
 // root for the cron no-reply sweep; tenant API under
 // /api/automation/*.
 app.use(createAutomationRouter());
+
+// Sprint 5 follow-up: server-side migration runner. Director-only,
+// exact typed confirmation, audited; replaces manual Neon SQL-editor
+// pastes that kept truncating mid-migration. Applies to whichever
+// database this deployment points to (preview = staging DB,
+// production = production DB) and says so in every response.
+app.use('/api', createMigrationRouter());
 
 // Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
 // Recording consent is an explicit operator action with source/date; the

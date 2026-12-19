@@ -38,6 +38,9 @@
  *   build fields/tags/segments/pipelines/assignment rules; day-to-day
  *   tagging, values, segment evaluation and lead moves stay on
  *   leads.read / leads.write for sales roles.
+ * - migrations.manage (Sprint 5 follow-up): Agency Director ONLY
+ *   (via ALL; deliberately absent from SALES_MANAGER) — running a
+ *   database migration is a deployment-level action.
  * - Sales roles (SDR / ACCOUNT_EXECUTIVE / APPOINTMENT_SETTER /
  *   OUTREACH_SPECIALIST) and CLIENT_SUCCESS: day-to-day lead work, SMS
  *   and (except Client Success) AI calls; no export, delete, billing,
@@ -69,6 +72,7 @@ export const PERMISSIONS = [
   'team.manage',
   'sender.manage',
   'settings.manage',
+  'migrations.manage',
   'audit.read',
   'integrations.manage',
 ] as const;
@@ -96,6 +100,7 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'team.manage': 'Manage team & invites',
   'sender.manage': 'Manage senders & domains',
   'settings.manage': 'Manage agency settings',
+  'migrations.manage': 'Run database migrations (Agency Director only)',
   'audit.read': 'Read audit log',
   'integrations.manage': 'Manage integrations',
 };

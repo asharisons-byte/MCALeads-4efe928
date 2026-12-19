@@ -651,3 +651,28 @@ sync transport stamp + credential-carrying sync refused, 486/503
 statuses, cross-org empty, failover leg voicemail media commands,
 full webhook payload initiated/hangup/gather wiring. No real keys,
 sends or calls — Telnyx fetch is a mocked seam.
+
+## Migration runner (follow-up: no more Neon paste)
+
+Manual Neon SQL-editor pastes of 0013 kept truncating (tables
+missing, later statements 42P01). Server-side runner instead:
+
+- UI: Settings -> Database Migrations (Agency Director only),
+  `/admin-migrations`. Shows deployment environment label
+  (preview/staging vs production), tables present of 43, missing
+  list, leads counts; type `APPLY 0013` exactly to run.
+- API: `GET /api/admin/migrations/status?migration=0013`,
+  `POST /api/admin/migrations/run {migration:'0013', confirm:'APPLY 0013'}`.
+  Director-only `migrations.manage` permission, rate-limited,
+  audit-logged (`migration.run`), advisory-locked, sequential
+  autocommit statements, stops on first error with statement
+  index, idempotent/resumable by re-run. Responses never contain
+  SQL or connection details.
+- SQL bundled at build time: `tools/generate-migration-sql.mjs 0013`
+  -> `src/server/migrations/sql0013.generated.ts` (test asserts
+  byte-identical to `drizzle/0013_sprint5_calling_ai.sql`).
+  Future migration: generate + one registry entry in
+  `src/server/migrationRunner.ts`.
+- Applies to whichever DB the deployment points to: staging
+  preview first (verify 43/43, leads total 2), then production
+  after merge (verify 43/43, leads total 5,198).
