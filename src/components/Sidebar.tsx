@@ -28,6 +28,7 @@ export type NavigationItem =
   | 'billing'
   | 'onboarding'
   | 'team'
+  | 'migrations'
   | 'ai_workforce'
   | 'ai_approvals'
   | 'client_portal';
@@ -430,6 +431,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onClick={go('team')}
                 icon="fa-user-group"
                 label="Team"
+              />
+            )}
+            {normalizedRole === 'AGENCY_DIRECTOR' && (
+              <NavItem
+                id="nav-migrations"
+                active={is('migrations')}
+                onClick={go('migrations')}
+                icon="fa-database"
+                label="Database Migrations"
               />
             )}
           </nav>

@@ -25,6 +25,7 @@ const SophiaModal = lazyNamed(() => import('./components/SophiaModal'), 'SophiaM
 const AgencySettings = lazyNamed(() => import('./components/AgencySettings'), 'AgencySettings');
 const IntegrationsView = lazyNamed(() => import('./components/IntegrationsView'), 'IntegrationsView');
 const BillingUsageView = lazyNamed(() => import('./components/BillingUsageView'), 'BillingUsageView');
+const MigrationAdminView = lazyNamed(() => import('./components/MigrationAdminView'), 'MigrationAdminView');
 const OnboardingSignup = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingSignup');
 const OnboardingChecklistView = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingChecklistView');
 const SampleModeBanner = lazyNamed(() => import('./components/OnboardingView'), 'SampleModeBanner');
@@ -2214,6 +2215,8 @@ export function App() {
             />
           ) : currentTab === 'team' ? (
             <TeamPage currentUserRole={currentUserRole as AppRole} />
+          ) : currentTab === 'migrations' ? (
+            <MigrationAdminView />
           ) : (
             <LeadsTable
               leads={leads}

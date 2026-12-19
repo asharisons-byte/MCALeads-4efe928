@@ -21,10 +21,26 @@
  *   recording playback/transcription and email sending also go to the
  *   sales roles (lead-access checks still apply per lead); Client
  *   Success can send email but cannot access recordings.
+ * - calling.manage / calling.use (Sprint 5 batch A, MCA-036/037/038):
+ *   director + sales manager configure agents/routing/pools; sales
+ *   roles use inbound/voicemail/dialer day-to-day (Client Success and
+ *   Operations Analyst do not).
+ * - aiops.manage / aiops.use (Sprint 5 batch B, MCA-040..043):
+ *   director + sales manager own Sophia config/evals, server agents,
+ *   approval decisions and cost reporting; sales roles use tracked
+ *   links, conversation SLA, handoff and QA review day-to-day.
+ * - automation.manage / automation.use (Sprint 5 batch C, MCA-045/
+ *   047/048): director + sales manager own AI SMS governance mode,
+ *   sequence/workflow definitions and external-action approvals;
+ *   sales roles use the unified inbox, enrol leads, request AI
+ *   drafts in suggest mode and review QA samples day-to-day.
  * - leads.manage (Sprint 4, MCA-031/032): director + sales manager
  *   build fields/tags/segments/pipelines/assignment rules; day-to-day
  *   tagging, values, segment evaluation and lead moves stay on
  *   leads.read / leads.write for sales roles.
+ * - migrations.manage (Sprint 5 follow-up): Agency Director ONLY
+ *   (via ALL; deliberately absent from SALES_MANAGER) — running a
+ *   database migration is a deployment-level action.
  * - Sales roles (SDR / ACCOUNT_EXECUTIVE / APPOINTMENT_SETTER /
  *   OUTREACH_SPECIALIST) and CLIENT_SUCCESS: day-to-day lead work, SMS
  *   and (except Client Success) AI calls; no export, delete, billing,
@@ -46,10 +62,17 @@ export const PERMISSIONS = [
   'recordings.access',
   'campaigns.manage',
   'email.send',
+  'calling.manage',
+  'calling.use',
+  'aiops.manage',
+  'aiops.use',
+  'automation.manage',
+  'automation.use',
   'billing.manage',
   'team.manage',
   'sender.manage',
   'settings.manage',
+  'migrations.manage',
   'audit.read',
   'integrations.manage',
 ] as const;
@@ -67,10 +90,17 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'recordings.access': 'Play / transcribe call recordings (fetched from Telnyx on demand)',
   'campaigns.manage': 'Build and run SMS/email campaigns',
   'email.send': 'Send email and manage email consent/suppression',
+  'calling.manage': 'Configure Sophia agents, inbound routing and number pools',
+  'calling.use': 'Use inbound log, voicemail and the power dialer',
+  'aiops.manage': 'Manage Sophia config/evals, server agents, approvals and AI cost reporting',
+  'aiops.use': 'Use tracked links, conversation SLA, handoff queue and QA reviews',
+  'automation.manage': 'Manage AI SMS governance, sequences, workflows and automation approvals',
+  'automation.use': 'Use unified inbox, sequence enrolment, AI SMS drafts and QA samples',
   'billing.manage': 'Manage billing',
   'team.manage': 'Manage team & invites',
   'sender.manage': 'Manage senders & domains',
   'settings.manage': 'Manage agency settings',
+  'migrations.manage': 'Run database migrations (Agency Director only)',
   'audit.read': 'Read audit log',
   'integrations.manage': 'Manage integrations',
 };
@@ -90,16 +120,22 @@ export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
     'recordings.access',
     'campaigns.manage',
     'email.send',
+    'calling.manage',
+    'calling.use',
+    'aiops.manage',
+    'aiops.use',
+    'automation.manage',
+    'automation.use',
     'billing.manage',
     'team.manage',
     'sender.manage',
     'audit.read',
     'integrations.manage',
   ],
-  SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
-  ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
-  APPOINTMENT_SETTER: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
-  OUTREACH_SPECIALIST: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
+  SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
+  ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
+  APPOINTMENT_SETTER: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
+  OUTREACH_SPECIALIST: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send', 'calling.use', 'aiops.use', 'automation.use'],
   CLIENT_SUCCESS: ['leads.read', 'leads.write', 'sms.send', 'email.send'],
   OPERATIONS_ANALYST: [
     'leads.read',

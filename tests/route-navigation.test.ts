@@ -34,6 +34,7 @@ const ALL_TABS: NavigationItem[] = [
   'billing',
   'onboarding',
   'team',
+  'migrations',
   'ai_workforce',
   'ai_approvals',
   'client_portal',

@@ -88,6 +88,11 @@ import { createSenderSetupRouter } from './src/routes/senderSetupRoutes.js';
 import { createTeamRouter } from './src/routes/teamRoutes.js';
 import { createLeadManagementRouter } from './src/routes/leadManagementRoutes.js';
 import { createCampaignEmailRecordingRouter } from './src/routes/campaignEmailRecordingRoutes.js';
+import { createCallingRouter } from './src/routes/callingRoutes.js';
+import { createAiOpsRouter } from './src/routes/aiOpsRoutes.js';
+import { createAutomationRouter } from './src/routes/automationRoutes.js';
+import { createMigrationRouter } from './src/routes/migrationRoutes.js';
+import { handleInboundReply } from './src/server/sequenceInboxService.js';
 import {
   markCampaignCompleteIfDone,
   markCampaignSmsOutcome,
@@ -633,6 +638,27 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
           try {
             await runFollowUp();
           } catch {}
+          // MCA-047/048: project the reply into the unified inbox,
+          // stop active sequences for the lead and emit workflow
+          // reply triggers. Idempotent per provider message id;
+          // pre-migration storage degrades to a no-op.
+          try {
+            if (persistedSms?.leadId) {
+              const replyLead: any = await getDbLeadById(persistedSms.leadId).catch(() => null);
+              if (replyLead && !replyLead.deletedAt) {
+                await handleInboundReply({
+                  organizationId: Number(replyLead.organizationId ?? 1),
+                  leadId: Number(replyLead.id),
+                  channel: 'sms',
+                  body: text,
+                  externalRef: messageId || `sms:${persistedSms.id ?? durableEventId}`,
+                  occurredAt: receivedAt ? new Date(receivedAt) : new Date(),
+                });
+              }
+            }
+          } catch (replyErr: any) {
+            console.error('[SMS Webhook] inbox/sequence reply handling failed:', replyErr?.message || replyErr);
+          }
           try {
             await updateDbWebhookEventStatus({
               externalEventId: durableEventId,
@@ -1863,6 +1889,31 @@ app.use('/api', createLeadManagementRouter());
 // durable queue, and real email sending (env-configured provider,
 // SPF/DKIM/DMARC domain gate, consent/suppression, unsubscribe).
 app.use('/api', createCampaignEmailRecordingRouter());
+
+// Sprint 5 batch A (MCA-036/037/038): inbound voice routing/IVR/
+// voicemail with the Sophia agent on the operator's local home PC
+// (outbound heartbeat/poll/sync only, no inbound PC ports), number
+// pools + reputation/quarantine, and the gated power dialer.
+app.use('/api', createCallingRouter());
+
+// Sprint 5 batch B (MCA-040..043): tracked links + conversation SLA,
+// Sophia config versioning/evals, disclosure/AMD/handoff/QA/cost, and
+// the server agent runtime with approval gates. Mounted at root for
+// the public /l/{code} resolver; tenant API under /api/ai-ops/*.
+app.use(createAiOpsRouter());
+
+// Sprint 5 batch C (MCA-045/047/048): AI SMS governance modes,
+// sequences + unified inbox, native workflow builder. Mounted at
+// root for the cron no-reply sweep; tenant API under
+// /api/automation/*.
+app.use(createAutomationRouter());
+
+// Sprint 5 follow-up: server-side migration runner. Director-only,
+// exact typed confirmation, audited; replaces manual Neon SQL-editor
+// pastes that kept truncating mid-migration. Applies to whichever
+// database this deployment points to (preview = staging DB,
+// production = production DB) and says so in every response.
+app.use('/api', createMigrationRouter());
 
 // Consent registry (Sprint 1 P0 batch 3): record/inspect consent evidence.
 // Recording consent is an explicit operator action with source/date; the

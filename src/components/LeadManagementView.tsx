@@ -6,13 +6,27 @@ import {
   EmailPanel,
   RecordingsPanel,
 } from './CampaignEmailRecordingsPanel.js';
+import { CallingPanel } from './CallingPanel.js';
+import { AiOpsPanel } from './AiOpsPanel.js';
+import {
+  AiSmsPanel,
+  SequencesInboxPanel,
+  WorkflowsPanel,
+} from './AutomationPanel.js';
 
 /**
  * Lead Management (Sprint 4 batch A: MCA-031 + MCA-032; batch B:
  * MCA-033 async import/verification/enrichment and MCA-034 duplicate
  * merge tabs in LeadImportDuplicatesPanel; batch C: MCA-035 recording
  * metadata/playback, MCA-039 campaigns & numbers, MCA-046 email tabs
- * in CampaignEmailRecordingsPanel).
+ * in CampaignEmailRecordingsPanel; Sprint 5 batch A: MCA-036 inbound/
+ * IVR/voicemail + home-PC Sophia agent, MCA-037 number pools,
+ * MCA-038 power dialer in CallingPanel; Sprint 5 batch B: MCA-040
+ * link tracking + conversation SLA, MCA-041 Sophia config/evals,
+ * MCA-042 disclosure/AMD/handoff/QA/cost, MCA-043 server agent
+ * runtime + approvals in AiOpsPanel; Sprint 5 batch C: MCA-045 AI
+ * SMS governance, MCA-047 sequences + unified inbox, MCA-048
+ * workflow builder in AutomationPanel).
  *
  * Custom fields, tags, segments/smart lists, saved views, multiple
  * pipelines/stages with SLA flags, and round-robin/territory assignment
@@ -23,7 +37,7 @@ import {
  * escalation sets flags only (no notification is sent).
  */
 
-type Tab = 'segments' | 'fields_tags' | 'pipelines' | 'assignment' | 'import' | 'duplicates' | 'campaigns' | 'email' | 'recordings';
+type Tab = 'segments' | 'fields_tags' | 'pipelines' | 'assignment' | 'import' | 'duplicates' | 'campaigns' | 'email' | 'recordings' | 'calling' | 'aiops' | 'sequences_inbox' | 'workflows' | 'ai_sms';
 
 async function api(path: string, init: RequestInit = {}): Promise<any> {
   const res = await authFetch(path, {
@@ -176,6 +190,11 @@ export function LeadManagementView() {
           ['campaigns', 'Campaigns & Numbers'],
           ['email', 'Email'],
           ['recordings', 'Call Recordings'],
+          ['calling', 'Calling / Inbound'],
+          ['aiops', 'AI Ops'],
+          ['sequences_inbox', 'Sequences / Inbox'],
+          ['workflows', 'Workflows'],
+          ['ai_sms', 'AI SMS Settings'],
         ] as Array<[Tab, string]>).map(([id, label]) => (
           <button
             key={id}
@@ -193,6 +212,11 @@ export function LeadManagementView() {
       {tab === 'campaigns' && <CampaignsPanel segments={segments} />}
       {tab === 'email' && <EmailPanel />}
       {tab === 'recordings' && <RecordingsPanel />}
+      {tab === 'calling' && <CallingPanel />}
+      {tab === 'aiops' && <AiOpsPanel />}
+      {tab === 'sequences_inbox' && <SequencesInboxPanel />}
+      {tab === 'workflows' && <WorkflowsPanel />}
+      {tab === 'ai_sms' && <AiSmsPanel />}
 
       {tab === 'segments' && (
         <div className="grid gap-4 lg:grid-cols-2">

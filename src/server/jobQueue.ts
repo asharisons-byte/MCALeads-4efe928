@@ -20,7 +20,10 @@
  *   job rows, never from browser state.
  */
 
-export type JobType = 'sms' | 'ai_call' | 'email' | 'lead_import';
+export type JobType =
+  | 'sms' | 'ai_call' | 'email' | 'lead_import' | 'power_dialer' | 'agent_run'
+  // Sprint 5 batch C (MCA-047/048): durable sequence steps + workflow runs.
+  | 'sequence_step' | 'workflow_run';
 export type JobStatus =
   | 'PENDING'
   | 'RUNNING'
