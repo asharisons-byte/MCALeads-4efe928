@@ -30,6 +30,12 @@
  *   src/routes/migrationRoutes.ts).
  */
 import {
+  MIGRATION_0012_SHA256,
+  MIGRATION_0012_SOURCE_FILE,
+  MIGRATION_0012_SQL,
+  MIGRATION_0012_TABLES,
+} from './migrations/sql0012.generated.js';
+import {
   MIGRATION_0013_SHA256,
   MIGRATION_0013_SOURCE_FILE,
   MIGRATION_0013_SQL,
@@ -46,6 +52,17 @@ export interface RegisteredMigration {
 }
 
 export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
+  // 0012 registered after the fact (2026-12-20): production 0013
+  // FK warnings proved Sprint 4's 0012 had never fully applied
+  // there (lead_segments/campaigns missing). Apply 0012 first,
+  // then re-run 0013 to add its 3 guarded FKs.
+  '0012': {
+    id: '0012',
+    sourceFile: MIGRATION_0012_SOURCE_FILE,
+    sha256: MIGRATION_0012_SHA256,
+    tables: MIGRATION_0012_TABLES,
+    sql: MIGRATION_0012_SQL,
+  },
   '0013': {
     id: '0013',
     sourceFile: MIGRATION_0013_SOURCE_FILE,

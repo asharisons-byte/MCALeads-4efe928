@@ -854,3 +854,160 @@ test('app round-trip: inbound call UUID string id + referencing rows keep it ver
   assert.equal((await listCallDispositionRecords(1))[0].inboundCallId, inboundCallId);
   assert.equal((await listHumanHandoffRequests(1))[0].inboundCallId, inboundCallId);
 });
+
+/**
+ * Migration 0012 registered after the fact (2026-12-20 production
+ * finding): 0013 applied 292/292 in production but 3 FK warnings
+ * named lead_segments/campaigns missing — Sprint 4's 0012 had never
+ * fully applied there. 0012 is now phased/guarded like 0013 and
+ * runnable from the same admin page: apply 0012, then re-run 0013.
+ */
+const migration0012 = getRegisteredMigration('0012')!;
+
+test('0012 registry: 21 tables, bundled SQL identical to drizzle file, listed before 0013', () => {
+  assert.equal(migration0012.tables.length, 21);
+  assert.ok(migration0012.tables.includes('lead_segments'));
+  assert.ok(migration0012.tables.includes('campaigns'));
+  assert.deepEqual(extractCreatedTables(migration0012.sql), [...migration0012.tables]);
+  const drizzleSql = fs.readFileSync(
+    path.join(process.cwd(), 'drizzle', migration0012.sourceFile),
+    'utf8'
+  );
+  assert.equal(migration0012.sql, drizzleSql, 'bundled SQL must match drizzle file byte-for-byte');
+  assert.equal(
+    crypto.createHash('sha256').update(drizzleSql, 'utf8').digest('hex'),
+    migration0012.sha256
+  );
+  // Phased shape: 21 creates + 21 add-column alters + 21 backfill/PK
+  // DO + 21 FK DO + 16 unique-index DO + 19 plain indexes + 21 RLS
+  // DO = 140 statements, 69 guarded FKs.
+  assert.equal(splitSqlStatements(migration0012.sql).length, 140);
+  assert.equal((migration0012.sql.match(/ADD CONSTRAINT/g) || []).length, 69);
+  assert.equal(migrationConfirmText('0012'), 'APPLY 0012');
+});
+
+test('0012 phased shape: all columns added before any index/FK/RLS reference', () => {
+  const statements = splitSqlStatements(migration0012.sql);
+  const lastAddColumn = statements.reduce(
+    (acc, s, i) => (s.includes('ADD COLUMN IF NOT EXISTS') ? i : acc), -1
+  );
+  const firstIndex = statements.findIndex((s) => /CREATE (UNIQUE )?INDEX/.test(s));
+  const firstFk = statements.findIndex((s) => s.includes('ADD CONSTRAINT'));
+  const firstRls = statements.findIndex((s) => s.includes('ROW LEVEL SECURITY'));
+  assert.ok(lastAddColumn > 0 && lastAddColumn < firstIndex, 'columns before indexes');
+  assert.ok(lastAddColumn < firstFk, 'columns before foreign keys');
+  assert.ok(lastAddColumn < firstRls, 'columns before RLS');
+  for (let i = 0; i < statements.length; i += 1) {
+    const create = /CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)" \(([\s\S]*?)\n\);/.exec(statements[i]);
+    if (!create) continue;
+    assert.equal(create[2].includes('REFERENCES'), false, `${create[1]} inline FK`);
+    const alter = statements[i + 1];
+    assert.match(alter, new RegExp(`^ALTER TABLE "${create[1]}"`));
+    for (const m of create[2].matchAll(/^\s+"([a-z0-9_]+)"/gm)) {
+      assert.ok(
+        alter.includes(`ADD COLUMN IF NOT EXISTS "${m[1]}"`),
+        `${create[1]}.${m[1]} missing from phase-1 alter`
+      );
+    }
+    assert.equal(/ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" [a-z ]+NOT NULL/.test(alter), false);
+  }
+  for (const s of statements) {
+    if (s.includes('CREATE UNIQUE INDEX')) {
+      assert.ok(s.includes('DO $mca$') && s.includes('MCA_MIGRATION_WARNING'), s.slice(0, 80));
+    }
+  }
+  // Recording metadata-only rule preserved: no audio/blob/URL column.
+  assert.equal(/"(audio|blob|download_url|recording_url)"/.test(migration0012.sql), false);
+  assert.equal(/DROP TABLE|DELETE FROM|TRUNCATE/.test(migration0012.sql), false);
+});
+
+test('0012 run against production-like state (lead_segments/campaigns missing, partial tables) completes; re-run idempotent', async () => {
+  const executor = new LegacyExecutor();
+  executor.columns.clear();
+  executor.columnTypes.clear();
+  // Partial/legacy survivors only; lead_segments + campaigns absent
+  // entirely (the exact production 0013-warning state).
+  executor.columns.set('custom_field_definitions', new Set(['id', 'organization_id', 'key']));
+  executor.columns.set('pipelines', new Set(['id', 'organization_id']));
+  executor.columns.set('call_recordings', new Set(['id', 'organization_id', 'lead_id']));
+  const result = await runMigration(executor, migration0012);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.statementsExecuted, 140);
+  assert.equal(result.warningCount, 0, result.warnings.join(' | '));
+  for (const table of migration0012.tables) {
+    assert.ok(executor.columns.has(table), `${table} present`);
+  }
+  assert.ok(executor.columns.get('lead_segments')!.has('rules'));
+  assert.ok(executor.columns.get('campaigns')!.has('segment_id'));
+  assert.ok(executor.columns.get('custom_field_definitions')!.has('field_type'));
+  const rerun = await runMigration(executor, migration0012);
+  assert.equal(rerun.success, true);
+  assert.equal(rerun.statementsExecuted, 140);
+  assert.equal(rerun.warningCount, 0, rerun.warnings.join(' | '));
+});
+
+test('0012 guarded-step warnings surface (legacy duplicates + orphan FK), run still succeeds', async () => {
+  const executor = new LegacyExecutor();
+  executor.columns.clear();
+  executor.columnTypes.clear();
+  executor.warnOnUniqueIndex = 'pipelines_org_default_uniq';
+  executor.warnOnForeignKey = 'campaigns.segment_id';
+  const result = await runMigration(executor, migration0012);
+  assert.equal(result.success, true);
+  assert.equal(result.warningCount, 2, result.warnings.join(' | '));
+  assert.match(result.warnings[0], /foreign key campaigns\.segment_id -> lead_segments\.id/);
+  assert.match(result.warnings[1], /unique index pipelines_org_default_uniq/);
+});
+
+test('0012 via API: status 21 tables, wrong confirm denied, APPLY 0012 completes + audited', async () => {
+  const executor = new MockExecutor();
+  executor.leadsTotal = 5198;
+  executor.leadsInOrg = 5198;
+  const audit = new InMemoryAuditStore();
+  await withMigrationServer(executor, audit, async (base, headers) => {
+    const statusRes = await fetch(`${base}/api/admin/migrations/status?migration=0012`, {
+      headers,
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.status.expectedTables, 21);
+    assert.equal(statusBody.status.presentCount, 0);
+    assert.ok(statusBody.status.missingTables.includes('lead_segments'));
+    assert.ok(statusBody.status.missingTables.includes('campaigns'));
+    assert.equal(statusBody.status.leadsTotal, 5198);
+    assert.equal(statusBody.confirmText, 'APPLY 0012');
+    assert.deepEqual(
+      statusBody.available.map((m: any) => m.id),
+      ['0012', '0013'],
+      'both migrations listed, 0012 first'
+    );
+
+    const post = (payload: unknown) =>
+      fetch(`${base}/api/admin/migrations/run`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    const wrong = await post({ migration: '0012', confirm: 'APPLY 0013' });
+    assert.equal(wrong.status, 400);
+    assert.equal((await wrong.json()).code, 'MIGRATION_CONFIRM_MISMATCH');
+    assert.equal(executor.executed.length, 0);
+
+    const run = await post({ migration: '0012', confirm: 'APPLY 0012' });
+    assert.equal(run.status, 200);
+    const runBody = await run.json();
+    assert.equal(runBody.success, true);
+    assert.equal(runBody.result.statementsExecuted, 140);
+    assert.equal(runBody.status.presentCount, 21);
+    assert.equal(runBody.status.complete, true);
+    assert.equal(runBody.status.leadsTotal, 5198);
+    assert.equal(JSON.stringify(runBody).includes('CREATE TABLE'), false);
+
+    const rerun = await post({ migration: '0012', confirm: 'APPLY 0012' });
+    assert.equal(rerun.status, 200);
+    assert.equal((await rerun.json()).status.presentCount, 21);
+  });
+  const { entries } = await audit.list(1, { action: 'migration.run' });
+  assert.ok(entries.some((e) => e.resourceId === '0012' && e.outcome === 'success'));
+  assert.ok(entries.some((e) => e.resourceId === '0012' && e.outcome === 'denied'));
+});
