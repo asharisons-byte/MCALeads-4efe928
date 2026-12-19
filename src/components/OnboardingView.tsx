@@ -134,8 +134,8 @@ export function OnboardingSignup({
                 minLength={2}
                 maxLength={80}
                 placeholder="e.g. Acme Agency"
-                className="w-full bg-slate-900 border border-slate-700 px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
-              />
+                className="w-full bg-slate-900 border border-slate-700 px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-400"
+               aria-label="Workspace name"/>
             </label>
             <label className="flex items-start gap-2.5 text-xs text-slate-300 leading-relaxed cursor-pointer">
               <input

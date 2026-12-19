@@ -322,7 +322,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
             <button
               onClick={onClose}
               className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -538,7 +538,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
                     value={transcriptSearch}
                     onChange={(e) => setTranscriptSearch(e.target.value)}
                     className="w-full bg-slate-900/80 border border-slate-700/80 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                  />
+                   aria-label="Search transcript (e.g., 'pricing', 'SEO', 'call me later', 'budget')"/>
                   {transcriptSearch && (
                     <button
                       onClick={() => setTranscriptSearch('')}
@@ -573,7 +573,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
                     onChange={(e) => setPastedTranscript(e.target.value)}
                     placeholder="Paste call dialog or conversation text here..."
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-slate-200 font-mono leading-relaxed focus:outline-none focus:border-indigo-500"
-                  />
+                   aria-label="Paste call dialog or conversation text here"/>
                   <div className="flex items-center justify-end gap-2">
                     <button
                       onClick={() => setIsEditingTranscript(false)}
@@ -696,7 +696,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
                       onClick={() => setPlaybackProgress(0)}
                       className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
                       title="Restart"
-                    >
+                     aria-label="Restart">
                       <RotateCcw className="w-4 h-4" />
                     </button>
                   </div>
@@ -942,7 +942,7 @@ export const CallDetailModal: React.FC<CallDetailModalProps> = ({
                   value={editedNotes}
                   onChange={(e) => setEditedNotes(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl p-4 text-xs text-slate-200 font-mono leading-relaxed focus:outline-none focus:border-indigo-500"
-                />
+                 aria-label="Edited notes"/>
               ) : (
                 <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 font-sans whitespace-pre-wrap leading-relaxed shadow-inner">
                   {editedNotes || call.notes || 'No CRM notes recorded.'}

@@ -347,7 +347,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-2 text-white placeholder-slate-500 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-              />
+               aria-label="Search business, contact, city"/>
             </div>
 
             {/* Priority Tier Filter */}
@@ -355,7 +355,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
               value={tierFilter}
               onChange={(e) => setTierFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-            >
+             aria-label="Tier filter">
               <option value="all">All Priority Tiers</option>
               <option value="TIER A">TIER A (Immediate Priority 90-100)</option>
               <option value="TIER B">TIER B (High Priority 75-89)</option>
@@ -369,7 +369,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
               value={tempFilter}
               onChange={(e) => setTempFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-            >
+             aria-label="Temp filter">
               <option value="all">All Temperatures</option>
               <option value="Hot">Hot Target</option>
               <option value="Warm">Warm Target</option>
@@ -382,7 +382,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
               value={industryFilter}
               onChange={(e) => setIndustryFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-            >
+             aria-label="Industry filter">
               <option value="all">All Industries</option>
               {uniqueIndustries.map((ind) => (
                 <option key={ind} value={ind}>
@@ -396,7 +396,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
               value={serviceFilter}
               onChange={(e) => setServiceFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-            >
+             aria-label="Service filter">
               <option value="all">All Recommended Services</option>
               <option value="Website Development">Website Development</option>
               <option value="Website SEO">Website SEO</option>
@@ -502,7 +502,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                                 onClick={() => onOpenCall(lead)}
                                 className="p-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-400 transition-colors"
                                 title="Call Lead"
-                              >
+                               aria-label="Call Lead">
                                 <Phone className="w-3.5 h-3.5" />
                               </button>
                             )}
@@ -511,7 +511,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                                 onClick={() => onOpenAICall(lead)}
                                 className="p-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-400 transition-colors"
                                 title="Sophia AI Call"
-                              >
+                               aria-label="Sophia AI Call">
                                 <Bot className="w-3.5 h-3.5" />
                               </button>
                             )}
@@ -520,7 +520,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                                 onClick={() => onOpenEmail(lead)}
                                 className="p-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 text-sky-400 transition-colors"
                                 title="Send Email"
-                              >
+                               aria-label="Send Email">
                                 <Mail className="w-3.5 h-3.5" />
                               </button>
                             )}
@@ -529,7 +529,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                                 onClick={() => onOpenSMS(lead)}
                                 className="p-1.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/40 text-purple-400 transition-colors"
                                 title="Send SMS"
-                              >
+                               aria-label="Send SMS">
                                 <MessageSquare className="w-3.5 h-3.5" />
                               </button>
                             )}
@@ -537,7 +537,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                               onClick={() => onSelectLead(lead)}
                               className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
                               title="View Full Profile"
-                            >
+                             aria-label="View Full Profile">
                               <ChevronRight className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -832,7 +832,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Opportunity"/>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
@@ -852,7 +852,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Service match"/>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
@@ -872,7 +872,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Revenue potential"/>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
@@ -892,7 +892,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Contactability"/>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
@@ -912,7 +912,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Buying intent"/>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
@@ -932,7 +932,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full accent-indigo-500"
-                />
+                 aria-label="Engagement"/>
               </div>
             </div>
           </div>
@@ -956,7 +956,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-bold"
-                />
+                 aria-label="Tier a"/>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800">
@@ -971,7 +971,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-bold"
-                />
+                 aria-label="Tier b"/>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800">
@@ -986,7 +986,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-bold"
-                />
+                 aria-label="Tier c"/>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800">
@@ -1001,7 +1001,7 @@ export const LeadIntelligenceView: React.FC<LeadIntelligenceViewProps> = ({
                     })
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-bold"
-                />
+                 aria-label="Tier d"/>
               </div>
             </div>
           </div>

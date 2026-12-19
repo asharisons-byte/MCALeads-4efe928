@@ -26,11 +26,11 @@ const post = (path: string, payload: any) =>
   api(path, { method: 'POST', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 /** Paste parser: JSON array, or simple CSV (header row, no quoted commas). */
@@ -118,7 +118,7 @@ export function LeadImportPanel() {
             placeholder={'business_name,city,state,phone,email\nAcme Roofing,Portland,OR,(503) 555-2142,hi@acme.example'}
             value={paste}
             onChange={(e) => setPaste(e.target.value)}
-          />
+           aria-label="Paste"/>
           <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300">
             <input className={inputCls} value={fileName} onChange={(e) => setFileName(e.target.value)} aria-label="File name" />
             <label className="flex items-center gap-1">
@@ -156,7 +156,7 @@ export function LeadImportPanel() {
               &ldquo;unavailable&rdquo; and invents nothing.
             </p>
             <div className="flex flex-wrap gap-2">
-              <input className={inputCls} placeholder="Lead id" value={verifyLeadId} onChange={(e) => setVerifyLeadId(e.target.value)} />
+              <input className={inputCls} placeholder="Lead id" value={verifyLeadId} onChange={(e) => setVerifyLeadId(e.target.value)}  aria-label="Lead id"/>
               <button className={btnCls} disabled={!verifyLeadId.trim()} onClick={() => act(async () => {
                 const r = await post(`/api/lead-management/leads/${encodeURIComponent(verifyLeadId.trim())}/verification/run`, {});
                 setVerification(r);
@@ -392,7 +392,7 @@ export function DuplicateMergePanel() {
                   className={inputCls}
                   value={choices[f.field] || f.defaultChoice}
                   onChange={(e) => setChoices((prev) => ({ ...prev, [f.field]: e.target.value }))}
-                >
+                 aria-label="Default choice">
                   <option value="survivor">Keep survivor: {String(f.survivorValue ?? '—')}</option>
                   <option value="merged">Take merged: {String(f.mergedValue ?? '—')}</option>
                 </select>
@@ -405,7 +405,7 @@ export function DuplicateMergePanel() {
                   className={inputCls}
                   value={choices[f.choiceKey] || f.defaultChoice}
                   onChange={(e) => setChoices((prev) => ({ ...prev, [f.choiceKey]: e.target.value }))}
-                >
+                 aria-label="Default choice">
                   <option value="survivor">Keep survivor: {String(f.survivorValue ?? '—')}</option>
                   <option value="merged">Take merged: {String(f.mergedValue ?? '—')}</option>
                 </select>

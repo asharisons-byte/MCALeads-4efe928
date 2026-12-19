@@ -54,11 +54,11 @@ const post = (path: string, payload: any) =>
   api(path, { method: 'POST', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 export function LeadManagementView() {
@@ -152,7 +152,7 @@ export function LeadManagementView() {
   const movePipeline = pipelines.find((p) => String(p.id) === movePipelineId);
 
   return (
-    <div className="p-5 space-y-5">
+    <div className="p-3 sm:p-5 space-y-5">
       <div className="flex items-start justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-slate-100">Lead Management</h1>
@@ -165,21 +165,21 @@ export function LeadManagementView() {
       </div>
 
       {!storeAvailable && (
-        <div className="rounded border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200">
+        <div role="status" className="rounded border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200">
           Lead-management storage is not available yet (database migration 0012 not
           applied). Existing lead stages keep working; the default pipeline below is
           not persisted and changes will be refused until the migration is applied.
         </div>
       )}
       {error && (
-        <div className="rounded border border-red-900 bg-red-950/40 p-4 text-sm text-red-200">{error}</div>
+        <div role="alert" className="rounded border border-red-900 bg-red-950/40 p-4 text-sm text-red-200">{error}</div>
       )}
       {notice && (
-        <div className="rounded border border-emerald-900 bg-emerald-950/40 p-4 text-sm text-emerald-200">{notice}</div>
+        <div role="status" aria-live="polite" className="rounded border border-emerald-900 bg-emerald-950/40 p-4 text-sm text-emerald-200">{notice}</div>
       )}
-      {loading && <p className="text-sm text-slate-400">Loading…</p>}
+      {loading && <p role="status" aria-live="polite" className="text-sm text-slate-400">Loading…</p>}
 
-      <div className="flex flex-wrap gap-2">
+      <div role="tablist" aria-label="Lead management sections" className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1 lg:flex-wrap lg:overflow-visible">
         {([
           ['segments', 'Segments & Views'],
           ['fields_tags', 'Fields & Tags'],
@@ -198,9 +198,11 @@ export function LeadManagementView() {
         ] as Array<[Tab, string]>).map(([id, label]) => (
           <button
             key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
             onClick={() => setTab(id)}
-            className={tab === id ? primaryCls : btnCls}
-            aria-current={tab === id ? 'page' : undefined}
+            className={`${tab === id ? primaryCls : btnCls} shrink-0 whitespace-nowrap`}
           >
             {label}
           </button>
@@ -244,14 +246,14 @@ export function LeadManagementView() {
             <div className="space-y-2 border-t border-slate-800 pt-3">
               <p className="text-sm text-slate-400">New segment (one rule; use the API for multi-rule segments)</p>
               <div className="flex flex-wrap gap-2">
-                <input className={inputCls} placeholder="Segment name" value={segmentName} onChange={(e) => setSegmentName(e.target.value)} />
-                <input className={inputCls} placeholder="Field (city, tag, custom:key…)" value={ruleField} onChange={(e) => setRuleField(e.target.value)} />
-                <select className={inputCls} value={ruleOperator} onChange={(e) => setRuleOperator(e.target.value)}>
+                <input className={inputCls} placeholder="Segment name" value={segmentName} onChange={(e) => setSegmentName(e.target.value)}  aria-label="Segment name"/>
+                <input className={inputCls} placeholder="Field (city, tag, custom:key…)" value={ruleField} onChange={(e) => setRuleField(e.target.value)}  aria-label="Field (city, tag, custom:key)"/>
+                <select className={inputCls} value={ruleOperator} onChange={(e) => setRuleOperator(e.target.value)} aria-label="Rule operator">
                   {['eq', 'neq', 'contains', 'in', 'gt', 'gte', 'lt', 'lte', 'has', 'not_has', 'is_empty', 'is_not_empty'].map((op) => (
                     <option key={op} value={op}>{op}</option>
                   ))}
                 </select>
-                <input className={inputCls} placeholder="Value" value={ruleValue} onChange={(e) => setRuleValue(e.target.value)} />
+                <input className={inputCls} placeholder="Value" value={ruleValue} onChange={(e) => setRuleValue(e.target.value)}  aria-label="Value"/>
               </div>
               <div className="flex gap-2">
                 <button className={btnCls} onClick={() => act(async () => {
@@ -298,8 +300,8 @@ export function LeadManagementView() {
               </div>
             ))}
             <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-              <input className={inputCls} placeholder="View name" value={viewName} onChange={(e) => setViewName(e.target.value)} />
-              <select className={inputCls} value={viewSegmentId} onChange={(e) => setViewSegmentId(e.target.value)}>
+              <input className={inputCls} placeholder="View name" value={viewName} onChange={(e) => setViewName(e.target.value)}  aria-label="View name"/>
+              <select className={inputCls} value={viewSegmentId} onChange={(e) => setViewSegmentId(e.target.value)} aria-label="View segment id">
                 <option value="">No segment (filter view)</option>
                 {segments.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
@@ -332,14 +334,14 @@ export function LeadManagementView() {
               </div>
             ))}
             <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-              <input className={inputCls} placeholder="Field label" value={fieldLabel} onChange={(e) => setFieldLabel(e.target.value)} />
-              <select className={inputCls} value={fieldType} onChange={(e) => setFieldType(e.target.value)}>
+              <input className={inputCls} placeholder="Field label" value={fieldLabel} onChange={(e) => setFieldLabel(e.target.value)}  aria-label="Field label"/>
+              <select className={inputCls} value={fieldType} onChange={(e) => setFieldType(e.target.value)} aria-label="Field type">
                 {['text', 'number', 'boolean', 'date', 'select', 'multi_select'].map((t) => (
                   <option key={t} value={t}>{t}</option>
                 ))}
               </select>
               {(fieldType === 'select' || fieldType === 'multi_select') && (
-                <input className={inputCls} placeholder="Options, comma separated" value={fieldOptions} onChange={(e) => setFieldOptions(e.target.value)} />
+                <input className={inputCls} placeholder="Options, comma separated" value={fieldOptions} onChange={(e) => setFieldOptions(e.target.value)}  aria-label="Options, comma separated"/>
               )}
               <button className={primaryCls} disabled={!fieldLabel.trim()} onClick={() => act(
                 () => post('/api/lead-management/custom-fields', {
@@ -363,17 +365,17 @@ export function LeadManagementView() {
               </div>
             ))}
             <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-              <input className={inputCls} placeholder="Tag name" value={tagName} onChange={(e) => setTagName(e.target.value)} />
+              <input className={inputCls} placeholder="Tag name" value={tagName} onChange={(e) => setTagName(e.target.value)}  aria-label="Tag name"/>
               <button className={primaryCls} disabled={!tagName.trim()} onClick={() => act(
                 () => post('/api/lead-management/tags', { name: tagName }),
                 `Tag "${tagName}" created.`)}>Create tag</button>
             </div>
             <div className="flex flex-wrap gap-2">
-              <select className={inputCls} value={tagId} onChange={(e) => setTagId(e.target.value)}>
+              <select className={inputCls} value={tagId} onChange={(e) => setTagId(e.target.value)} aria-label="Tag id">
                 <option value="">Choose tag…</option>
                 {tags.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
-              <input className={inputCls} placeholder="Lead ids, comma separated" value={tagLeadIds} onChange={(e) => setTagLeadIds(e.target.value)} />
+              <input className={inputCls} placeholder="Lead ids, comma separated" value={tagLeadIds} onChange={(e) => setTagLeadIds(e.target.value)}  aria-label="Lead ids, comma separated"/>
               <button className={btnCls} disabled={!tagId || !tagLeadIds.trim()} onClick={() => act(
                 () => post('/api/lead-management/tags/assign', {
                   leadIds: parseIds(tagLeadIds), tagIds: [Number(tagId)], action: 'add',
@@ -406,8 +408,8 @@ export function LeadManagementView() {
           <section className={cardCls}>
             <h2 className="font-medium text-slate-100">New pipeline</h2>
             <div className="flex flex-wrap gap-2">
-              <input className={inputCls} placeholder="Pipeline name" value={pipelineName} onChange={(e) => setPipelineName(e.target.value)} />
-              <input className={inputCls} placeholder="Stages, comma separated" value={pipelineStages} onChange={(e) => setPipelineStages(e.target.value)} />
+              <input className={inputCls} placeholder="Pipeline name" value={pipelineName} onChange={(e) => setPipelineName(e.target.value)}  aria-label="Pipeline name"/>
+              <input className={inputCls} placeholder="Stages, comma separated" value={pipelineStages} onChange={(e) => setPipelineStages(e.target.value)}  aria-label="Stages, comma separated"/>
               <button className={primaryCls} disabled={!pipelineName.trim()} onClick={() => act(
                 () => post('/api/lead-management/pipelines', {
                   name: pipelineName,
@@ -418,14 +420,14 @@ export function LeadManagementView() {
             </div>
             <h3 className="pt-2 text-sm font-medium text-slate-200">Move a lead</h3>
             <div className="flex flex-wrap gap-2">
-              <input className={inputCls} placeholder="Lead id" value={moveLeadId} onChange={(e) => setMoveLeadId(e.target.value)} />
-              <select className={inputCls} value={movePipelineId} onChange={(e) => { setMovePipelineId(e.target.value); setMoveStageId(''); }}>
+              <input className={inputCls} placeholder="Lead id" value={moveLeadId} onChange={(e) => setMoveLeadId(e.target.value)}  aria-label="Lead id"/>
+              <select className={inputCls} value={movePipelineId} onChange={(e) => { setMovePipelineId(e.target.value); setMoveStageId(''); }} aria-label="Move pipeline id">
                 <option value="">Choose pipeline…</option>
                 {pipelines.filter((p) => p.id != null).map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
               </select>
-              <select className={inputCls} value={moveStageId} onChange={(e) => setMoveStageId(e.target.value)}>
+              <select className={inputCls} value={moveStageId} onChange={(e) => setMoveStageId(e.target.value)} aria-label="Move stage id">
                 <option value="">Choose stage…</option>
                 {(movePipeline?.stages || []).map((s: any) => (
                   <option key={s.id} value={s.id}>{s.name}</option>
@@ -490,13 +492,13 @@ export function LeadManagementView() {
               </div>
             ))}
             <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-              <input className={inputCls} placeholder="Rule name" value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
-              <select className={inputCls} value={ruleType} onChange={(e) => setRuleType(e.target.value)}>
+              <input className={inputCls} placeholder="Rule name" value={ruleName} onChange={(e) => setRuleName(e.target.value)}  aria-label="Rule name"/>
+              <select className={inputCls} value={ruleType} onChange={(e) => setRuleType(e.target.value)} aria-label="Rule type">
                 <option value="round_robin">Round-robin</option>
                 <option value="territory">Territory</option>
               </select>
-              <input className={inputCls} placeholder="States (territory), e.g. OR, WA" value={ruleStates} onChange={(e) => setRuleStates(e.target.value)} />
-              <input className={inputCls} placeholder="Assignee user ids, e.g. 2, 3" value={ruleAssignees} onChange={(e) => setRuleAssignees(e.target.value)} />
+              <input className={inputCls} placeholder="States (territory), e.g. OR, WA" value={ruleStates} onChange={(e) => setRuleStates(e.target.value)}  aria-label="States (territory), e.g. OR, WA"/>
+              <input className={inputCls} placeholder="Assignee user ids, e.g. 2, 3" value={ruleAssignees} onChange={(e) => setRuleAssignees(e.target.value)}  aria-label="Assignee user ids, e.g. 2, 3"/>
               <button className={primaryCls} disabled={!ruleName.trim() || !ruleAssignees.trim()} onClick={() => act(
                 () => post('/api/lead-management/assignment-rules', {
                   name: ruleName,
@@ -512,7 +514,7 @@ export function LeadManagementView() {
           <section className={cardCls}>
             <h2 className="font-medium text-slate-100">Apply rules to leads</h2>
             <div className="flex flex-wrap gap-2">
-              <input className={inputCls} placeholder="Lead ids, comma separated" value={applyLeadIds} onChange={(e) => setApplyLeadIds(e.target.value)} />
+              <input className={inputCls} placeholder="Lead ids, comma separated" value={applyLeadIds} onChange={(e) => setApplyLeadIds(e.target.value)}  aria-label="Lead ids, comma separated"/>
               <button className={btnCls} disabled={!applyLeadIds.trim()} onClick={() => act(async () => {
                 const r = await post('/api/lead-management/assignment-rules/apply', {
                   leadIds: parseIds(applyLeadIds), dryRun: true,

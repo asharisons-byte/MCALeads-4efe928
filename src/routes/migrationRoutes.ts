@@ -26,6 +26,7 @@ import {
   AuthRequest,
 } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/security.js';
+import { requireMfaStepUp } from '../middleware/mfaGate.js';
 import { createPool } from '../db/index.js';
 import { getAuditStore } from '../db/sprint2Repository.js';
 import { auditActorFromRequest, recordAudit, type AuditStore } from '../server/auditLog.js';
@@ -170,6 +171,10 @@ export function createMigrationRouter(deps: MigrationRouterDeps = {}) {
     requireActiveUser,
     directorOnly,
     runLimiter,
+    // Sprint 7 batch B: sensitive-action MFA step-up. Grandfathered /
+    // optional / grace / pre-0015 all pass, so the legacy director is
+    // never locked out of migrations by this gate.
+    requireMfaStepUp('admin.migrations.run'),
     async (req: AuthRequest, res: Response) => {
       const organizationId = req.dbUser!.organizationId;
       const actor = auditActorFromRequest(req);

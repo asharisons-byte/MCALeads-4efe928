@@ -94,7 +94,7 @@ export const ModelAndUsageView: React.FC = () => {
                 value={settings.default_model}
                 onChange={(e) => handleUpdate({ default_model: e.target.value })}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Default model">
                 <option value="gemini-3.8-flash">Gemini 3.8 Flash (Recommended - Ultra Low Latency)</option>
                 <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro Preview (Advanced Deep Reasoning)</option>
                 <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (High Throughput Batch)</option>
@@ -109,7 +109,7 @@ export const ModelAndUsageView: React.FC = () => {
                 value={settings.fallback_model}
                 onChange={(e) => handleUpdate({ fallback_model: e.target.value })}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Fallback model">
                 <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
                 <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
               </select>
@@ -130,7 +130,7 @@ export const ModelAndUsageView: React.FC = () => {
                 value={settings.temperature}
                 onChange={(e) => handleUpdate({ temperature: parseFloat(e.target.value) })}
                 className="w-full accent-indigo-500 bg-slate-800 cursor-pointer"
-              />
+               aria-label="Temperature"/>
               <div className="flex justify-between text-[10px] text-slate-500 mt-1">
                 <span>0.0 (Strict / Factual)</span>
                 <span>0.3 (Standard)</span>

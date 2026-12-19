@@ -55,3 +55,46 @@ export function canUserAccessLead(
   }
   return true;
 }
+
+
+// --- Pure SMS/date/id helpers (moved from repository.ts, MCA-059) ---
+export function isFailedSmsStatus(status?: string | null): boolean {
+  const norm = String(status || '').trim().toUpperCase();
+  return (
+    norm === 'FAILED' ||
+    norm === 'TIMEOUT' ||
+    norm === 'ERROR' ||
+    norm === 'UNDELIVERED' ||
+    norm === 'DELIVERY_FAILED' ||
+    norm === 'SENDING_FAILED' ||
+    norm === 'REJECTED' ||
+    norm === 'CANCELLED' ||
+    norm === 'BLOCKED'
+  );
+}
+
+export function isQualifiedSmsContact(msg?: { direction?: string | null; status?: string | null }): boolean {
+  if (!msg) return false;
+  const dir = String(msg.direction || '').trim().toLowerCase();
+  const st = String(msg.status || '').trim().toUpperCase();
+  if (dir === 'outbound' || !dir) {
+    return !isFailedSmsStatus(st);
+  }
+  if (dir === 'inbound') {
+    return st !== 'OPTED_OUT' && !isFailedSmsStatus(st);
+  }
+  return false;
+}
+
+export function isSafePgInt(value: string | number | null | undefined): boolean {
+  const str = String(value ?? '').trim();
+  if (!/^\d+$/.test(str)) return false;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num > 0 && num <= 2147483647;
+}
+
+export function parseDateSafe(val: any): Date | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}

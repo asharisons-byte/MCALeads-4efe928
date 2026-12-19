@@ -101,7 +101,7 @@ export const BulkChangeStageModal: React.FC<BulkChangeStageModalProps> = ({
             disabled={isSubmitting}
             onClick={onClose}
             className="p-1 rounded-lg text-slate-500 hover:text-slate-300 disabled:opacity-50"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -129,7 +129,7 @@ export const BulkChangeStageModal: React.FC<BulkChangeStageModalProps> = ({
                 }
               }}
               className="w-full px-3 py-2 rounded-lg border border-white/10 text-xs bg-mca-card text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-            >
+             aria-label="Selected stage">
               {VALID_STAGES.map((stage) => (
                 <option key={stage} value={stage}>
                   {stage}

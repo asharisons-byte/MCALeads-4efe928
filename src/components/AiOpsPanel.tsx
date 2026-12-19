@@ -34,11 +34,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 function useAction() {
@@ -203,14 +203,14 @@ export function AiOpsPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Destination URL https://…"
-            value={linkUrl} onChange={(e) => setLinkUrl(e.target.value)} />
-          <select className={inputCls} value={linkChannel} onChange={(e) => setLinkChannel(e.target.value)}>
+            value={linkUrl} onChange={(e) => setLinkUrl(e.target.value)}  aria-label="Destination URL https://"/>
+          <select className={inputCls} value={linkChannel} onChange={(e) => setLinkChannel(e.target.value)} aria-label="Link channel">
             <option value="sms">SMS</option>
             <option value="email">Email</option>
             <option value="other">Other</option>
           </select>
           <input className={inputCls} placeholder="Lead ID (optional)"
-            value={linkLeadId} onChange={(e) => setLinkLeadId(e.target.value)} />
+            value={linkLeadId} onChange={(e) => setLinkLeadId(e.target.value)}  aria-label="Lead ID (optional)"/>
           <button className={primaryCls} disabled={!linkUrl.trim()}
             onClick={async () => {
               await refresh(() => post('/api/ai-ops/links', {
@@ -259,9 +259,9 @@ export function AiOpsPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Conversation key (e.g. sms:+1…)"
-            value={slaKey} onChange={(e) => setSlaKey(e.target.value)} />
+            value={slaKey} onChange={(e) => setSlaKey(e.target.value)}  aria-label="Conversation key (e.g. sms:+1)"/>
           <input className={inputCls} placeholder="Lead ID (optional)"
-            value={slaLeadId} onChange={(e) => setSlaLeadId(e.target.value)} />
+            value={slaLeadId} onChange={(e) => setSlaLeadId(e.target.value)}  aria-label="Lead ID (optional)"/>
           <button className={primaryCls} disabled={!slaKey.trim()}
             onClick={async () => {
               await refresh(() => post('/api/ai-ops/sla/timers', {
@@ -319,17 +319,17 @@ export function AiOpsPanel() {
         ))}
         <div className="grid gap-2">
           <textarea className={inputCls} placeholder="Sophia prompt for the new draft version"
-            value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} />
+            value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3}  aria-label="Sophia prompt for the new draft version"/>
           <input className={inputCls} placeholder="AI disclosure script (required while disclosure is on)"
-            value={disclosureScript} onChange={(e) => setDisclosureScript(e.target.value)} />
+            value={disclosureScript} onChange={(e) => setDisclosureScript(e.target.value)}  aria-label="AI disclosure script (required while disclosure is on)"/>
           <div className="flex flex-wrap gap-2">
-            <select className={inputCls} value={amdPolicy} onChange={(e) => setAmdPolicy(e.target.value)}>
+            <select className={inputCls} value={amdPolicy} onChange={(e) => setAmdPolicy(e.target.value)} aria-label="Amd policy">
               <option value="hangup">AMD machine → hangup</option>
               <option value="voicemail_drop">AMD machine → voicemail drop</option>
             </select>
             {amdPolicy === 'voicemail_drop' && (
               <input className={inputCls} placeholder="Voicemail-drop script"
-                value={dropScript} onChange={(e) => setDropScript(e.target.value)} />
+                value={dropScript} onChange={(e) => setDropScript(e.target.value)}  aria-label="Voicemail-drop script"/>
             )}
             <button className={primaryCls} disabled={!prompt.trim()}
               onClick={async () => {
@@ -354,11 +354,11 @@ export function AiOpsPanel() {
           ))}
           <div className="flex flex-wrap gap-2 pt-1">
             <input className={inputCls} placeholder="Case name"
-              value={evalName} onChange={(e) => setEvalName(e.target.value)} />
+              value={evalName} onChange={(e) => setEvalName(e.target.value)}  aria-label="Case name"/>
             <input className={inputCls} placeholder="Caller input"
-              value={evalInput} onChange={(e) => setEvalInput(e.target.value)} />
+              value={evalInput} onChange={(e) => setEvalInput(e.target.value)}  aria-label="Caller input"/>
             <input className={inputCls} placeholder="Must include (comma separated)"
-              value={evalMustInclude} onChange={(e) => setEvalMustInclude(e.target.value)} />
+              value={evalMustInclude} onChange={(e) => setEvalMustInclude(e.target.value)}  aria-label="Must include (comma separated)"/>
             <button className={btnCls} disabled={!evalName.trim() || !evalInput.trim()}
               onClick={async () => {
                 await refresh(() => post('/api/ai-ops/evals/cases', {
@@ -437,7 +437,7 @@ export function AiOpsPanel() {
               <span className="flex items-center gap-1">
                 <input className={inputCls} placeholder="Scores d,a,t,c,r (1-5)"
                   value={qaScores[q.id] || ''}
-                  onChange={(e) => setQaScores((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                  onChange={(e) => setQaScores((prev) => ({ ...prev, [q.id]: e.target.value }))}  aria-label="Scores d,a,t,c,r (1-5)"/>
                 <button className={btnCls} disabled={!(qaScores[q.id] || '').trim()}
                   onClick={() => {
                     const parts = (qaScores[q.id] || '').split(/[,\s]+/).filter(Boolean).map(Number);
@@ -487,9 +487,9 @@ export function AiOpsPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Agent name"
-            value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+            value={agentName} onChange={(e) => setAgentName(e.target.value)}  aria-label="Agent name"/>
           <input className={inputCls} placeholder="Tools, comma separated"
-            value={agentTools} onChange={(e) => setAgentTools(e.target.value)} />
+            value={agentTools} onChange={(e) => setAgentTools(e.target.value)}  aria-label="Tools, comma separated"/>
           <button className={primaryCls} disabled={!agentName.trim() || !agentTools.trim()}
             onClick={async () => {
               await refresh(() => post('/api/ai-ops/agents', {
@@ -502,12 +502,12 @@ export function AiOpsPanel() {
           </button>
         </div>
         <div className="flex flex-wrap gap-2">
-          <select className={inputCls} value={runAgentId} onChange={(e) => setRunAgentId(e.target.value)}>
+          <select className={inputCls} value={runAgentId} onChange={(e) => setRunAgentId(e.target.value)} aria-label="Run agent id">
             <option value="">Select agent…</option>
             {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select>
           <input className={inputCls} placeholder='Steps JSON [{"tool":"sla_status","args":{}}]'
-            value={runSteps} onChange={(e) => setRunSteps(e.target.value)} />
+            value={runSteps} onChange={(e) => setRunSteps(e.target.value)}  aria-label="Steps JSON [{&quot;tool&quot;:&quot;sla_status&quot;,&quot;args&quot;:{}}]"/>
           <button className={btnCls} disabled={!runAgentId}
             onClick={async () => {
               let steps: any;

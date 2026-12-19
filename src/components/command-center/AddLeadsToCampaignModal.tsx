@@ -38,7 +38,7 @@ export const AddLeadsToCampaignModal: React.FC<AddLeadsToCampaignModalProps> = (
             <Layers className="w-4 h-4 text-indigo-400" />
             Add to Campaign
           </h3>
-          <button onClick={onClose} className="p-1 rounded-lg text-slate-500 hover:text-slate-300">
+          <button onClick={onClose} className="p-1 rounded-lg text-slate-500 hover:text-slate-300" aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -51,7 +51,7 @@ export const AddLeadsToCampaignModal: React.FC<AddLeadsToCampaignModalProps> = (
               value={selectedCampaignId}
               onChange={(e) => setSelectedCampaignId(e.target.value)}
               className="w-full px-3 py-2 rounded-lg border border-white/10 text-xs bg-mca-card"
-            >
+             aria-label="Selected campaign id">
               {campaigns.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name} ({c.enrolled_lead_ids.length} leads)

@@ -34,7 +34,7 @@ export const HealthScoreBreakdownModal: React.FC<HealthScoreBreakdownModalProps>
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-500 hover:text-white hover:bg-mca-card/10 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

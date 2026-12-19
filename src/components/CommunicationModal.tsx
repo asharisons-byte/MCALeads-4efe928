@@ -183,7 +183,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
           <button
             onClick={onClose}
             className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
-          >
+           aria-label="Close">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -242,7 +242,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                     value={callOutcome}
                     onChange={(e) => setCallOutcome(e.target.value as any)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                  >
+                   aria-label="Call outcome">
                     <option value="Connected">Connected &amp; Spoke</option>
                     <option value="Meeting Booked">Meeting / Follow-Up Booked</option>
                     <option value="Voicemail">Left Voicemail</option>
@@ -258,7 +258,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                     onChange={(e) => setCallDuration(e.target.value)}
                     placeholder="e.g. 3m 45s"
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                  >
+                   aria-label="Call duration">
                   </input>
                 </div>
               </div>
@@ -271,8 +271,8 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                   value={callNotes}
                   onChange={(e) => setCallNotes(e.target.value)}
                   placeholder="Record client questions, objections raised, agreed follow-up dates..."
-                  className="w-full bg-slate-800/90 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:outline-none focus:border-indigo-500 placeholder:text-slate-500"
-                />
+                  className="w-full bg-slate-800/90 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:outline-none focus:border-indigo-500 placeholder:text-slate-400"
+                 aria-label="Record client questions, objections raised, agreed follow-up dates"/>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
@@ -396,7 +396,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                   value={smsText}
                   onChange={(e) => setSmsText(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl p-3 text-white text-xs focus:outline-none focus:border-sky-500 font-mono leading-relaxed"
-                />
+                 aria-label="Sms text"/>
               </div>
 
               <div className="p-3 rounded-xl bg-slate-800/40 border border-slate-700/60 text-[11px] text-slate-400">
@@ -433,7 +433,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                   onChange={(e) => (lead.email = e.target.value)}
                   placeholder="contact@business.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-mono"
-                />
+                 aria-label="contact@business.com"/>
               </div>
 
               <div>
@@ -443,7 +443,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                   value={emailSubject}
                   onChange={(e) => setEmailSubject(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-semibold"
-                />
+                 aria-label="Email subject"/>
               </div>
 
               <div>
@@ -454,7 +454,7 @@ export const CommunicationModal: React.FC<CommunicationModalProps> = ({
                   value={emailBody}
                   onChange={(e) => setEmailBody(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl p-3 text-white text-xs focus:outline-none focus:border-blue-500 font-mono leading-relaxed"
-                />
+                 aria-label="Email body"/>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">

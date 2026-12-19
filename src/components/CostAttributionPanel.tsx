@@ -33,11 +33,11 @@ const put = (path: string, payload: any) =>
 const del = (path: string) => api(path, { method: 'DELETE' });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 const money = (v: any) => (v == null ? 'unknown' : `$${Number(v).toFixed(2)}`);
@@ -187,10 +187,10 @@ export function CostAttributionPanel() {
           </p>
         ))}
         <div className="flex flex-wrap gap-2">
-          <input className={inputCls} value={budgetName} onChange={(e) => setBudgetName(e.target.value)} placeholder="Budget name" />
-          <input className={inputCls} value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} placeholder="Monthly limit USD" inputMode="decimal" />
-          <input className={inputCls} value={budgetThreshold} onChange={(e) => setBudgetThreshold(e.target.value)} placeholder="Alert %" inputMode="numeric" />
-          <select className={inputCls} value={budgetEnforcement} onChange={(e) => setBudgetEnforcement(e.target.value)}>
+          <input className={inputCls} value={budgetName} onChange={(e) => setBudgetName(e.target.value)} placeholder="Budget name"  aria-label="Budget name"/>
+          <input className={inputCls} value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} placeholder="Monthly limit USD" inputMode="decimal"  aria-label="Monthly limit USD"/>
+          <input className={inputCls} value={budgetThreshold} onChange={(e) => setBudgetThreshold(e.target.value)} placeholder="Alert %" inputMode="numeric"  aria-label="Alert %"/>
+          <select className={inputCls} value={budgetEnforcement} onChange={(e) => setBudgetEnforcement(e.target.value)} aria-label="Budget enforcement">
             <option value="block_ai">Block AI at limit</option>
             <option value="alert_only">Alert only</option>
           </select>
@@ -217,13 +217,13 @@ export function CostAttributionPanel() {
           ))}
         </div>
         <div className="flex flex-wrap gap-2">
-          <select className={inputCls} value={routeTask} onChange={(e) => setRouteTask(e.target.value)}>
+          <select className={inputCls} value={routeTask} onChange={(e) => setRouteTask(e.target.value)} aria-label="Route task">
             {(routing?.taskTypes || ['sms_draft']).map((t: string) => (
               <option key={t} value={t}>{t}</option>
             ))}
           </select>
-          <input className={inputCls} value={routeProvider} onChange={(e) => setRouteProvider(e.target.value)} placeholder="Preferred provider (optional)" />
-          <input className={inputCls} value={routeModel} onChange={(e) => setRouteModel(e.target.value)} placeholder="Preferred model" />
+          <input className={inputCls} value={routeProvider} onChange={(e) => setRouteProvider(e.target.value)} placeholder="Preferred provider (optional)"  aria-label="Preferred provider (optional)"/>
+          <input className={inputCls} value={routeModel} onChange={(e) => setRouteModel(e.target.value)} placeholder="Preferred model"  aria-label="Preferred model"/>
           <button className={primaryCls} onClick={() => act(
             () => put('/api/ai-cost/model-routing', {
               taskType: routeTask,
@@ -350,8 +350,8 @@ export function CostAttributionPanel() {
           </p>
         ))}
         <div className="flex flex-wrap gap-2">
-          <input className={inputCls} value={reportName} onChange={(e) => setReportName(e.target.value)} placeholder="Report name" />
-          <input className={inputCls} value={reportCron} onChange={(e) => setReportCron(e.target.value)} placeholder="Cron (5 fields)" />
+          <input className={inputCls} value={reportName} onChange={(e) => setReportName(e.target.value)} placeholder="Report name"  aria-label="Report name"/>
+          <input className={inputCls} value={reportCron} onChange={(e) => setReportCron(e.target.value)} placeholder="Cron (5 fields)"  aria-label="Cron (5 fields)"/>
           <button className={primaryCls} onClick={() => act(
             () => post('/api/attribution/reports', { name: reportName, scheduleCron: reportCron }),
             'Report definition saved.')}>

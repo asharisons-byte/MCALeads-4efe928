@@ -101,7 +101,7 @@ export const LeadActionBar: React.FC<LeadActionBarProps> = ({
                   : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700'
               }`}
               title="Add to today's outbound call queue"
-            >
+             aria-label="Add to today's outbound call queue">
               {queued ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <ListPlus className="w-3.5 h-3.5 text-slate-400" />}
               <span>{queued ? 'Queued' : 'Queue Call'}</span>
             </button>

@@ -44,7 +44,81 @@ import {
   isRestrictedSalesRole,
   canUserAccessLead,
 } from './repositoryShared.js';
+import {
+  inMemoryLeads,
+  inMemoryClients,
+  inMemoryActivities,
+  inMemoryAuditLogs,
+  inMemoryAiContent,
+  inMemoryWebhookEvents,
+  inMemoryAutomationRuns,
+  inMemoryIntegrations,
+  inMemoryUsers,
+  inMemorySmsReadStates,
+  inMemorySmsSendAttempts,
+  inMemorySmsOptOuts,
+  inMemoryContactConsents,
+  nextInMemorySmsId,
+  nextInMemorySmsReadStateId,
+  nextInMemorySmsAttemptId,
+  nextInMemorySmsOptOutId,
+  nextInMemoryConsentId,
+  smsSendAttemptsInitPromise,
+  smsOptOutsInitPromise,
+  contactConsentsInitPromise,
+  smsReadInitPromise,
+  cachedTrackingStartedAt,
+  leadsYelpColumnInitPromise,
+  leadDedupBackupsInitPromise,
+  leadDedupDismissalsInitPromise,
+  leadDedupProtectionInitPromise,
+  inMemoryDedupBackups,
+  inMemoryDedupDismissals,
+  inMemoryAutoArchiveSettings,
+  lastAutoArchiveSweepAt,
+  autoArchiveSweepPromise,
+  inMemoryOrphanSms,
+  smsContactedReconcilePromise,
+  lastSmsContactedReconcileAt,
+  lastSmsReconcileReport,
+  inMemorySettingsByOrg,
+  inFlightSmsByExternalId,
+  inFlightWebhookEventsByExternalId,
+  inFlightRecipientLocks,
+  repoState,
+  defaultAgencySettingsForOrg,
+  inMemorySettingsForOrg,
+  seedInMemoryAgencySettings,
+  removeInMemoryAgencySettings,
+  withInMemoryLeadWriteLock,
+} from './repositoryState.js';
+export { defaultAgencySettingsForOrg, seedInMemoryAgencySettings, removeInMemoryAgencySettings };
+import {
+  ensureLeadsYelpUrlColumn,
+  ensureLeadDedupBackupsTable,
+  ensureLeadDedupDismissalsTable,
+  ensureLeadDeduplicationProtection,
+} from './leadDedupSchema.js';
+export {
+  ensureLeadsYelpUrlColumn,
+  ensureLeadDedupBackupsTable,
+  ensureLeadDedupDismissalsTable,
+  ensureLeadDeduplicationProtection,
+};
+import type { SmsReconciliationResult, NoReplySmsArchiveSettings, NoReplySmsArchiveCandidate, NoReplySmsArchiveResult, NoReplySmsArchiveSummary } from './repositoryState.js';
+export type { SmsReconciliationResult, NoReplySmsArchiveSettings, NoReplySmsArchiveCandidate, NoReplySmsArchiveResult, NoReplySmsArchiveSummary };
 
+import { isFailedSmsStatus, isQualifiedSmsContact, isSafePgInt, parseDateSafe } from './repositoryShared.js';
+export { isFailedSmsStatus, isQualifiedSmsContact };
+export { resolveDbUserByAuthWithClient, resolveDbUserByAuth, __upsertInMemoryUserForTest, findDbUserByEmail, createDbInviteUser, findDbInvitedUserByTokenCandidates, updateDbInviteUser, lookupOnboardingIdentity, registerInMemoryProvisionedUser, listInMemoryUsersForOrganization, listDbTeamUsers, getDbTeamUser, updateDbTeamUser, deleteDbInvitedUser, removeInMemoryProvisionedUser, maxInMemoryOrganizationId, getOnboardingAutoDetectCounts } from './usersRepository.js';
+export type { OnboardingIdentityUser, TeamUserRecord, TeamUserPatch } from './usersRepository.js';
+export { getDbClients, getDbDashboardMetrics, getDbTeamPerformance, getDbAgencySettings, updateDbAgencySettings, getDbSystemHealth, getDbActivities, getDbAuditLogs } from './dashboardRepository.js';
+export { STANDARD_LEAD_CHILD_TABLES, generateDbDuplicateReport, listDbDuplicateBackups, executeDbDuplicateCleanup, restoreDbDuplicateCleanup, mergeDbDuplicatePair, dismissDbPossibleDuplicatePair, unlinkDbMismatchedMapsUrl } from './duplicateRepository.js';
+export { getDbNoReplySmsArchiveSettings, updateDbNoReplySmsArchiveSettings, archiveNoReplySmsLeads, getNoReplySmsArchiveSummary, runAutoArchiveNoReplySmsIfDue } from './noReplyArchiveRepository.js';
+import { STANDARD_LEAD_CHILD_TABLES } from './duplicateRepository.js';
+import { getDbLeadById } from './leadReadRepository.js';
+export { getDbLeadById };
+import { runAutoArchiveNoReplySmsIfDue } from './noReplyArchiveRepository.js';
 export {
   getInMemorySmsRepositoryRefs,
   normalizePhoneDigits,
@@ -82,12 +156,6 @@ export class LeadDuplicateConflictError extends Error {
   }
 }
 
-let inMemoryLeadWriteQueue: Promise<any> = Promise.resolve();
-function withInMemoryLeadWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = inMemoryLeadWriteQueue.then(fn, fn);
-  inMemoryLeadWriteQueue = run.catch(() => {});
-  return run;
-}
 
 function resolveSafeDedupKeys(
   rawKeys: {
@@ -134,440 +202,29 @@ function resolveSafeDedupKeys(
 // ==========================================
 // IN-MEMORY RESILIENT STATE STORAGE
 // ==========================================
-let inMemoryLeads: any[] = [];
-let inMemoryClients: any[] = [];
-let inMemoryActivities: any[] = [];
-let inMemoryAuditLogs: any[] = [];
-// Agency settings are per-organisation (MCA-030 Batch 3 residual): the
-// legacy org 1 keeps its branding defaults; every other org gets its
-// own row/defaults and must never see org 1's settings.
-const inMemorySettingsByOrg = new Map<number, any>();
 
-export function defaultAgencySettingsForOrg(organizationId: number): any {
-  const orgId = Number(organizationId) || 1;
-  if (orgId === 1) {
-    return {
-      id: 1,
-      organizationId: 1,
-      companyName: 'Marketing Charm Agency',
-      productName: 'MCA Lead Agency Suite',
-      companyLogo: null,
-      defaultSenderName: 'Sophia',
-      defaultAiAgent: 'Sophia',
-      currency: 'USD',
-      timezone: 'America/Los_Angeles',
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-  }
-  return {
-    id: null,
-    organizationId: orgId,
-    companyName: '',
-    productName: 'MCA Lead Agency Suite',
-    companyLogo: null,
-    defaultSenderName: '',
-    defaultAiAgent: 'Sophia',
-    currency: 'USD',
-    timezone: 'UTC',
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  };
-}
 
-function inMemorySettingsForOrg(organizationId: number): any {
-  const orgId = Number(organizationId) || 1;
-  let settings = inMemorySettingsByOrg.get(orgId);
-  if (!settings) {
-    settings = defaultAgencySettingsForOrg(orgId);
-    inMemorySettingsByOrg.set(orgId, settings);
-  }
-  return settings;
-}
 
-/** Seed a newly provisioned org's own settings (in-memory mirror). */
-export function seedInMemoryAgencySettings(organizationId: number, workspaceName: string) {
-  const settings = defaultAgencySettingsForOrg(organizationId);
-  settings.companyName = workspaceName;
-  settings.defaultSenderName = workspaceName;
-  inMemorySettingsByOrg.set(Number(organizationId), settings);
-}
 
-export function removeInMemoryAgencySettings(organizationId: number) {
-  inMemorySettingsByOrg.delete(Number(organizationId));
-}
-let inMemoryAiContent: any[] = [];
-let inMemoryWebhookEvents: any[] = [];
-let inMemoryAutomationRuns: any[] = [];
-let inMemoryIntegrations: any[] = [
-  { id: 1, provider: 'Google Gemini AI', integrationType: 'AI Engine', status: 'Active', configurationReference: { model: 'gemini-3.8-flash' }, lastSyncAt: new Date() },
-  { id: 2, provider: 'Telnyx Voice', integrationType: 'Telephony', status: 'Active', configurationReference: { webrtc: true, sip: true }, lastSyncAt: new Date() },
-  { id: 3, provider: 'Telnyx SMS', integrationType: 'Messaging', status: 'Active', configurationReference: { messagingProfileId: 'active' }, lastSyncAt: new Date() },
-  { id: 4, provider: 'Gmail Workspace', integrationType: 'Email Outreach', status: 'Active', configurationReference: { oauth2: true }, lastSyncAt: new Date() },
-  { id: 5, provider: 'n8n Automation', integrationType: 'Workflows', status: 'Connected', configurationReference: { webhookBus: 'active' }, lastSyncAt: new Date() },
-];
-let inMemoryUsers: Array<{ id: number; uid: string; email: string; firstName?: string | null; lastName?: string | null; displayName: string; role: string; status: string; organizationId?: number; inviteToken?: string | null; inviteExpiresAt?: Date | null; deactivatedAt?: Date | null; createdAt?: Date | null; lastLoginAt?: Date | null }> = [];
-let inMemorySmsReadStates: Array<{ id: number; smsMessageId: number; leadId: number; userId: number; isRead: boolean; readAt: Date | null; createdAt: Date }> = [];
-let inMemorySmsSendAttempts: Array<{
-  id: number;
-  idempotencyKey: string | null;
-  batchId: string | null;
-  leadId: number | null;
-  organizationId: number | null;
-  phone: string;
-  phoneE164: string | null;
-  fromNumber: string | null;
-  status: 'RESERVED' | 'SENT' | 'FAILED' | 'UNKNOWN';
-  httpStatus: number | null;
-  errorCode: string | null;
-  errorMessage: string | null;
-  externalMessageId: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-}> = [];
-let inMemorySmsOptOuts: Array<{
-  id: number;
-  organizationId: number | null;
-  phoneE164: string;
-  source: string;
-  createdAt: Date;
-}> = [];
-let inMemoryContactConsents: Array<{
-  id: number;
-  organizationId: number | null;
-  leadId: number | null;
-  phoneE164: string;
-  channel: string;
-  status: string;
-  source: string;
-  method: string | null;
-  scope: string | null;
-  proof: string | null;
-  capturedAt: Date;
-  expiresAt: Date | null;
-  revokedAt: Date | null;
-  createdAt: Date;
-}> = [];
-const inFlightSmsByExternalId = new Map<string, Promise<any>>();
-const inFlightWebhookEventsByExternalId = new Map<string, Promise<any>>();
-const inFlightRecipientLocks = new Map<string, Promise<any>>();
-let nextInMemorySmsId = 100001;
-let nextInMemorySmsReadStateId = 1;
-let nextInMemorySmsAttemptId = 1;
-let nextInMemorySmsOptOutId = 1;
-let nextInMemoryConsentId = 1;
-let smsSendAttemptsInitPromise: Promise<void> | null = null;
-let smsOptOutsInitPromise: Promise<void> | null = null;
-let contactConsentsInitPromise: Promise<void> | null = null;
-let smsReadInitPromise: Promise<void> | null = null;
-let cachedTrackingStartedAt: Date | null = null;
-let leadsYelpColumnInitPromise: Promise<void> | null = null;
-let leadDedupBackupsInitPromise: Promise<void> | null = null;
-let leadDedupDismissalsInitPromise: Promise<void> | null = null;
-let leadDedupProtectionInitPromise: Promise<void> | null = null;
-let inMemoryDedupBackups: any[] = [];
-let inMemoryDedupDismissals = new Map<string, number>();
-let inMemoryAutoArchiveSettings: {
-  enabled: boolean;
-  afterDays: number;
-  lastAutoRunAt: string | null;
-  lastAutoArchivedCount: number;
-} = {
-  enabled: true,
-  afterDays: 3,
-  lastAutoRunAt: null,
-  lastAutoArchivedCount: 0,
-};
-let lastAutoArchiveSweepAt = 0;
-let autoArchiveSweepPromise: Promise<NoReplySmsArchiveResult | null> | null = null;
 
-export async function ensureLeadsYelpUrlColumn(): Promise<void> {
-  if (!isDbConfigured || !db) return;
-  if (!leadsYelpColumnInitPromise) {
-    leadsYelpColumnInitPromise = (async () => {
-      try {
-        const colRes: any = await db.execute(
-          sql.raw(`
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-              AND table_name = 'leads'
-              AND column_name IN ('yelp_url', 'normalized_phone', 'normalized_domain', 'normalized_name_city');
-          `)
-        );
-        const existingCols = new Set((colRes?.rows || []).map((r: any) => String(r.column_name)));
-        if (
-          existingCols.has('yelp_url') &&
-          existingCols.has('normalized_phone') &&
-          existingCols.has('normalized_domain') &&
-          existingCols.has('normalized_name_city')
-        ) {
-          return;
-        }
-        await db.execute(
-          sql.raw(`
-            ALTER TABLE "leads"
-              ADD COLUMN IF NOT EXISTS "yelp_url" text,
-              ADD COLUMN IF NOT EXISTS "normalized_phone" text,
-              ADD COLUMN IF NOT EXISTS "normalized_domain" text,
-              ADD COLUMN IF NOT EXISTS "normalized_name_city" text;
-          `)
-        );
-      } catch (err: any) {
-        console.warn('[Leads Schema] ensureLeadsYelpUrlColumn warning:', err?.message);
-        leadsYelpColumnInitPromise = null;
-      }
-    })();
-  }
-  await leadsYelpColumnInitPromise;
-}
 
-export async function ensureLeadDedupBackupsTable(): Promise<void> {
-  if (!isDbConfigured || !db) return;
-  if (!leadDedupBackupsInitPromise) {
-    leadDedupBackupsInitPromise = (async () => {
-      try {
-        await db.execute(
-          sql.raw(`
-            CREATE TABLE IF NOT EXISTS "lead_dedup_backups" (
-              "id" serial PRIMARY KEY,
-              "batch_id" text NOT NULL UNIQUE,
-              "organization_id" integer,
-              "executed_by" text,
-              "total_scanned" integer DEFAULT 0,
-              "groups_count" integer DEFAULT 0,
-              "removed_count" integer DEFAULT 0,
-              "snapshot" jsonb NOT NULL,
-              "restored_at" timestamp,
-              "created_at" timestamp DEFAULT now()
-            );
-            ALTER TABLE "lead_dedup_backups"
-              ADD COLUMN IF NOT EXISTS "organization_id" integer;
-          `)
-        );
-      } catch (err: any) {
-        console.warn('[Leads Schema] ensureLeadDedupBackupsTable warning:', err?.message);
-        leadDedupBackupsInitPromise = null;
-      }
-    })();
-  }
-  await leadDedupBackupsInitPromise;
-}
 
-export async function ensureLeadDedupDismissalsTable(): Promise<void> {
-  if (!isDbConfigured || !db) return;
-  if (!leadDedupDismissalsInitPromise) {
-    leadDedupDismissalsInitPromise = (async () => {
-      try {
-        await db.execute(
-          sql.raw(`
-            CREATE TABLE IF NOT EXISTS "lead_dedup_dismissals" (
-              "id" serial PRIMARY KEY,
-              "pair_key" text NOT NULL UNIQUE,
-              "organization_id" integer,
-              "lead_a_id" integer NOT NULL,
-              "lead_b_id" integer NOT NULL,
-              "reason" text,
-              "dismissed_by" text,
-              "created_at" timestamp DEFAULT now()
-            );
-            ALTER TABLE "lead_dedup_dismissals"
-              ADD COLUMN IF NOT EXISTS "organization_id" integer;
-          `)
-        );
-      } catch (err: any) {
-        console.warn('[Leads Schema] ensureLeadDedupDismissalsTable warning:', err?.message);
-        leadDedupDismissalsInitPromise = null;
-      }
-    })();
-  }
-  await leadDedupDismissalsInitPromise;
-}
 
-export async function ensureLeadDeduplicationProtection(): Promise<void> {
-  if (!isDbConfigured || !db) return;
-  if (!leadDedupProtectionInitPromise) {
-    leadDedupProtectionInitPromise = (async () => {
-      try {
-        await ensureLeadsYelpUrlColumn();
 
-        const idxRes: any = await db.execute(
-          sql.raw(`
-            SELECT indexname, indexdef
-            FROM pg_indexes
-            WHERE schemaname = current_schema()
-              AND tablename = 'leads'
-              AND indexname IN (
-                'leads_unique_active_phone_idx',
-                'leads_unique_active_domain_idx',
-                'leads_normalized_name_city_idx'
-              );
-          `)
-        );
-        const existingIndexes = new Map<string, string>(
-          (idxRes?.rows || []).map((r: any) => [String(r.indexname), String(r.indexdef || '')])
-        );
-        const compositeReady =
-          existingIndexes.get('leads_unique_active_phone_idx')?.includes('organization_id') &&
-          existingIndexes.get('leads_unique_active_domain_idx')?.includes('organization_id');
-        if (compositeReady && existingIndexes.has('leads_normalized_name_city_idx')) {
-          return;
-        }
-
-        await ensureLeadDedupBackupsTable();
-
-        // Consolidate pre-existing confirmed duplicates per organisation
-        // (never across tenants) with reversible, org-stamped backups.
-        const orgRes: any = await db.execute(
-          sql.raw(
-            `SELECT DISTINCT COALESCE(organization_id, 1) AS org_id FROM leads WHERE deleted_at IS NULL`
-          )
-        );
-        for (const row of orgRes?.rows || []) {
-          await executeDbDuplicateCleanup({
-            executedBy: 'system-auto-dedup',
-            organizationId: Number(row.org_id),
-          });
-        }
-
-        await db.transaction(async (tx: any) => {
-          await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
-
-          const activeRows: any[] = await tx
-            .select()
-            .from(schema.leads)
-            .where(sql`${schema.leads.deletedAt} IS NULL`)
-            .orderBy(asc(schema.leads.id));
-
-          const seenPhones = new Set<string>();
-          const seenDomains = new Set<string>();
-          const orgKey = (row: any) => Number(row.organizationId ?? 1);
-
-          for (const row of activeRows) {
-            const rawKeys = computeLeadDedupKeys(row);
-            let safePhone = rawKeys.normalizedPhone;
-            let safeDomain = rawKeys.normalizedDomain;
-
-            if (safePhone) {
-              const scopedPhone = `${orgKey(row)}:${safePhone}`;
-              if (seenPhones.has(scopedPhone)) {
-                safePhone = null;
-              } else {
-                seenPhones.add(scopedPhone);
-              }
-            }
-            if (safeDomain) {
-              const scopedDomain = `${orgKey(row)}:${safeDomain}`;
-              if (seenDomains.has(scopedDomain)) {
-                safeDomain = null;
-              } else {
-                seenDomains.add(scopedDomain);
-              }
-            }
-
-            if (
-              (row.normalizedPhone ?? null) !== safePhone ||
-              (row.normalizedDomain ?? null) !== safeDomain ||
-              (row.normalizedNameCity ?? null) !== rawKeys.normalizedNameCity
-            ) {
-              await tx
-                .update(schema.leads)
-                .set({
-                  normalizedPhone: safePhone,
-                  normalizedDomain: safeDomain,
-                  normalizedNameCity: rawKeys.normalizedNameCity,
-                })
-                .where(eq(schema.leads.id, row.id));
-            }
-          }
-
-          await tx.execute(
-            sql.raw(`
-              DROP INDEX IF EXISTS "leads_unique_active_phone_idx";
-              DROP INDEX IF EXISTS "leads_unique_active_domain_idx";
-              CREATE UNIQUE INDEX "leads_unique_active_phone_idx"
-                ON "leads" ((COALESCE("organization_id", 1)), "normalized_phone")
-                WHERE "deleted_at" IS NULL AND "normalized_phone" IS NOT NULL AND "normalized_phone" <> '';
-              CREATE UNIQUE INDEX "leads_unique_active_domain_idx"
-                ON "leads" ((COALESCE("organization_id", 1)), "normalized_domain")
-                WHERE "deleted_at" IS NULL AND "normalized_domain" IS NOT NULL AND "normalized_domain" <> '';
-              CREATE INDEX IF NOT EXISTS "leads_normalized_name_city_idx"
-                ON "leads" ("normalized_name_city")
-                WHERE "deleted_at" IS NULL AND "normalized_name_city" IS NOT NULL AND "normalized_name_city" <> '';
-            `)
-          );
-        });
-      } catch (err: any) {
-        console.warn('[Leads Dedup] ensureLeadDeduplicationProtection warning:', err?.message);
-      }
-    })();
-  }
-  await leadDedupProtectionInitPromise;
-}
-
-let inMemoryOrphanSms: any[] = [];
-let smsContactedReconcilePromise: Promise<SmsReconciliationResult> | null = null;
-let lastSmsContactedReconcileAt = 0;
 
 registerInMemorySmsRepositoryRefsProvider(() => ({
   leads: inMemoryLeads,
   orphanSms: inMemoryOrphanSms,
 }));
 
-export interface SmsReconciliationResult {
-  ran: boolean;
-  correctedLeads: number;
-  matchedSmsRecords: number;
-  unmatchedSmsRecords: number;
-  linkedOrphanSms: number;
-  activitiesCreated: number;
-}
 
-export function isFailedSmsStatus(status?: string | null): boolean {
-  const norm = String(status || '').trim().toUpperCase();
-  return (
-    norm === 'FAILED' ||
-    norm === 'TIMEOUT' ||
-    norm === 'ERROR' ||
-    norm === 'UNDELIVERED' ||
-    norm === 'DELIVERY_FAILED' ||
-    norm === 'SENDING_FAILED' ||
-    norm === 'REJECTED' ||
-    norm === 'CANCELLED' ||
-    norm === 'BLOCKED'
-  );
-}
 
-export function isQualifiedSmsContact(msg?: { direction?: string | null; status?: string | null }): boolean {
-  if (!msg) return false;
-  const dir = String(msg.direction || '').trim().toLowerCase();
-  const st = String(msg.status || '').trim().toUpperCase();
-  if (dir === 'outbound' || !dir) {
-    return !isFailedSmsStatus(st);
-  }
-  if (dir === 'inbound') {
-    return st !== 'OPTED_OUT' && !isFailedSmsStatus(st);
-  }
-  return false;
-}
-
-function isSafePgInt(value: string | number | null | undefined): boolean {
-  const str = String(value ?? '').trim();
-  if (!/^\d+$/.test(str)) return false;
-  const num = Number(str);
-  return Number.isSafeInteger(num) && num > 0 && num <= 2147483647;
-}
 
 function isNewLeadStatusValue(status?: string | null): boolean {
   const norm = String(status || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
   return !norm || norm === 'new lead' || norm === 'new' || norm === 'new leads';
 }
 
-function parseDateSafe(val: any): Date | null {
-  if (!val) return null;
-  const d = val instanceof Date ? val : new Date(val);
-  return isNaN(d.getTime()) ? null : d;
-}
 
 function reconcileInMemorySmsState(): SmsReconciliationResult {
   let correctedLeads = 0;
@@ -609,7 +266,7 @@ function reconcileInMemorySmsState(): SmsReconciliationResult {
       remainingOrphans.push(orphan);
     }
   }
-  inMemoryOrphanSms = remainingOrphans;
+  repoState.inMemoryOrphanSms = remainingOrphans;
 
   for (const deletedLead of inMemoryLeads.filter((l) => l && l.deletedAt)) {
     if (!Array.isArray(deletedLead.sms) || deletedLead.sms.length === 0) continue;
@@ -798,7 +455,7 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
   const memResult = reconcileInMemorySmsState();
 
   if (!isDbConfigured || !db) {
-    lastSmsContactedReconcileAt = nowMs;
+    repoState.lastSmsContactedReconcileAt = nowMs;
     return memResult;
   }
 
@@ -1084,11 +741,11 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
       matchedSmsRecords = Number(statsRes?.rows?.[0]?.matched_count ?? matchedSmsRecords);
       unmatchedSmsRecords = Number(statsRes?.rows?.[0]?.unmatched_count ?? unmatchedSmsRecords);
 
-      lastSmsContactedReconcileAt = Date.now();
+      repoState.lastSmsContactedReconcileAt = Date.now();
     } catch (err: any) {
       console.warn('[Leads Reconciliation] reconcileDbContactedFromSms warning:', err?.message);
     } finally {
-      smsContactedReconcilePromise = null;
+      repoState.smsContactedReconcilePromise = null;
     }
 
     const report: SmsReconciliationResult = {
@@ -1099,15 +756,14 @@ export async function reconcileDbContactedFromSms(force = false): Promise<SmsRec
       linkedOrphanSms,
       activitiesCreated,
     };
-    lastSmsReconcileReport = report;
+    repoState.lastSmsReconcileReport = report;
     return report;
   });
 
-  smsContactedReconcilePromise = run;
+  repoState.smsContactedReconcilePromise = run;
   return await run;
 }
 
-let lastSmsReconcileReport: SmsReconciliationResult | null = null;
 
 export async function getDbSmsDiagnostics() {
   if (!isDbConfigured || !db) {
@@ -1176,7 +832,7 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
   }
 
   if (!smsReadInitPromise) {
-    smsReadInitPromise = (async () => {
+    repoState.smsReadInitPromise = (async () => {
       try {
         await db.execute(sql.raw(`
           ALTER TABLE sms_messages ADD COLUMN IF NOT EXISTS media_urls JSONB;
@@ -1222,7 +878,7 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
           if (!isNaN(parsed.getTime())) {
             // Clamp against clock/timezone skew so a future watermark never hides newly arrived live SMS
             const nowMs = Date.now();
-            cachedTrackingStartedAt = parsed.getTime() > nowMs ? new Date(nowMs) : parsed;
+            repoState.cachedTrackingStartedAt = parsed.getTime() > nowMs ? new Date(nowMs) : parsed;
           }
         } else {
           const maxCreatedRes = await db.execute(
@@ -1231,7 +887,7 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
           const maxEpochRaw = Number((maxCreatedRes as any)?.rows?.[0]?.max_epoch ?? 0);
           const maxMs = Number.isFinite(maxEpochRaw) && maxEpochRaw > 0 ? Math.floor(maxEpochRaw * 1000) : 0;
           const clampedMs = Math.min(maxMs, Date.now());
-          cachedTrackingStartedAt = new Date(clampedMs);
+          repoState.cachedTrackingStartedAt = new Date(clampedMs);
 
           await db.execute(sql`
             INSERT INTO organization_settings (organization_id, setting_key, setting_value, updated_by, updated_at)
@@ -1257,7 +913,7 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
         }
       } catch (err: any) {
         console.warn('[SMS Read States] Schema init warning:', err?.message);
-        smsReadInitPromise = null;
+        repoState.smsReadInitPromise = null;
       }
     })();
   }
@@ -1266,748 +922,45 @@ export async function ensureSmsReadStatesInitialized(): Promise<Date | null> {
   return cachedTrackingStartedAt;
 }
 
-type AuthUserInput = {
-  uid: string;
-  email?: string;
-  name?: string;
-  email_verified?: boolean;
-};
-type ResolvedDbUser = {
-  id: number;
-  uid: string;
-  email: string;
-  displayName: string;
-  role: string;
-  status: string;
-  organizationId: number;
-};
-
-// RLS bootstrap (staging-verified bug): migration 0008 FORCEs RLS on users,
-// so the pre-auth lookup that discovers the caller's organisation must run
-// in 'service' context or it returns 0 rows and every login is NO_INVITE.
-// Only identity lookup / invite claim use service context; tenant data
-// queries keep app-level org filtering (pooled-handle RLS wiring residual).
-const USER_AUTH_SELECT =
-  'SELECT id, uid, email, display_name AS "displayName", role, status, ' +
-  'organization_id AS "organizationId" FROM users';
-
-function shapeResolvedDbUser(row: any): ResolvedDbUser {
-  return {
-    ...row,
-    organizationId: row.organizationId != null ? Number(row.organizationId) : null,
-  };
-}
-
-/** Raw-client variant so the lookup runs on the transaction that set
- *  app.current_organization_id='service'. Exported for tests. */
-export async function resolveDbUserByAuthWithClient(
-  client: { query: (text: string, params?: any[]) => Promise<any> },
-  authUser: AuthUserInput
-): Promise<ResolvedDbUser | null> {
-  const byUid = await client.query(`${USER_AUTH_SELECT} WHERE uid = $1 LIMIT 1`, [
-    authUser.uid,
-  ]);
-  let result = byUid.rows;
-
-  if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
-    const byEmail = await client.query(`${USER_AUTH_SELECT} WHERE email = $1 LIMIT 1`, [
-      authUser.email.toLowerCase(),
-    ]);
-    if (byEmail.rows.length > 0) {
-      const existingUid = String(byEmail.rows[0].uid || '');
-      const isUnclaimedInvite =
-        !existingUid ||
-        existingUid.startsWith('invite_') ||
-        existingUid.startsWith('invited_') ||
-        existingUid.startsWith('pending_');
-      if (isUnclaimedInvite) {
-        await client.query(
-          'UPDATE users SET uid = $1, updated_at = NOW() WHERE id = $2',
-          [authUser.uid, byEmail.rows[0].id]
-        );
-        result = [{ ...byEmail.rows[0], uid: authUser.uid }];
-      }
-    }
-  }
-
-  if (!result[0]) return null;
-  return shapeResolvedDbUser(result[0]);
-}
-
-async function resolveDbUserByAuthViaDrizzle(
-  authUser: AuthUserInput
-): Promise<ResolvedDbUser | null> {
-  let result = await db
-    .select({
-      id: schema.users.id,
-      uid: schema.users.uid,
-      email: schema.users.email,
-      displayName: schema.users.displayName,
-      role: schema.users.role,
-      status: schema.users.status,
-      organizationId: schema.users.organizationId,
-    })
-    .from(schema.users)
-    .where(eq(schema.users.uid, authUser.uid))
-    .limit(1);
-
-  if (result.length === 0 && authUser.email && authUser.email_verified !== false) {
-    const emailLower = authUser.email.toLowerCase();
-    const byEmail = await db
-      .select({
-        id: schema.users.id,
-        uid: schema.users.uid,
-        email: schema.users.email,
-        displayName: schema.users.displayName,
-        role: schema.users.role,
-        status: schema.users.status,
-        organizationId: schema.users.organizationId,
-      })
-      .from(schema.users)
-      .where(eq(schema.users.email, emailLower))
-      .limit(1);
-
-    if (byEmail.length > 0) {
-      const existingUid = String(byEmail[0].uid || '');
-      const isUnclaimedInvite =
-        !existingUid ||
-        existingUid.startsWith('invite_') ||
-        existingUid.startsWith('invited_') ||
-        existingUid.startsWith('pending_');
-      if (isUnclaimedInvite) {
-        await db
-          .update(schema.users)
-          .set({ uid: authUser.uid, updatedAt: new Date() })
-          .where(eq(schema.users.id, byEmail[0].id));
-        result = [{ ...byEmail[0], uid: authUser.uid }];
-      }
-    }
-  }
-
-  if (!result[0]) return null;
-  return shapeResolvedDbUser(result[0]);
-}
-
-export async function resolveDbUserByAuth(
-  authUser: AuthUserInput
-): Promise<ResolvedDbUser | null> {
-  if (!authUser?.uid) return null;
-
-  if (isDbConfigured && db) {
-    return withOrganizationTransaction('service', async (client) =>
-      client
-        ? resolveDbUserByAuthWithClient(client, authUser)
-        : resolveDbUserByAuthViaDrizzle(authUser)
-    );
-  }
-
-  // In-memory fallback (fail closed: never auto-provision unknown users as privileged roles)
-  const memUser = inMemoryUsers.find(
-    (u) =>
-      u.uid === authUser.uid ||
-      (authUser.email &&
-        authUser.email_verified !== false &&
-        u.email.toLowerCase() === authUser.email.toLowerCase() &&
-        (!u.uid || u.uid.startsWith('invite_') || u.uid.startsWith('pending_')))
-  );
-  if (!memUser) return null;
-  return {
-    ...memUser,
-    organizationId: memUser.organizationId != null ? Number(memUser.organizationId) : null,
-  };
-}
-
-export function __upsertInMemoryUserForTest(user: {
-  id?: number;
-  uid: string;
-  email: string;
-  displayName?: string;
-  role: string;
-  status?: string;
-  organizationId?: number;
-}) {
-  const existing = inMemoryUsers.find(
-    (u) => (Boolean(u.uid && user.uid) && u.uid === user.uid) || u.email.toLowerCase() === user.email.toLowerCase()
-  );
-  if (existing) {
-    existing.role = user.role;
-    if (user.displayName) existing.displayName = user.displayName;
-    if (user.status) existing.status = user.status;
-    if (user.organizationId !== undefined) existing.organizationId = user.organizationId;
-    return existing;
-  }
-  const created = {
-    id: user.id ?? inMemoryUsers.length + 1,
-    uid: user.uid,
-    email: user.email.toLowerCase(),
-    displayName: user.displayName || user.email,
-    role: user.role,
-    status: user.status || 'active',
-    organizationId: user.organizationId ?? 1,
-  };
-  inMemoryUsers.push(created);
-  return created;
-}
-
-// --- Invite user records (MCA-008) ---
-// inviteToken values passed/stored here are SHA-256 hashes, never plaintext
-// (legacy plaintext rows are matched by candidate lookup, then rehashed).
-export async function findDbUserByEmail(email: string): Promise<any | null> {
-  const normalized = email.trim().toLowerCase();
-  if (db) {
-    const rows = await db.select().from(schema.users).where(eq(schema.users.email, normalized)).limit(1);
-    return rows[0] || null;
-  }
-  return inMemoryUsers.find((u) => u.email.toLowerCase() === normalized) || null;
-}
-
-export async function createDbInviteUser(values: {
-  uid: string;
-  email: string;
-  firstName: string;
-  lastName: string | null;
-  displayName: string;
-  role: string;
-  inviteTokenHash: string;
-  inviteExpiresAt: Date;
-  organizationId: number;
-}): Promise<any> {
-  if (db) {
-    const [created] = await db
-      .insert(schema.users)
-      .values({
-        uid: values.uid,
-        email: values.email,
-        firstName: values.firstName,
-        lastName: values.lastName,
-        displayName: values.displayName,
-        role: values.role,
-        status: 'invited',
-        inviteToken: values.inviteTokenHash,
-        inviteExpiresAt: values.inviteExpiresAt,
-        organizationId: values.organizationId,
-      })
-      .returning();
-    return created;
-  }
-  const created = {
-    id: inMemoryUsers.reduce((max, u) => Math.max(max, u.id), 0) + 1,
-    uid: values.uid,
-    email: values.email,
-    firstName: values.firstName,
-    lastName: values.lastName,
-    displayName: values.displayName,
-    role: values.role,
-    status: 'invited',
-    organizationId: values.organizationId,
-    inviteToken: values.inviteTokenHash,
-    inviteExpiresAt: values.inviteExpiresAt,
-    deactivatedAt: null,
-    createdAt: new Date(),
-    lastLoginAt: null,
-  };
-  inMemoryUsers.push(created);
-  return created;
-}
-
-const USER_FULL_SELECT =
-  'SELECT id, uid, organization_id AS "organizationId", first_name AS "firstName", ' +
-  'last_name AS "lastName", display_name AS "displayName", email, phone, role, ' +
-  'avatar_url AS "avatarUrl", status, last_login_at AS "lastLoginAt", ' +
-  'created_at AS "createdAt", updated_at AS "updatedAt", ' +
-  'invite_token AS "inviteToken", invite_expires_at AS "inviteExpiresAt" FROM users';
-
-// Invite accept/complete are pre-auth bootstrap routes: the invitee has no
-// organisation context yet, so lookup/claim run in 'service' context under
-// FORCE RLS (same bootstrap problem as resolveDbUserByAuth). Token hash
-// matching + verified-email checks in the route remain the security gate.
-export async function findDbInvitedUserByTokenCandidates(candidates: string[]): Promise<any | null> {
-  if (db) {
-    return withOrganizationTransaction('service', async (client) => {
-      if (client) {
-        const res = await client.query(
-          `${USER_FULL_SELECT} WHERE invite_token = ANY($1) AND status = 'invited' LIMIT 1`,
-          [candidates]
-        );
-        return res.rows[0] || null;
-      }
-      const rows = await db
-        .select()
-        .from(schema.users)
-        .where(and(inArray(schema.users.inviteToken, candidates), eq(schema.users.status, 'invited')))
-        .limit(1);
-      return rows[0] || null;
-    });
-  }
-  return (
-    inMemoryUsers.find(
-      (u) => u.status === 'invited' && u.inviteToken != null && candidates.includes(u.inviteToken)
-    ) || null
-  );
-}
-
-export async function updateDbInviteUser(
-  id: number,
-  patch: {
-    uid?: string;
-    status?: string;
-    inviteToken?: string | null;
-    inviteExpiresAt?: Date | null;
-  }
-): Promise<any | null> {
-  if (db) {
-    return withOrganizationTransaction('service', async (client) => {
-      if (client) {
-        const columnByKey: Record<string, string> = {
-          uid: 'uid',
-          status: 'status',
-          inviteToken: 'invite_token',
-          inviteExpiresAt: 'invite_expires_at',
-        };
-        const sets: string[] = [];
-        const params: any[] = [];
-        for (const [key, value] of Object.entries(patch)) {
-          const column = columnByKey[key];
-          if (!column) continue;
-          params.push(value);
-          sets.push(`${column} = $${params.length}`);
-        }
-        sets.push('updated_at = NOW()');
-        params.push(id);
-        const res = await client.query(
-          `UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length} ` +
-            `RETURNING id, uid, organization_id AS "organizationId", ` +
-            `first_name AS "firstName", last_name AS "lastName", ` +
-            `display_name AS "displayName", email, phone, role, ` +
-            `avatar_url AS "avatarUrl", status, last_login_at AS "lastLoginAt", ` +
-            `created_at AS "createdAt", updated_at AS "updatedAt", ` +
-            `invite_token AS "inviteToken", invite_expires_at AS "inviteExpiresAt"`,
-          params
-        );
-        return res.rows[0] || null;
-      }
-      const [updated] = await db
-        .update(schema.users)
-        .set({ ...patch, updatedAt: new Date() })
-        .where(eq(schema.users.id, id))
-        .returning();
-      return updated || null;
-    });
-  }
-  const user = inMemoryUsers.find((u) => u.id === id);
-  if (!user) return null;
-  Object.assign(user, patch);
-  return user;
-}
-
-// --- Self-serve onboarding identity + counts (MCA-029) ---
-// Signup/status are pre-tenant bootstrap routes (the caller may have no
-// organisation yet), so identity lookup runs in 'service' RLS context —
-// the same bootstrap exception as resolveDbUserByAuth / invite claim.
-// Only the caller's own uid/email rows are read; tenant data queries
-// stay organisation-scoped.
-export interface OnboardingIdentityUser {
-  id: number;
-  uid: string;
-  email: string;
-  displayName: string;
-  role: string;
-  status: string;
-  organizationId: number | null;
-  inviteExpiresAt: Date | null;
-}
-
-function shapeOnboardingIdentityUser(row: any): OnboardingIdentityUser {
-  return {
-    id: Number(row.id),
-    uid: String(row.uid || ''),
-    email: String(row.email || ''),
-    displayName: String(row.displayName || row.display_name || ''),
-    role: String(row.role || ''),
-    status: String(row.status || ''),
-    organizationId: row.organizationId != null ? Number(row.organizationId) : null,
-    inviteExpiresAt: row.inviteExpiresAt ? new Date(row.inviteExpiresAt) : null,
-  };
-}
-
-const ONBOARDING_USER_SELECT =
-  'SELECT id, uid, email, display_name AS "displayName", role, status, ' +
-  'organization_id AS "organizationId", invite_expires_at AS "inviteExpiresAt" FROM users';
-
-export async function lookupOnboardingIdentity(params: {
-  uid: string;
-  email?: string | null;
-}): Promise<{ byUid: OnboardingIdentityUser | null; byEmail: OnboardingIdentityUser | null }> {
-  const email = params.email?.trim().toLowerCase() || null;
-  if (isDbConfigured && db) {
-    return withOrganizationTransaction('service', async (client) => {
-      if (client) {
-        const uidRes = await client.query(`${ONBOARDING_USER_SELECT} WHERE uid = $1 LIMIT 1`, [
-          params.uid,
-        ]);
-        const byUid = uidRes.rows[0] ? shapeOnboardingIdentityUser(uidRes.rows[0]) : null;
-        let byEmail: OnboardingIdentityUser | null = null;
-        if (email) {
-          const emailRes = await client.query(
-            `${ONBOARDING_USER_SELECT} WHERE LOWER(email) = $1 LIMIT 1`,
-            [email]
-          );
-          byEmail = emailRes.rows[0] ? shapeOnboardingIdentityUser(emailRes.rows[0]) : null;
-        }
-        return { byUid, byEmail };
-      }
-      const uidRows = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.uid, params.uid))
-        .limit(1);
-      const emailRows = email
-        ? await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
-        : [];
-      return {
-        byUid: uidRows[0] ? shapeOnboardingIdentityUser(uidRows[0]) : null,
-        byEmail: emailRows[0] ? shapeOnboardingIdentityUser(emailRows[0]) : null,
-      };
-    });
-  }
-  const byUidRow = inMemoryUsers.find((u) => u.uid === params.uid) || null;
-  const byEmailRow = email
-    ? inMemoryUsers.find((u) => u.email.toLowerCase() === email) || null
-    : null;
-  return {
-    byUid: byUidRow ? shapeOnboardingIdentityUser(byUidRow) : null,
-    byEmail: byEmailRow ? shapeOnboardingIdentityUser(byEmailRow) : null,
-  };
-}
-
-/** Register a provisioned admin in the in-memory mirror (no-DB mode). */
-export function registerInMemoryProvisionedUser(user: {
-  uid: string;
-  email: string;
-  displayName: string;
-  firstName?: string | null;
-  lastName?: string | null;
-  role: string;
-  organizationId: number;
-}): OnboardingIdentityUser {
-  const created = {
-    id: inMemoryUsers.reduce((max, u) => Math.max(max, u.id), 0) + 1,
-    uid: user.uid,
-    email: user.email.toLowerCase(),
-    firstName: user.firstName ?? null,
-    lastName: user.lastName ?? null,
-    displayName: user.displayName,
-    role: user.role,
-    status: 'active',
-    organizationId: user.organizationId,
-    inviteToken: null,
-    inviteExpiresAt: null,
-    deactivatedAt: null,
-    createdAt: new Date(),
-    lastLoginAt: null,
-  };
-  inMemoryUsers.push(created);
-  return shapeOnboardingIdentityUser(created);
-}
-
-/** Org-scoped in-memory user list (team page fallback when no DB). */
-export function listInMemoryUsersForOrganization(organizationId: number) {
-  return inMemoryUsers
-    .filter((u) => Number(u.organizationId ?? 1) === organizationId)
-    .map((u) => ({
-      id: u.id,
-      uid: u.uid,
-      displayName: u.displayName,
-      email: u.email,
-      firstName: u.firstName ?? null,
-      lastName: u.lastName ?? null,
-      role: u.role,
-      status: u.status,
-      lastLoginAt: u.lastLoginAt ?? null,
-      createdAt: u.createdAt ?? null,
-      inviteExpiresAt: u.inviteExpiresAt ?? null,
-      deactivatedAt: u.deactivatedAt ?? null,
-    }));
-}
-
-
-// --- Team members / invites (MCA-053) ---
-// Organisation-scoped team reads/writes. Legacy rows with a NULL
-// organization_id belong to org 1 (same COALESCE rule as GET /users).
-// users.deactivated_at arrives with the MCA-053 section of migration
-// 0011; until it is applied, reads/writes fall back to status-only so
-// a legacy org is never locked out of team management.
-export interface TeamUserRecord {
-  id: number;
-  uid: string;
-  organizationId: number;
-  firstName: string | null;
-  lastName: string | null;
-  displayName: string;
-  email: string;
-  role: string;
-  status: string;
-  lastLoginAt: Date | null;
-  createdAt: Date | null;
-  inviteExpiresAt: Date | null;
-  deactivatedAt: Date | null;
-}
-
-function shapeTeamUser(row: any): TeamUserRecord {
-  return {
-    id: Number(row.id),
-    uid: String(row.uid || ''),
-    organizationId: Number(row.organizationId ?? 1),
-    firstName: row.firstName ?? null,
-    lastName: row.lastName ?? null,
-    displayName: String(row.displayName || row.email || ''),
-    email: String(row.email || ''),
-    role: String(row.role || ''),
-    status: String(row.status || ''),
-    lastLoginAt: row.lastLoginAt ? new Date(row.lastLoginAt) : null,
-    createdAt: row.createdAt ? new Date(row.createdAt) : null,
-    inviteExpiresAt: row.inviteExpiresAt ? new Date(row.inviteExpiresAt) : null,
-    deactivatedAt: row.deactivatedAt ? new Date(row.deactivatedAt) : null,
-  };
-}
-
-function isMissingDeactivatedAtColumn(err: any): boolean {
-  const code = err?.code ?? err?.cause?.code;
-  const msg = String(err?.cause?.message || err?.message || '');
-  return code === '42703' || /deactivated_at/.test(msg);
-}
-
-const teamUserSelect = (withDeactivatedAt: boolean) => ({
-  id: schema.users.id,
-  uid: schema.users.uid,
-  organizationId: schema.users.organizationId,
-  firstName: schema.users.firstName,
-  lastName: schema.users.lastName,
-  displayName: schema.users.displayName,
-  email: schema.users.email,
-  role: schema.users.role,
-  status: schema.users.status,
-  lastLoginAt: schema.users.lastLoginAt,
-  createdAt: schema.users.createdAt,
-  inviteExpiresAt: schema.users.inviteExpiresAt,
-  ...(withDeactivatedAt ? { deactivatedAt: schema.users.deactivatedAt } : {}),
-});
-
-export async function listDbTeamUsers(organizationId: number): Promise<TeamUserRecord[]> {
-  if (db) {
-    const query = (withDeactivatedAt: boolean) =>
-      db!
-        .select(teamUserSelect(withDeactivatedAt))
-        .from(schema.users)
-        .where(sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`)
-        .orderBy(desc(schema.users.createdAt));
-    try {
-      return (await query(true)).map(shapeTeamUser);
-    } catch (err: any) {
-      if (!isMissingDeactivatedAtColumn(err)) throw err;
-      return (await query(false)).map(shapeTeamUser);
-    }
-  }
-  return inMemoryUsers
-    .filter((u) => Number(u.organizationId ?? 1) === organizationId)
-    .map(shapeTeamUser);
-}
-
-export async function getDbTeamUser(
-  organizationId: number,
-  userId: number
-): Promise<TeamUserRecord | null> {
-  const users = await listDbTeamUsers(organizationId);
-  return users.find((u) => u.id === userId) || null;
-}
-
-export interface TeamUserPatch {
-  uid?: string;
-  firstName?: string | null;
-  lastName?: string | null;
-  displayName?: string;
-  role?: string;
-  status?: string;
-  inviteToken?: string | null;
-  inviteExpiresAt?: Date | null;
-  deactivatedAt?: Date | null;
-}
-
-/** Org-scoped team update; returns null when the row is not in the org. */
-export async function updateDbTeamUser(
-  organizationId: number,
-  userId: number,
-  patch: TeamUserPatch
-): Promise<TeamUserRecord | null> {
-  if (db) {
-    const run = async (values: Record<string, unknown>, withDeactivatedAt: boolean) => {
-      const rows = await db!
-        .update(schema.users)
-        .set({ ...values, updatedAt: new Date() } as any)
-        .where(
-          and(
-            eq(schema.users.id, userId),
-            sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`
-          )
-        )
-        .returning(teamUserSelect(withDeactivatedAt));
-      return rows[0] ? shapeTeamUser(rows[0]) : null;
-    };
-    try {
-      return await run({ ...patch }, true);
-    } catch (err: any) {
-      if (!isMissingDeactivatedAtColumn(err)) throw err;
-      const { deactivatedAt: _dropped, ...rest } = patch;
-      return run(rest, false);
-    }
-  }
-  const user = inMemoryUsers.find(
-    (u) => u.id === userId && Number(u.organizationId ?? 1) === organizationId
-  );
-  if (!user) return null;
-  Object.assign(user, patch);
-  return shapeTeamUser(user);
-}
-
-/**
- * Hard-delete a never-claimed invite row (revoke). Claimed members are
- * never deleted this way — removal soft-deactivates them instead.
- */
-export async function deleteDbInvitedUser(
-  organizationId: number,
-  userId: number
-): Promise<boolean> {
-  if (db) {
-    const rows = await db
-      .delete(schema.users)
-      .where(
-        and(
-          eq(schema.users.id, userId),
-          eq(schema.users.status, 'invited'),
-          sql`COALESCE(${schema.users.organizationId}, 1) = ${organizationId}`
-        )
-      )
-      .returning({ id: schema.users.id });
-    return rows.length > 0;
-  }
-  const idx = inMemoryUsers.findIndex(
-    (u) =>
-      u.id === userId &&
-      u.status === 'invited' &&
-      Number(u.organizationId ?? 1) === organizationId
-  );
-  if (idx < 0) return false;
-  inMemoryUsers.splice(idx, 1);
-  return true;
-}
-
-export function removeInMemoryProvisionedUser(id: number): void {
-  inMemoryUsers = inMemoryUsers.filter((u) => u.id !== id);
-}
-
-/** Highest organisation id referenced by in-memory users (org 1 = legacy). */
-export function maxInMemoryOrganizationId(): number {
-  return inMemoryUsers.reduce(
-    (max, u) => Math.max(max, Number(u.organizationId ?? 0) || 0),
-    1
-  );
-}
-
-/**
- * Org-scoped counts for onboarding checklist auto-detection. A null
- * count means "could not be read" (e.g. table not migrated yet) — the
- * step is then honestly not auto-completed rather than shown as zero.
- */
-export async function getOnboardingAutoDetectCounts(organizationId: number): Promise<{
-  teamMembers: number | null;
-  leads: number | null;
-  consents: number | null;
-}> {
-  if (isDbConfigured && db) {
-    const countOrNull = async (query: () => Promise<any>): Promise<number | null> => {
-      try {
-        const res: any = await query();
-        const row = (res.rows || res)[0];
-        return row ? Number(row.n ?? row.count ?? 0) : 0;
-      } catch (err: any) {
-        const code = err?.code ?? err?.cause?.code;
-        const detail = err?.cause?.message || err?.message;
-        if (code === '42P01' || code === '42703') {
-          return null;
-        }
-        console.warn('[onboarding] auto-detect count failed:', code ? `[${code}] ` : '', detail);
-        return null;
-      }
-    };
-    const [teamMembers, leads, consents] = await Promise.all([
-      countOrNull(() =>
-        db.execute(sql`SELECT count(*)::int AS n FROM users WHERE organization_id = ${organizationId}`)
-      ),
-      countOrNull(() =>
-        db.execute(
-          sql`SELECT count(*)::int AS n FROM leads WHERE organization_id = ${organizationId} AND deleted_at IS NULL`
-        )
-      ),
-      countOrNull(async () => {
-        await ensureContactConsentsTable();
-        return db.execute(
-          sql`SELECT count(*)::int AS n FROM contact_consents WHERE organization_id = ${organizationId}`
-        );
-      }),
-    ]);
-    return { teamMembers, leads, consents };
-  }
-  return {
-    teamMembers: inMemoryUsers.filter((u) => Number(u.organizationId ?? 0) === organizationId)
-      .length,
-    leads: inMemoryLeads.filter(
-      (l) => !l.deletedAt && Number(l.organizationId ?? 1) === organizationId
-    ).length,
-    consents: inMemoryContactConsents.filter(
-      (c) => Number(c.organizationId ?? 0) === organizationId
-    ).length,
-  };
-}
-
 export function __resetInMemorySmsTestState() {
-  inMemoryLeads = [];
-  inMemoryUsers = [];
-  inMemorySmsReadStates = [];
-  inMemoryActivities = [];
-  inMemoryAuditLogs = [];
-  inMemoryClients = [];
-  inMemoryAiContent = [];
-  inMemoryOrphanSms = [];
-  inMemorySmsSendAttempts = [];
-  inMemorySmsOptOuts = [];
-  inMemoryContactConsents = [];
+  repoState.inMemoryLeads = [];
+  repoState.inMemoryUsers = [];
+  repoState.inMemorySmsReadStates = [];
+  repoState.inMemoryActivities = [];
+  repoState.inMemoryAuditLogs = [];
+  repoState.inMemoryClients = [];
+  repoState.inMemoryAiContent = [];
+  repoState.inMemoryOrphanSms = [];
+  repoState.inMemorySmsSendAttempts = [];
+  repoState.inMemorySmsOptOuts = [];
+  repoState.inMemoryContactConsents = [];
   inMemorySettingsByOrg.clear();
-  inMemoryWebhookEvents = [];
-  inMemoryDedupBackups = [];
-  inMemoryDedupDismissals = new Map<string, number>();
+  repoState.inMemoryWebhookEvents = [];
+  repoState.inMemoryDedupBackups = [];
+  repoState.inMemoryDedupDismissals = new Map<string, number>();
   inFlightSmsByExternalId.clear();
   inFlightWebhookEventsByExternalId.clear();
   inFlightRecipientLocks.clear();
-  leadDedupProtectionInitPromise = null;
-  leadsYelpColumnInitPromise = null;
-  leadDedupBackupsInitPromise = null;
-  leadDedupDismissalsInitPromise = null;
-  smsSendAttemptsInitPromise = null;
-  smsOptOutsInitPromise = null;
-  contactConsentsInitPromise = null;
-  nextInMemorySmsId = 100001;
-  nextInMemorySmsReadStateId = 1;
-  nextInMemorySmsAttemptId = 1;
-  nextInMemorySmsOptOutId = 1;
-  nextInMemoryConsentId = 1;
-  inMemoryAutoArchiveSettings = {
+  repoState.leadDedupProtectionInitPromise = null;
+  repoState.leadsYelpColumnInitPromise = null;
+  repoState.leadDedupBackupsInitPromise = null;
+  repoState.leadDedupDismissalsInitPromise = null;
+  repoState.smsSendAttemptsInitPromise = null;
+  repoState.smsOptOutsInitPromise = null;
+  repoState.contactConsentsInitPromise = null;
+  repoState.nextInMemorySmsId = 100001;
+  repoState.nextInMemorySmsReadStateId = 1;
+  repoState.nextInMemorySmsAttemptId = 1;
+  repoState.nextInMemorySmsOptOutId = 1;
+  repoState.nextInMemoryConsentId = 1;
+  repoState.inMemoryAutoArchiveSettings = {
     enabled: true,
     afterDays: 3,
     lastAutoRunAt: null,
     lastAutoArchivedCount: 0,
   };
-  lastAutoArchiveSweepAt = 0;
-  autoArchiveSweepPromise = null;
+  repoState.lastAutoArchiveSweepAt = 0;
+  repoState.autoArchiveSweepPromise = null;
   __resetInMemorySmsAnalyses();
 }
 
@@ -2051,7 +1004,6 @@ async function initDatabaseDefaultsInner() {
     await ensureSmsReadStatesInitialized();
     await ensureSmsSendAttemptsTable();
     await ensureSmsOptOutsTable();
-    await ensureContactConsentsTable();
     await reconcileDbContactedFromSms(true);
     runAutoArchiveNoReplySmsIfDue({ force: true }).catch((err: any) => {
       console.warn('[Auto-Archive SMS] Startup sweep warning:', err?.message);
@@ -2390,55 +1342,6 @@ export async function getDbLeadsCountDiagnostics(organizationId: number) {
     ).length,
     nullOrgRows: inMemoryLeads.filter((l) => l.organizationId == null).length,
   };
-}
-
-export async function getDbLeadById(leadIdentifier: string | number) {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
-  if (isDbConfigured) {
-    try {
-      await ensureLeadsYelpUrlColumn();
-
-      // Try by ID (numeric safe 32-bit PostgreSQL integer)
-      const idNum = Number(leadIdentifier);
-      const isNumeric = isSafePgInt(leadIdentifier);
-
-      if (isNumeric) {
-        const rowsById = await db
-          .select()
-          .from(schema.leads)
-          .where(eq(schema.leads.id, idNum))
-          .limit(1);
-        if (rowsById[0]) return rowsById[0];
-      }
-
-      // If not found, try by leadId (string)
-      const rowsByLeadId = await db
-        .select()
-        .from(schema.leads)
-        .where(eq(schema.leads.leadId, String(leadIdentifier)))
-        .limit(1);
-      if (rowsByLeadId[0]) return rowsByLeadId[0];
-    } catch (error: any) {
-      console.warn('getDbLeadById DB query failed, falling back to memory store:', error?.message);
-    }
-  }
-
-  // Resilient In-Memory Fallback
-  const idNum = Number(leadIdentifier);
-  const found = inMemoryLeads.find(
-    (l) => {
-      const match = (isSafePgInt(leadIdentifier) && l.id === idNum) || String(l.leadId) === String(leadIdentifier);
-      return match;
-    }
-  );
-  
-  if (!found) {
-    console.log('[DEBUG] getDbLeadById: Lead not found in memory for identifier:', leadIdentifier, 'Type:', typeof leadIdentifier);
-    console.log('[DEBUG] Memory store leads:', inMemoryLeads.map(l => ({ id: l.id, leadId: l.leadId })));
-  }
-
-  return found || null;
 }
 
 export async function checkLeadDuplicate(params: {
@@ -3458,7 +2361,7 @@ export async function archiveOrDeleteDbLead(leadId: string | number, softDelete 
       target.deletedAt = new Date();
       target.leadStatus = 'Archived';
     } else {
-      inMemoryLeads = inMemoryLeads.filter((l) => l.id !== target.id);
+      repoState.inMemoryLeads = inMemoryLeads.filter((l) => l.id !== target.id);
     }
   }
 
@@ -3706,7 +2609,7 @@ export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
       const deletedDbIdSet = new Set(deletedRows.map((r) => Number(r.id)));
       const deletedLeadIdSet = new Set(deletedRows.map((r) => String(r.leadId)));
 
-      inMemoryLeads = inMemoryLeads.filter(
+      repoState.inMemoryLeads = inMemoryLeads.filter(
         (l) =>
           !(l.id !== undefined && deletedDbIdSet.has(Number(l.id))) &&
           !(l.leadId && deletedLeadIdSet.has(String(l.leadId)))
@@ -3736,7 +2639,7 @@ export async function bulkArchiveOrDeleteAuthorizedDbLeads(params: {
           kept.push(memLead);
         }
       }
-      inMemoryLeads = kept;
+      repoState.inMemoryLeads = kept;
     }
   }
 
@@ -4026,11 +2929,9 @@ export async function bulkUpdateDbLeadStage(params: {
           id: schema.leads.id,
           leadId: schema.leads.leadId,
           businessName: schema.leads.businessName,
-          organizationId: schema.leads.organizationId,
         });
 
       const changedHistoryRows: Array<{
-        organizationId: number;
         leadId: number;
         previousStatus: string;
         newStatus: string;
@@ -4039,7 +2940,6 @@ export async function bulkUpdateDbLeadStage(params: {
         reason: string;
       }> = [];
       const changedActivityRows: Array<{
-        organizationId: number;
         userId: number;
         leadId: number;
         activityType: string;
@@ -4052,13 +2952,8 @@ export async function bulkUpdateDbLeadStage(params: {
       for (const r of rows) {
         const prev = previousById.get(Number(r.id));
         const previousStatus = prev?.leadStatus || 'New Lead';
-        const rowOrgId =
-          Number.isInteger(Number(r.organizationId)) && Number(r.organizationId) > 0
-            ? Number(r.organizationId)
-            : Number(dbUser.organizationId);
         if (previousStatus !== normalizedStage) {
           changedHistoryRows.push({
-            organizationId: rowOrgId,
             leadId: Number(r.id),
             previousStatus,
             newStatus: normalizedStage,
@@ -4067,7 +2962,6 @@ export async function bulkUpdateDbLeadStage(params: {
             reason,
           });
           changedActivityRows.push({
-            organizationId: rowOrgId,
             userId: dbUser.id,
             leadId: Number(r.id),
             activityType: 'stage_changed',
@@ -4889,7 +3783,7 @@ export async function withSmsRecipientLock<T>(
 async function ensureSmsSendAttemptsTable(): Promise<void> {
   if (!isDbConfigured || !db) return;
   if (!smsSendAttemptsInitPromise) {
-    smsSendAttemptsInitPromise = (async () => {
+    repoState.smsSendAttemptsInitPromise = (async () => {
       try {
         await db.execute(
           sql.raw(`
@@ -4925,7 +3819,7 @@ async function ensureSmsSendAttemptsTable(): Promise<void> {
         );
       } catch (err: any) {
         console.warn('[SMS Send Attempts] ensure table warning:', err?.message);
-        smsSendAttemptsInitPromise = null;
+        repoState.smsSendAttemptsInitPromise = null;
       }
     })();
   }
@@ -4935,7 +3829,7 @@ async function ensureSmsSendAttemptsTable(): Promise<void> {
 async function ensureSmsOptOutsTable(): Promise<void> {
   if (!isDbConfigured || !db) return;
   if (!smsOptOutsInitPromise) {
-    smsOptOutsInitPromise = (async () => {
+    repoState.smsOptOutsInitPromise = (async () => {
       try {
         await db.execute(
           sql.raw(`
@@ -4954,8 +3848,9 @@ async function ensureSmsOptOutsTable(): Promise<void> {
           `)
         );
       } catch (err: any) {
-        console.warn('[SMS Opt Outs] ensure table warning:', err?.cause?.message || err?.message);
-        smsOptOutsInitPromise = null;
+        console.warn('[SMS Opt Outs] ensure table warning:', err?.message);
+        repoState.smsOptOutsInitPromise = null;
+  repoState.contactConsentsInitPromise = null;
       }
     })();
   }
@@ -4984,7 +3879,7 @@ export async function addPhoneToSmsOptOuts(
     )
   ) {
     inMemorySmsOptOuts.push({
-      id: nextInMemorySmsOptOutId++,
+      id: repoState.nextInMemorySmsOptOutId++,
       organizationId: orgId,
       phoneE164,
       source: cleanSource,
@@ -5115,7 +4010,7 @@ export async function isPhoneInSmsOptOuts(
 async function ensureContactConsentsTable(): Promise<void> {
   if (!isDbConfigured || !db) return;
   if (!contactConsentsInitPromise) {
-    contactConsentsInitPromise = (async () => {
+    repoState.contactConsentsInitPromise = (async () => {
       try {
         await db.execute(
           sql.raw(`
@@ -5135,15 +4030,13 @@ async function ensureContactConsentsTable(): Promise<void> {
               "revoked_at" timestamp,
               "created_at" timestamp DEFAULT now() NOT NULL
             );
-            ALTER TABLE "contact_consents"
-              ADD COLUMN IF NOT EXISTS "organization_id" integer;
             CREATE UNIQUE INDEX IF NOT EXISTS "contact_consents_org_phone_channel_uniq"
               ON "contact_consents" ("organization_id", "phone_e164", "channel");
           `)
         );
       } catch (err: any) {
-        console.warn('[Contact Consents] ensure table warning:', err?.cause?.message || err?.message);
-        contactConsentsInitPromise = null;
+        console.warn('[Contact Consents] ensure table warning:', err?.message);
+        repoState.contactConsentsInitPromise = null;
       }
     })();
   }
@@ -5189,7 +4082,7 @@ export async function recordContactConsent(
       (row.organizationId ?? null) === orgId
   );
   const record = {
-    id: existingIdx >= 0 ? inMemoryContactConsents[existingIdx].id : nextInMemoryConsentId++,
+    id: existingIdx >= 0 ? inMemoryContactConsents[existingIdx].id : repoState.nextInMemoryConsentId++,
     organizationId: orgId,
     leadId: params.leadId ?? null,
     phoneE164,
@@ -5590,7 +4483,7 @@ export async function reserveDbSmsSendAttempt(params: {
   }
 
   const memAttempt = {
-    id: nextInMemorySmsAttemptId++,
+    id: repoState.nextInMemorySmsAttemptId++,
     idempotencyKey: cleanKey,
     batchId: cleanBatchId,
     leadId: resolvedLeadDbId,
@@ -5942,7 +4835,7 @@ export async function recordDbSmsSendAttempt(params: {
   const orgId = Number(params.organizationId ?? lead?.organizationId ?? 1);
 
   const attemptRecord: any = {
-    id: nextInMemorySmsAttemptId++,
+    id: repoState.nextInMemorySmsAttemptId++,
     idempotencyKey: cleanIdempotencyKey,
     batchId: cleanBatchId,
     leadId: resolvedLeadDbId,
@@ -6302,7 +5195,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       return memDup;
     }
 
-    const memId = nextInMemorySmsId++;
+    const memId = repoState.nextInMemorySmsId++;
     const cleanErrorCode =
       smsData?.errorCode !== undefined && smsData?.errorCode !== null && String(smsData.errorCode).trim() !== ''
         ? String(smsData.errorCode).trim().slice(0, 64)
@@ -6684,695 +5577,9 @@ export async function convertDbLeadToClient(leadId: string | number, clientData:
 
   return { client, lead };
 }
-
-// ==========================================
-// 4. CLIENTS REPOSITORY
-// ==========================================
-export async function getDbClients(organizationId?: number) {
-  const orgFilter = organizationId != null ? Number(organizationId) : null;
-
-  if (isDbConfigured) {
-    try {
-      let query = db.select().from(schema.clients).$dynamic();
-      if (orgFilter !== null) {
-        query = query.where(sql`COALESCE(${schema.clients.organizationId}, 1) = ${orgFilter}`);
-      }
-      const clientsList = await query.orderBy(desc(schema.clients.createdAt));
-      if (clientsList && clientsList.length > 0) {
-        const results = [];
-        for (const c of clientsList) {
-          const services = await db.select().from(schema.clientServices).where(eq(schema.clientServices.clientId, c.id));
-          results.push({ ...c, services });
-        }
-        return results;
-      }
-      if (orgFilter !== null) return [];
-    } catch (error: any) {
-      console.warn('getDbClients DB query skipped (using memory):', error?.message);
-    }
-  }
-
-  return orgFilter !== null
-    ? inMemoryClients.filter((c) => Number(c.organizationId ?? 1) === orgFilter)
-    : inMemoryClients;
-}
-
-// ==========================================
-// 5. DASHBOARD METRICS & REVENUE AGGREGATION
-// ==========================================
-export async function getDbDashboardMetrics(options?: {
-  organizationId?: number;
-  restrictedUserId?: number;
-}) {
-  const orgFilter = options?.organizationId != null ? Number(options.organizationId) : null;
-  const restrictedUserId = options?.restrictedUserId != null ? Number(options.restrictedUserId) : null;
-
-  if (isDbConfigured) {
-    try {
-      const clientWhere = [eq(schema.clients.clientStatus, 'Active')];
-      if (orgFilter !== null) {
-        clientWhere.push(sql`COALESCE(${schema.clients.organizationId}, 1) = ${orgFilter}`);
-      }
-      const leadScope: any[] = [sql`${schema.leads.deletedAt} IS NULL`];
-      if (orgFilter !== null) {
-        leadScope.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgFilter}`);
-      }
-      if (restrictedUserId !== null) {
-        leadScope.push(eq(schema.leads.assignedUserId, restrictedUserId));
-      }
-
-      const confirmedMrrResult = await db
-        .select({ total: sql<number>`coalesce(sum(${schema.clients.actualMrr}), 0)` })
-        .from(schema.clients)
-        .where(and(...clientWhere));
-      const confirmedMrr = Number(confirmedMrrResult[0]?.total || 0);
-
-      const pipelineMrrResult = await db
-        .select({ total: sql<number>`coalesce(sum(${schema.leads.estimatedRetainer}), 0)` })
-        .from(schema.leads)
-        .where(
-          and(
-            ...leadScope,
-            or(
-              eq(schema.leads.leadStatus, 'Contacted'),
-              eq(schema.leads.leadStatus, 'Audit Sent'),
-              eq(schema.leads.leadStatus, 'Proposal Sent')
-            )
-          )
-        );
-      const pipelineMrr = Number(pipelineMrrResult[0]?.total || 0);
-
-      const potentialValueResult = await db
-        .select({ total: sql<number>`coalesce(sum(${schema.leads.estimatedRetainer}), 0)` })
-        .from(schema.leads)
-        .where(
-          and(
-            ...leadScope,
-            or(
-              eq(schema.leads.leadStatus, 'New Lead'),
-              eq(schema.leads.leadStatus, 'Contacted'),
-              eq(schema.leads.leadStatus, 'Audit Sent'),
-              eq(schema.leads.leadStatus, 'Proposal Sent')
-            )
-          )
-        );
-      const potentialValue = Number(potentialValueResult[0]?.total || 0);
-
-      const totalLeadsResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.leads)
-        .where(and(...leadScope));
-      const totalLeads = Number(totalLeadsResult[0]?.count || 0);
-
-      const hotTargetsResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.leads)
-        .where(and(...leadScope, eq(schema.leads.isHotTarget, true)));
-      const hotTargetsCount = Number(hotTargetsResult[0]?.count || 0);
-
-      const stagesResult = await db
-        .select({
-          stage: schema.leads.leadStatus,
-          count: sql<number>`count(*)`,
-          totalValue: sql<number>`coalesce(sum(${schema.leads.estimatedRetainer}), 0)`,
-        })
-        .from(schema.leads)
-        .where(and(...leadScope))
-        .groupBy(schema.leads.leadStatus);
-
-      const recentActivities = await getDbActivities(20, undefined, {
-        organizationId: orgFilter ?? undefined,
-        restrictedUserId: restrictedUserId ?? undefined,
-      });
-
-      const activeClientsResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.clients)
-        .where(and(...clientWhere));
-      const activeClientsCount = Number(activeClientsResult[0]?.count || 0);
-
-      return {
-        // confirmedMrr is retained for API compatibility; its source is
-        // Active client records' actual_mrr, i.e. clientMrr — not Won-lead MRR.
-        confirmedMrr,
-        clientMrr: confirmedMrr,
-        pipelineMrr,
-        potentialValue,
-        totalLeads,
-        hotTargetsCount,
-        activeClientsCount,
-        stages: stagesResult,
-        recentActivities,
-      };
-    } catch (error: any) {
-      console.warn('getDbDashboardMetrics DB query skipped (using memory):', error?.message);
-    }
-  }
-
-  // Resilient In-Memory Metrics Calculation
-  const activeLeads = inMemoryLeads.filter(
-    (l) =>
-      !l.deletedAt &&
-      (orgFilter === null || Number(l.organizationId ?? 1) === orgFilter) &&
-      (restrictedUserId === null || Number(l.assignedUserId) === restrictedUserId)
-  );
-  const scopedClients = inMemoryClients.filter(
-    (c) => c.clientStatus === 'Active' && (orgFilter === null || Number(c.organizationId ?? 1) === orgFilter)
-  );
-
-  const confirmedMrr = scopedClients.reduce((sum, c) => sum + Number(c.actualMrr || 0), 0);
-
-  const pipelineStages = new Set(['Contacted', 'Audit Sent', 'Proposal Sent']);
-  const pipelineMrr = activeLeads
-    .filter((l) => pipelineStages.has(l.leadStatus))
-    .reduce((sum, l) => sum + Number(l.estimatedRetainer || 0), 0);
-  const potentialValue = activeLeads
-    .filter((l) => l.leadStatus === 'New Lead' || pipelineStages.has(l.leadStatus))
-    .reduce((sum, l) => sum + Number(l.estimatedRetainer || 0), 0);
-
-  const totalLeads = activeLeads.length;
-  const hotTargetsCount = activeLeads.filter((l) => l.isHotTarget).length;
-  const activeClientsCount = scopedClients.length;
-
-  const stageCounts: Record<string, { count: number; totalValue: number }> = {};
-  for (const l of activeLeads) {
-    const st = l.leadStatus || 'New Lead';
-    if (!stageCounts[st]) {
-      stageCounts[st] = { count: 0, totalValue: 0 };
-    }
-    stageCounts[st].count += 1;
-    stageCounts[st].totalValue += Number(l.estimatedRetainer || 0);
-  }
-
-  const stages = Object.entries(stageCounts).map(([stage, data]) => ({
-    stage,
-    count: data.count,
-    totalValue: data.totalValue,
-  }));
-
-  const recentActivities = await getDbActivities(20, undefined, {
-    organizationId: orgFilter ?? undefined,
-    restrictedUserId: restrictedUserId ?? undefined,
-  });
-
-  return {
-    confirmedMrr,
-    clientMrr: confirmedMrr,
-    pipelineMrr,
-    potentialValue,
-    totalLeads,
-    hotTargetsCount,
-    activeClientsCount,
-    stages,
-    recentActivities,
-  };
-}
-
-// ==========================================
-// 6. ACTIVITIES & AUDIT LOGS
-// ==========================================
-export async function getDbTeamPerformance(period: string = 'This Month', organizationId?: number) {
-  if (!isDbConfigured) {
-    console.warn('[Team Performance] Database not configured, returning empty result');
-    return [];
-  }
-
-  try {
-    let startDate: Date, endDate: Date;
-    const now = new Date();
-
-    switch (period) {
-      case 'Today':
-        startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
-        break;
-      case 'This Week':
-        startDate = new Date(now);
-        startDate.setDate(startDate.getDate() - startDate.getDay());
-        startDate.setHours(0, 0, 0, 0);
-        endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
-        break;
-      case 'This Month':
-        startDate = new Date(now.getFullYear(), now.getMonth(), 1);
-        endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
-        break;
-      case 'Last Month':
-        startDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        endDate = new Date(now.getFullYear(), now.getMonth(), 0);
-        endDate.setHours(23, 59, 59, 999);
-        break;
-      case 'All Time':
-        startDate = new Date(0);
-        endDate = new Date();
-        break;
-      default:
-        startDate = new Date(now.getFullYear(), now.getMonth(), 1);
-        endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
-    }
-
-    const userConditions: any[] = [eq(schema.users.status, 'active')];
-    if (organizationId != null) {
-      userConditions.push(sql`COALESCE(${schema.users.organizationId}, 1) = ${Number(organizationId)}`);
-    }
-
-    // Get active users from database scoped to caller organization
-    const teamMembers = await db
-      .select({
-        user_id: schema.users.id,
-        uid: schema.users.uid,
-        firstName: schema.users.firstName,
-        lastName: schema.users.lastName,
-        displayName: schema.users.displayName,
-        email: schema.users.email,
-        role: schema.users.role,
-        status: schema.users.status,
-        lastLoginAt: schema.users.lastLoginAt,
-        createdAt: schema.users.createdAt,
-      })
-      .from(schema.users)
-      .where(and(...userConditions));
-
-    const performanceData = await Promise.all(
-      teamMembers.map(async (member) => {
-        const assignedLeadsResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.leads)
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              sql`${schema.leads.createdAt} >= ${startDate}`,
-              sql`${schema.leads.createdAt} <= ${endDate}`
-            )
-          );
-
-        const contactedResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.leads)
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              eq(schema.leads.leadStatus, 'Contacted'),
-              sql`${schema.leads.createdAt} >= ${startDate}`,
-              sql`${schema.leads.createdAt} <= ${endDate}`
-            )
-          );
-
-        const appointmentsResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.activities)
-          .where(
-            and(
-              eq(schema.activities.userId, member.user_id),
-              eq(schema.activities.activityType, 'meeting_scheduled'),
-              sql`${schema.activities.createdAt} >= ${startDate}`,
-              sql`${schema.activities.createdAt} <= ${endDate}`
-            )
-          );
-
-        const wonResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.leads)
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              or(eq(schema.leads.leadStatus, 'Won'), eq(schema.leads.leadStatus, 'Retainer')),
-              sql`${schema.leads.createdAt} >= ${startDate}`,
-              sql`${schema.leads.createdAt} <= ${endDate}`
-            )
-          );
-
-        const callsResult = await db
-          .select({
-            count: sql<number>`count(*)`,
-            totalDuration: sql<number>`COALESCE(SUM(${schema.calls.durationSeconds}), 0)`,
-          })
-          .from(schema.calls)
-          .innerJoin(schema.leads, eq(schema.calls.leadId, schema.leads.id))
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              sql`${schema.calls.createdAt} >= ${startDate}`,
-              sql`${schema.calls.createdAt} <= ${endDate}`
-            )
-          );
-
-        const emailsResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.emailMessages)
-          .innerJoin(schema.leads, eq(schema.emailMessages.leadId, schema.leads.id))
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              eq(schema.emailMessages.status, 'Sent'),
-              sql`${schema.emailMessages.createdAt} >= ${startDate}`,
-              sql`${schema.emailMessages.createdAt} <= ${endDate}`
-            )
-          );
-
-        const smsResult = await db
-          .select({ count: sql<number>`count(*)` })
-          .from(schema.smsMessages)
-          .innerJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              eq(schema.smsMessages.status, 'Sent'),
-              sql`${schema.smsMessages.createdAt} >= ${startDate}`,
-              sql`${schema.smsMessages.createdAt} <= ${endDate}`
-            )
-          );
-
-        const mrrResult = await db
-          .select({
-            totalMRR: sql<number>`0`,
-          })
-          .from(schema.leads)
-          .where(
-            and(
-              eq(schema.leads.assignedUserId, member.user_id),
-              or(eq(schema.leads.leadStatus, 'Won'), eq(schema.leads.leadStatus, 'Retainer'))
-            )
-          );
-
-        const isSophia = member.firstName === 'Sophia' || member.displayName === 'Sophia';
-        const assignedLeads = Number(assignedLeadsResult[0]?.count || 0);
-        const contacted = Number(contactedResult[0]?.count || 0);
-        const conversionRate = assignedLeads > 0 ? (contacted / assignedLeads) * 100 : 0;
-
-        let displayRole = member.role || 'User';
-        let displayName = isSophia ? 'Sophia (AI Sales Rep)' : member.displayName;
-
-        return {
-          user_id: String(member.user_id),
-          name: displayName,
-          firstName: member.firstName || member.displayName,
-          lastName: member.lastName || '',
-          email: member.email,
-          role: displayRole,
-          status: member.status,
-          lastLogin: member.lastLoginAt ? member.lastLoginAt.toISOString() : undefined,
-          is_ai: isSophia,
-          assignedLeads,
-          contacted,
-          appointments: Number(appointmentsResult[0]?.count || 0),
-          won: Number(wonResult[0]?.count || 0),
-          conversion: Number(conversionRate.toFixed(1)),
-          calls_made: Number(callsResult[0]?.count || 0),
-          talkTime: Number((callsResult[0]?.totalDuration || 0) / 60),
-          emails_sent: Number(emailsResult[0]?.count || 0),
-          sms_sent: Number(smsResult[0]?.count || 0),
-          mrr: Number(mrrResult[0]?.totalMRR || 0),
-          follow_ups_completed: 0,
-          meetings_requested: 0,
-          won_revenue: Number(mrrResult[0]?.totalMRR || 0),
-        };
-      })
-    );
-
-    return performanceData;
-  } catch (error: any) {
-    console.error('getDbTeamPerformance failed:', error?.message);
-    return [];
-  }
-}
-
-export async function getDbActivities(
-  limit = 50,
-  leadIdentifier?: string | number,
-  options?: { organizationId?: number; restrictedUserId?: number }
-) {
-  let resolvedLead: any = null;
-  if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
-    resolvedLead = await getDbLeadById(leadIdentifier).catch(() => null);
-  }
-  const orgFilter = options?.organizationId != null ? Number(options.organizationId) : null;
-  const restrictedUserId = options?.restrictedUserId != null ? Number(options.restrictedUserId) : null;
-
-  if (isDbConfigured && db) {
-    try {
-      const conditions: any[] = [];
-      if (orgFilter !== null) {
-        conditions.push(sql`COALESCE(${schema.activities.organizationId}, 1) = ${orgFilter}`);
-      }
-      if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
-        const idStr = String(leadIdentifier).trim();
-        const cond = resolvedLead?.id
-          ? or(
-              eq(schema.activities.leadId, resolvedLead.id),
-              sql`(${schema.activities.metadata}->>'publicLeadId') = ${resolvedLead.leadId || idStr}`,
-              sql`(${schema.activities.metadata}->>'leadId') = ${resolvedLead.leadId || idStr}`
-            )
-          : isSafePgInt(idStr)
-          ? eq(schema.activities.leadId, Number(idStr))
-          : sql`(${schema.activities.metadata}->>'publicLeadId') = ${idStr}`;
-        conditions.push(cond);
-      }
-
-      if (restrictedUserId !== null) {
-        conditions.push(
-          or(
-            eq(schema.activities.userId, restrictedUserId),
-            sql`EXISTS (SELECT 1 FROM leads l WHERE l.id = ${schema.activities.leadId} AND l.assigned_user_id = ${restrictedUserId} AND l.deleted_at IS NULL)`
-          )
-        );
-      }
-
-      const rows = await db
-        .select()
-        .from(schema.activities)
-        .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(desc(schema.activities.createdAt))
-        .limit(limit);
-      return rows || [];
-    } catch (error: any) {
-      console.warn('getDbActivities DB skipped:', error?.message);
-    }
-  }
-
-  let filtered = inMemoryActivities;
-  if (orgFilter !== null) {
-    filtered = filtered.filter((a) => Number(a.organizationId ?? 1) === orgFilter);
-  }
-  if (restrictedUserId !== null) {
-    const allowedLeadIds = new Set(
-      inMemoryLeads
-        .filter((l) => !l.deletedAt && Number(l.assignedUserId) === restrictedUserId)
-        .map((l) => Number(l.id))
-    );
-    filtered = filtered.filter(
-      (a) =>
-        Number(a.userId) === restrictedUserId ||
-        (a.leadId != null && allowedLeadIds.has(Number(a.leadId)))
-    );
-  }
-  if (leadIdentifier !== undefined && leadIdentifier !== null && String(leadIdentifier).trim() !== '') {
-    const idStr = String(leadIdentifier).trim();
-    filtered = filtered.filter((a) => {
-      if (resolvedLead?.id && Number(a.leadId) === Number(resolvedLead.id)) return true;
-      if (isSafePgInt(idStr) && Number(a.leadId) === Number(idStr)) return true;
-      if (a.metadata?.publicLeadId === idStr || a.metadata?.leadId === idStr) return true;
-      return false;
-    });
-  }
-
-  return filtered.slice(0, limit);
-}
-
-export async function getDbAuditLogs(limit = 100, organizationId?: number) {
-  const orgFilter = organizationId != null ? Number(organizationId) : null;
-
-  if (isDbConfigured) {
-    try {
-      let query = db.select().from(schema.auditLogs).$dynamic();
-      if (orgFilter !== null) {
-        query = query.where(sql`COALESCE(${schema.auditLogs.organizationId}, 1) = ${orgFilter}`);
-      }
-      const rows = await query.orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
-      return rows || [];
-    } catch (error: any) {
-      console.warn('getDbAuditLogs DB skipped:', error?.message);
-    }
-  }
-
-  const filtered = orgFilter !== null
-    ? inMemoryAuditLogs.filter((a) => Number(a.organizationId ?? 1) === orgFilter)
-    : inMemoryAuditLogs;
-  return filtered.slice(0, limit);
-}
-
 // ==========================================
 // 7. AGENCY SETTINGS
 // ==========================================
-const AGENCY_SETTINGS_FIELDS = [
-  'companyName',
-  'productName',
-  'companyLogo',
-  'defaultSenderName',
-  'defaultAiAgent',
-  'currency',
-  'timezone',
-] as const;
-
-export async function getDbAgencySettings(organizationId: number = 1) {
-  const orgId = Number(organizationId) || 1;
-  if (isDbConfigured) {
-    try {
-      const rows = await db
-        .select()
-        .from(schema.agencySettings)
-        .where(eq(schema.agencySettings.organizationId, orgId))
-        .limit(1);
-      if (rows && rows[0]) {
-        inMemorySettingsByOrg.set(orgId, rows[0]);
-        return rows[0];
-      }
-      // No row for THIS org: return this org's own defaults, never
-      // another organisation's (legacy) settings row.
-      return inMemorySettingsForOrg(orgId);
-    } catch (error: any) {
-      console.warn('getDbAgencySettings DB skipped:', error?.message);
-    }
-  }
-  return inMemorySettingsForOrg(orgId);
-}
-
-export async function updateDbAgencySettings(organizationId: number, updates: any) {
-  const orgId = Number(organizationId) || 1;
-  // Whitelist: callers can never overwrite id/organizationId or smuggle
-  // another org's identity into this org's row.
-  const clean: Record<string, unknown> = {};
-  for (const field of AGENCY_SETTINGS_FIELDS) {
-    if (updates && updates[field] !== undefined) clean[field] = updates[field];
-  }
-  const memory = inMemorySettingsForOrg(orgId);
-  Object.assign(memory, clean, { organizationId: orgId, updatedAt: new Date() });
-
-  if (isDbConfigured) {
-    try {
-      const current = await db
-        .select()
-        .from(schema.agencySettings)
-        .where(eq(schema.agencySettings.organizationId, orgId))
-        .limit(1);
-      if (current.length > 0) {
-        const [updated] = await db
-          .update(schema.agencySettings)
-          .set({ ...clean, updatedAt: new Date() } as any)
-          .where(
-            and(
-              eq(schema.agencySettings.id, current[0].id),
-              eq(schema.agencySettings.organizationId, orgId)
-            )
-          )
-          .returning();
-        if (updated) {
-          inMemorySettingsByOrg.set(orgId, updated);
-          return updated;
-        }
-      } else {
-        const defaults = defaultAgencySettingsForOrg(orgId);
-        const [inserted] = await db
-          .insert(schema.agencySettings)
-          .values({
-            organizationId: orgId,
-            companyName: String(clean.companyName ?? defaults.companyName ?? ''),
-            productName: String(clean.productName ?? defaults.productName),
-            companyLogo: (clean.companyLogo as string) ?? null,
-            defaultSenderName: String(clean.defaultSenderName ?? defaults.defaultSenderName ?? ''),
-            defaultAiAgent: String(clean.defaultAiAgent ?? defaults.defaultAiAgent),
-            currency: String(clean.currency ?? defaults.currency),
-            timezone: String(clean.timezone ?? defaults.timezone),
-          })
-          .returning();
-        if (inserted) {
-          inMemorySettingsByOrg.set(orgId, inserted);
-          return inserted;
-        }
-      }
-    } catch (error: any) {
-      console.warn('updateDbAgencySettings DB skipped:', error?.message);
-    }
-  }
-
-  return memory;
-}
-
-// ==========================================
-// 8. SYSTEM HEALTH & MONITORING
-// ==========================================
-export async function getDbSystemHealth() {
-  // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
-
-  const start = Date.now();
-  let dbStatus = isDbConfigured ? 'OPERATIONAL' : 'IN_MEMORY_RESILIENT';
-  let dbLatency = 1;
-  let totalStoredCount = inMemoryLeads.filter((l) => !l.deletedAt).length;
-
-  const dbDetails = getDatabaseDetails();
-
-  if (isDbConfigured) {
-    try {
-      const [leadCount] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.leads)
-        .where(sql`deleted_at IS NULL`);
-      dbLatency = Date.now() - start;
-      if (leadCount && leadCount.count !== undefined) {
-        totalStoredCount = Number(leadCount.count);
-      }
-    } catch (err: any) {
-      console.warn('Health check DB ping failed, using memory count fallback:', err?.message);
-      dbStatus = 'DEGRADED';
-    }
-  }
-
-  return {
-    status: 'HEALTHY',
-    services: {
-      cloudSqlPostgres: {
-        status: dbStatus,
-        latencyMs: dbLatency,
-        provider: dbDetails.provider,
-        engine: dbDetails.isNeon ? 'Neon Serverless PostgreSQL 16' : 'PostgreSQL 16 Compatible',
-        region: dbDetails.host.includes('us-east-1') ? 'us-east-1' : 'europe-west3',
-        host: dbDetails.host,
-        database: dbDetails.database,
-        sslMode: dbDetails.sslMode,
-        isNeon: dbDetails.isNeon,
-        totalLeadsStored: totalStoredCount,
-      },
-      geminiAi: {
-        status: 'OPERATIONAL',
-        models: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'],
-        quotaStrategy: 'Exponential cooldown with fallback cascade',
-      },
-      telnyxTelephony: {
-        status: 'OPERATIONAL',
-        voiceDialer: 'Active (WebRTC & SIP ready)',
-        smsEngine: 'Active (Telnyx SMS)',
-      },
-      n8nWorkflowEngine: {
-        status: 'CONNECTED',
-        architecture: 'Decoupled webhook event bus',
-      },
-      storageEngine: {
-        status: 'OPERATIONAL',
-        protection: 'Server-side access control with signed URLs',
-      },
-      backupStatus: {
-        status: 'CONFIGURED',
-        automatedDaily: true,
-        pointInTimeRecovery: 'Supported',
-        lastVerification: new Date().toISOString(),
-      },
-    },
-    checkedAt: new Date().toISOString(),
-  };
-}
 
 // ==========================================
 // 9. BATCH IMPORT REPOSITORY
@@ -8560,7 +6767,7 @@ export async function recordDbInboundSmsFast(params: {
     }
     const leadId = lead ? lead.id : null;
     const isOptOut = isInboundOptOutText(params.message);
-    const memId = nextInMemorySmsId++;
+    const memId = repoState.nextInMemorySmsId++;
     const parsedReceived = params.receivedAt ? new Date(params.receivedAt) : null;
     const now = parsedReceived && !isNaN(parsedReceived.getTime()) ? parsedReceived : new Date();
 
@@ -9841,7 +8048,7 @@ export async function markDbSmsMessagesAsRead(params: {
       existing.readAt = targetReadAt;
     } else {
       inMemorySmsReadStates.push({
-        id: nextInMemorySmsReadStateId++,
+        id: repoState.nextInMemorySmsReadStateId++,
         smsMessageId: m.id,
         leadId: m.leadId,
         userId: params.user.id,
@@ -10026,7 +8233,7 @@ export async function markDbSingleSmsMessageAsRead(
       existing.readAt = now;
     } else {
       inMemorySmsReadStates.push({
-        id: nextInMemorySmsReadStateId++,
+        id: repoState.nextInMemorySmsReadStateId++,
         smsMessageId,
         leadId: null,
         userId: user.id,
@@ -10065,7 +8272,7 @@ export async function markDbSingleSmsMessageAsRead(
     existing.readAt = now;
   } else {
     inMemorySmsReadStates.push({
-      id: nextInMemorySmsReadStateId++,
+      id: repoState.nextInMemorySmsReadStateId++,
       smsMessageId,
       leadId: matchedLead.id,
       userId: user.id,
@@ -10177,7 +8384,7 @@ export async function markDbAllSmsMessagesAsRead(user: {
         }
       } else {
         inMemorySmsReadStates.push({
-          id: nextInMemorySmsReadStateId++,
+          id: repoState.nextInMemorySmsReadStateId++,
           smsMessageId: m.id,
           leadId: l.id,
           userId: user.id,
@@ -10204,7 +8411,7 @@ export async function markDbAllSmsMessagesAsRead(user: {
         }
       } else {
         inMemorySmsReadStates.push({
-          id: nextInMemorySmsReadStateId++,
+          id: repoState.nextInMemorySmsReadStateId++,
           smsMessageId: m.id,
           leadId: null,
           userId: user.id,
@@ -11280,7 +9487,7 @@ export async function deleteAllDbLeads(organizationId?: number | null) {
 
   // In-memory parity: remove only this organisation's leads.
   const beforeMem = inMemoryLeads.length;
-  inMemoryLeads = inMemoryLeads.filter(
+  repoState.inMemoryLeads = inMemoryLeads.filter(
     (l) => Number(l?.organizationId ?? 1) !== orgId
   );
   const removedMem = beforeMem - inMemoryLeads.length;
@@ -11316,1901 +9523,3 @@ export async function deleteAllDbLeads(organizationId?: number | null) {
     return { success: false, error: error?.message };
   }
 }
-
-// ==========================================
-// 11. DUPLICATE LEAD AUDIT, BACKUP & CONSOLIDATION
-// ==========================================
-const STANDARD_LEAD_CHILD_TABLES = [
-  { key: 'leadAudits', table: schema.leadAudits },
-  { key: 'leadScores', table: schema.leadScores },
-  { key: 'googleBusinessProfiles', table: schema.googleBusinessProfiles },
-  { key: 'websiteAudits', table: schema.websiteAudits },
-  { key: 'technologyAudits', table: schema.technologyAudits },
-  { key: 'advertisingAudits', table: schema.advertisingAudits },
-  { key: 'leadOpportunities', table: schema.leadOpportunities },
-  { key: 'aiContent', table: schema.aiContent },
-  { key: 'aiPitches', table: schema.aiPitches },
-  { key: 'emailMessages', table: schema.emailMessages },
-  { key: 'emailThreads', table: schema.emailThreads },
-  { key: 'calls', table: schema.calls },
-  { key: 'smsMessages', table: schema.smsMessages },
-  { key: 'smsReadStates', table: schema.smsReadStates },
-  { key: 'crmNotes', table: schema.crmNotes },
-  { key: 'activities', table: schema.activities },
-  { key: 'leadStatusHistory', table: schema.leadStatusHistory },
-  { key: 'tasks', table: schema.tasks },
-  { key: 'clients', table: schema.clients },
-  { key: 'proposals', table: schema.proposals },
-  { key: 'documents', table: schema.documents },
-] as const;
-
-async function fetchActiveLeadsWithEngagementCounts(
-  txOrDb?: any,
-  organizationId?: number | null
-): Promise<any[]> {
-  const scopedOrgId =
-    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
-  if (isDbConfigured && (txOrDb || db)) {
-    const runner = txOrDb || db;
-    await ensureLeadsYelpUrlColumn();
-    const activeRows: any[] = await runner
-      .select()
-      .from(schema.leads)
-      .where(
-        scopedOrgId !== undefined
-          ? and(
-              sql`${schema.leads.deletedAt} IS NULL`,
-              sql`COALESCE(${schema.leads.organizationId}, 1) = ${scopedOrgId}`
-            )
-          : sql`${schema.leads.deletedAt} IS NULL`
-      )
-      .orderBy(asc(schema.leads.id));
-
-    const [smsCounts, callCounts, noteCounts, emailCounts] = await Promise.all([
-      runner
-        .select({ leadId: schema.smsMessages.leadId, cnt: sql<number>`count(*)::int` })
-        .from(schema.smsMessages)
-        .groupBy(schema.smsMessages.leadId),
-      runner
-        .select({ leadId: schema.calls.leadId, cnt: sql<number>`count(*)::int` })
-        .from(schema.calls)
-        .groupBy(schema.calls.leadId),
-      runner
-        .select({ leadId: schema.crmNotes.leadId, cnt: sql<number>`count(*)::int` })
-        .from(schema.crmNotes)
-        .groupBy(schema.crmNotes.leadId),
-      runner
-        .select({ leadId: schema.emailMessages.leadId, cnt: sql<number>`count(*)::int` })
-        .from(schema.emailMessages)
-        .groupBy(schema.emailMessages.leadId),
-    ]);
-
-    const smsMap = new Map<number, number>(smsCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
-    const callMap = new Map<number, number>(callCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
-    const noteMap = new Map<number, number>(noteCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
-    const emailMap = new Map<number, number>(emailCounts.map((r: any) => [r.leadId, Number(r.cnt || 0)]));
-
-    return activeRows.map((row) => ({
-      ...row,
-      notes: Array.from({ length: noteMap.get(row.id) || 0 }),
-      sms: Array.from({ length: smsMap.get(row.id) || 0 }),
-      calls: Array.from({ length: callMap.get(row.id) || 0 }),
-      emails: Array.from({ length: emailMap.get(row.id) || 0 }),
-    }));
-  }
-
-  return inMemoryLeads.filter(
-    (l) => l && !l.deletedAt && (scopedOrgId === undefined || Number(l.organizationId ?? 1) === scopedOrgId)
-  );
-}
-
-async function loadDismissedPossiblePairKeys(
-  txOrDb?: any,
-  organizationId?: number | null
-): Promise<Set<string>> {
-  const orgId =
-    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
-  if (isDbConfigured && (txOrDb || db)) {
-    const runner = txOrDb || db;
-    await ensureLeadDedupDismissalsTable();
-    const res =
-      orgId !== undefined
-        ? await runner.execute(
-            sql`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals" WHERE COALESCE("organization_id", 1) = ${orgId}`
-          )
-        : await runner.execute(
-            sql.raw(`SELECT pair_key AS "pairKey" FROM "lead_dedup_dismissals"`)
-          );
-    const rows = (res as any)?.rows || [];
-    return new Set<string>(rows.map((r: any) => String(r.pairKey)));
-  }
-  if (orgId === undefined) return new Set<string>(inMemoryDedupDismissals.keys());
-  return new Set<string>(
-    [...inMemoryDedupDismissals.entries()]
-      .filter(([, org]) => Number(org ?? 1) === orgId)
-      .map(([key]) => key)
-  );
-}
-
-function dedupBackupOrgId(backup: any): number {
-  if (backup?.organizationId != null) return Number(backup.organizationId);
-  const snapOrg = backup?.snapshot?.groups?.[0]?.primaryBefore?.organizationId;
-  return snapOrg != null ? Number(snapOrg) : 1;
-}
-
-export async function generateDbDuplicateReport(organizationId?: number | null) {
-  if (organizationId == null || !Number.isInteger(Number(organizationId)) || Number(organizationId) <= 0) {
-    return buildDuplicateAuditReport([], { dismissedPairKeys: new Set<string>() });
-  }
-  const [activeLeads, dismissedPairKeys] = await Promise.all([
-    fetchActiveLeadsWithEngagementCounts(undefined, organizationId),
-    loadDismissedPossiblePairKeys(undefined, organizationId),
-  ]);
-  return buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
-}
-
-export async function listDbDuplicateBackups(organizationId?: number | null) {
-  const orgId =
-    organizationId !== undefined && organizationId !== null ? Number(organizationId) : undefined;
-  if (orgId === undefined || !Number.isInteger(orgId) || orgId <= 0) return [];
-  if (isDbConfigured && db) {
-    await ensureLeadDedupBackupsTable();
-    const res = await db.execute(sql`
-      SELECT id, batch_id AS "batchId", organization_id AS "organizationId",
-             executed_by AS "executedBy", total_scanned AS "totalScanned",
-             groups_count AS "groupsCount", removed_count AS "removedCount",
-             restored_at AS "restoredAt", created_at AS "createdAt"
-      FROM "lead_dedup_backups"
-      WHERE COALESCE("organization_id",
-              CASE WHEN snapshot->'groups'->0->'primaryBefore'->>'organizationId' ~ '^[0-9]+$'
-                   THEN (snapshot->'groups'->0->'primaryBefore'->>'organizationId')::integer
-                   ELSE 1 END) = ${orgId}
-      ORDER BY id DESC LIMIT 20`);
-    return (res as any)?.rows || [];
-  }
-
-  return [...inMemoryDedupBackups]
-    .filter((b) => dedupBackupOrgId(b) === orgId)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .map(({ snapshot: _snap, ...rest }) => rest);
-}
-
-export async function executeDbDuplicateCleanup(params?: {
-  executedBy?: string;
-  groupKeys?: string[];
-  organizationId?: number | null;
-}) {
-  const executedBy = params?.executedBy || 'Agency Administrator';
-  const organizationId = params?.organizationId;
-  if (organizationId == null || !Number.isInteger(Number(organizationId)) || Number(organizationId) <= 0) {
-    return {
-      success: false,
-      status: 403,
-      error: 'Forbidden: organisation scope is required for duplicate cleanup',
-      batchId: null,
-      totalLeadsScanned: 0,
-      confirmedDuplicateGroupCount: 0,
-      consolidatedGroupsCount: 0,
-      removedCount: 0,
-      uniqueLeadsRetained: 0,
-      possibleDuplicatesCount: 0,
-      possibleDuplicatesForReview: [],
-    };
-  }
-  const filterKeys =
-    Array.isArray(params?.groupKeys) && params!.groupKeys!.length > 0
-      ? new Set(params!.groupKeys!)
-      : null;
-
-  const batchId = `DEDUP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-  if (isDbConfigured && db) {
-    await ensureLeadsYelpUrlColumn();
-    await ensureLeadDedupBackupsTable();
-    await ensureLeadDedupDismissalsTable();
-
-    return await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
-
-      const [activeLeads, dismissedPairKeys] = await Promise.all([
-        fetchActiveLeadsWithEngagementCounts(tx, organizationId),
-        loadDismissedPossiblePairKeys(tx, organizationId),
-      ]);
-      const report = buildDuplicateAuditReport(activeLeads, { dismissedPairKeys });
-      const targetGroups = filterKeys
-        ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
-        : report.confirmedDuplicateGroups;
-
-      if (targetGroups.length === 0) {
-        return {
-          success: true,
-          batchId: null,
-          totalLeadsScanned: report.totalLeadsScanned,
-          confirmedDuplicateGroupCount: 0,
-          consolidatedGroupsCount: 0,
-          removedCount: 0,
-          uniqueLeadsRetained: report.totalLeadsScanned,
-          possibleDuplicatesCount: report.possibleDuplicatesCount,
-          possibleDuplicatesForReview: report.possibleDuplicatesForReview,
-        };
-      }
-
-      const backupSnapshot: any = {
-        groups: [],
-      };
-      let totalRemoved = 0;
-
-      for (const group of targetGroups) {
-        const primaryId = Number(group.primaryLead.id);
-        const dupIds = group.duplicateLeads
-          .map((d) => Number(d.id))
-          .filter((id) => Number.isFinite(id) && id !== primaryId);
-        if (!Number.isFinite(primaryId) || dupIds.length === 0) continue;
-
-        const [primaryRow] = await tx
-          .select()
-          .from(schema.leads)
-          .where(eq(schema.leads.id, primaryId))
-          .limit(1);
-        if (!primaryRow || primaryRow.deletedAt) continue;
-
-        const dupRows = await tx
-          .select()
-          .from(schema.leads)
-          .where(inArray(schema.leads.id, dupIds));
-        if (dupRows.length === 0) continue;
-
-        const { mergeUpdates } = choosePrimaryAndMergePayload([primaryRow, ...dupRows]);
-
-        const groupBackup: any = {
-          groupKey: group.groupKey,
-          primaryBefore: primaryRow,
-          duplicatesBefore: dupRows,
-          reassignedChildren: [],
-          leadDetailsBackup: {
-            primaryBefore: null,
-            deletedDuplicates: [],
-            reassignedId: null,
-          },
-        };
-
-        // 1. Reassign or merge unique lead_details
-        const [primaryDetails] = await tx
-          .select()
-          .from(schema.leadDetails)
-          .where(eq(schema.leadDetails.leadId, primaryId))
-          .limit(1);
-        groupBackup.leadDetailsBackup.primaryBefore = primaryDetails || null;
-
-        for (const dupId of dupIds) {
-          const [dupDetails] = await tx
-            .select()
-            .from(schema.leadDetails)
-            .where(eq(schema.leadDetails.leadId, dupId))
-            .limit(1);
-          if (!dupDetails) continue;
-
-          if (!groupBackup.leadDetailsBackup.primaryBefore && !groupBackup.leadDetailsBackup.reassignedId) {
-            await tx
-              .update(schema.leadDetails)
-              .set({ leadId: primaryId, updatedAt: new Date() })
-              .where(eq(schema.leadDetails.id, dupDetails.id));
-            groupBackup.leadDetailsBackup.reassignedId = {
-              id: dupDetails.id,
-              originalLeadId: dupId,
-            };
-            groupBackup.leadDetailsBackup.primaryBefore = dupDetails;
-          } else {
-            groupBackup.leadDetailsBackup.deletedDuplicates.push(dupDetails);
-            const curPrimary = groupBackup.leadDetailsBackup.primaryBefore;
-            const detailPatch: any = {};
-            if (!isMeaningfulValue(curPrimary?.description) && isMeaningfulValue(dupDetails.description)) {
-              detailPatch.description = dupDetails.description;
-            }
-            if (!isMeaningfulValue(curPrimary?.businessHours) && isMeaningfulValue(dupDetails.businessHours)) {
-              detailPatch.businessHours = dupDetails.businessHours;
-            }
-            if (!curPrimary?.yearEstablished && dupDetails.yearEstablished) {
-              detailPatch.yearEstablished = dupDetails.yearEstablished;
-            }
-            if (!isMeaningfulValue(curPrimary?.employeeSize) && isMeaningfulValue(dupDetails.employeeSize)) {
-              detailPatch.employeeSize = dupDetails.employeeSize;
-            }
-            if (!isMeaningfulValue(curPrimary?.serviceArea) && isMeaningfulValue(dupDetails.serviceArea)) {
-              detailPatch.serviceArea = dupDetails.serviceArea;
-            }
-            if (isMeaningfulValue(dupDetails.notes)) {
-              if (!isMeaningfulValue(curPrimary?.notes)) {
-                detailPatch.notes = dupDetails.notes;
-              } else if (!String(curPrimary.notes).includes(String(dupDetails.notes))) {
-                detailPatch.notes = `${curPrimary.notes}\n---\n${dupDetails.notes}`;
-              }
-            }
-            if (Object.keys(detailPatch).length > 0 && curPrimary?.id) {
-              detailPatch.updatedAt = new Date();
-              await tx
-                .update(schema.leadDetails)
-                .set(detailPatch)
-                .where(eq(schema.leadDetails.id, curPrimary.id));
-            }
-            await tx.delete(schema.leadDetails).where(eq(schema.leadDetails.id, dupDetails.id));
-          }
-        }
-
-        // 2. Reassign all standard child tables to primaryId
-        for (const childDef of STANDARD_LEAD_CHILD_TABLES) {
-          for (const dupId of dupIds) {
-            const childRows = await tx
-              .select({ id: (childDef.table as any).id })
-              .from(childDef.table as any)
-              .where(eq((childDef.table as any).leadId, dupId));
-            const rowIds = childRows.map((r: any) => Number(r.id)).filter(Number.isFinite);
-            if (rowIds.length > 0) {
-              await tx
-                .update(childDef.table as any)
-                .set({ leadId: primaryId })
-                .where(inArray((childDef.table as any).id, rowIds));
-              groupBackup.reassignedChildren.push({
-                tableKey: childDef.key,
-                rowIds,
-                originalLeadId: dupId,
-              });
-            }
-          }
-        }
-
-        // 3. Soft-delete & archive consolidated duplicate leads FIRST (clears partial unique indexes before primary update)
-        const now = new Date();
-        await tx
-          .update(schema.leads)
-          .set({
-            deletedAt: now,
-            archivedAt: now,
-            leadStatus: 'Archived',
-            normalizedPhone: null,
-            normalizedDomain: null,
-            updatedAt: now,
-          })
-          .where(inArray(schema.leads.id, dupIds));
-
-        // 4. Apply non-destructive field merge & recomputed normalized dedup keys onto primary lead
-        const primaryUpdated = { ...primaryRow, ...mergeUpdates };
-        const primaryKeys = computeLeadDedupKeys(primaryUpdated);
-        await tx
-          .update(schema.leads)
-          .set({
-            ...mergeUpdates,
-            normalizedPhone: primaryKeys.normalizedPhone,
-            normalizedDomain: primaryKeys.normalizedDomain,
-            normalizedNameCity: primaryKeys.normalizedNameCity,
-            updatedAt: now,
-          })
-          .where(eq(schema.leads.id, primaryId));
-
-        totalRemoved += dupIds.length;
-        backupSnapshot.groups.push(groupBackup);
-      }
-
-      // 5. Persist reversible backup snapshot
-      await tx.execute(
-        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "organization_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
-            VALUES (${batchId}, ${organizationId ?? null}, ${executedBy}, ${report.totalLeadsScanned}, ${backupSnapshot.groups.length}, ${totalRemoved}, ${JSON.stringify(backupSnapshot)}::jsonb)`
-      );
-
-      await tx.insert(schema.auditLogs).values({
-        organizationId: Number(organizationId ?? 1),
-        actorEmail: executedBy,
-        action: 'leads.deduplication_cleanup',
-        resourceType: 'lead',
-        resourceId: batchId,
-        previousDataReference: { totalScanned: report.totalLeadsScanned, groups: backupSnapshot.groups.length },
-        newDataReference: { removedCount: totalRemoved, uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved },
-      });
-
-      return {
-        success: true,
-        batchId,
-        totalLeadsScanned: report.totalLeadsScanned,
-        confirmedDuplicateGroupCount: report.confirmedDuplicateGroupCount,
-        consolidatedGroupsCount: backupSnapshot.groups.length,
-        removedCount: totalRemoved,
-        uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved,
-        possibleDuplicatesCount: report.possibleDuplicatesCount,
-        possibleDuplicatesForReview: report.possibleDuplicatesForReview,
-      };
-    });
-  }
-
-  // In-memory transactional consolidation & backup
-  const report = await generateDbDuplicateReport(organizationId);
-  const targetGroups = filterKeys
-    ? report.confirmedDuplicateGroups.filter((g) => filterKeys.has(g.groupKey))
-    : report.confirmedDuplicateGroups;
-
-  if (targetGroups.length === 0) {
-    return {
-      success: true,
-      batchId: null,
-      totalLeadsScanned: report.totalLeadsScanned,
-      confirmedDuplicateGroupCount: 0,
-      consolidatedGroupsCount: 0,
-      removedCount: 0,
-      uniqueLeadsRetained: report.totalLeadsScanned,
-      possibleDuplicatesCount: report.possibleDuplicatesCount,
-      possibleDuplicatesForReview: report.possibleDuplicatesForReview,
-    };
-  }
-
-  const backupGroups: any[] = [];
-  let totalRemoved = 0;
-
-  for (const group of targetGroups) {
-    const primaryMem = inMemoryLeads.find((l) => String(l.id) === String(group.primaryLead.id));
-    if (!primaryMem || primaryMem.deletedAt) continue;
-
-    const dupMems = group.duplicateLeads
-      .map((d) => inMemoryLeads.find((l) => String(l.id) === String(d.id)))
-      .filter((l): l is any => Boolean(l && !l.deletedAt && l.id !== primaryMem.id));
-    if (dupMems.length === 0) continue;
-
-    const primaryBefore = structuredCloneSafe(primaryMem);
-    const duplicatesBefore = dupMems.map((d) => structuredCloneSafe(d));
-    const movedActivities: Array<{ id: number; originalLeadId: number }> = [];
-    const movedClients: Array<{ id: number; originalLeadId: number }> = [];
-    const movedAiContent: Array<{ id: number; originalLeadId: number }> = [];
-    const movedSmsReadStates: Array<{ id: number; originalLeadId: number }> = [];
-
-    const { mergeUpdates } = choosePrimaryAndMergePayload([primaryMem, ...dupMems]);
-    Object.assign(primaryMem, mergeUpdates, { updatedAt: new Date() });
-
-    const mergeChildArray = (key: string) => {
-      if (!Array.isArray(primaryMem[key])) primaryMem[key] = [];
-      const seenIds = new Set(primaryMem[key].map((item: any) => String(item.id ?? JSON.stringify(item))));
-      for (const dup of dupMems) {
-        for (const item of dup[key] || []) {
-          const itemKey = String(item.id ?? JSON.stringify(item));
-          if (!seenIds.has(itemKey)) {
-            seenIds.add(itemKey);
-            primaryMem[key].push({ ...item, leadId: primaryMem.id });
-          }
-        }
-      }
-    };
-
-    for (const arrKey of ['notes', 'calls', 'emails', 'sms', 'tasks', 'audits', 'scores', 'statusHistory']) {
-      mergeChildArray(arrKey);
-    }
-
-    for (const dup of dupMems) {
-      for (const act of inMemoryActivities) {
-        if (act.leadId === dup.id) {
-          movedActivities.push({ id: act.id, originalLeadId: dup.id });
-          act.leadId = primaryMem.id;
-        }
-      }
-      for (const cli of inMemoryClients) {
-        if (cli.leadId === dup.id) {
-          movedClients.push({ id: cli.id, originalLeadId: dup.id });
-          cli.leadId = primaryMem.id;
-        }
-      }
-      for (const ai of inMemoryAiContent) {
-        if (ai.leadId === dup.id) {
-          movedAiContent.push({ id: ai.id, originalLeadId: dup.id });
-          ai.leadId = primaryMem.id;
-        }
-      }
-      for (const rs of inMemorySmsReadStates) {
-        if (rs.leadId === dup.id) {
-          movedSmsReadStates.push({ id: rs.id, originalLeadId: dup.id });
-          rs.leadId = primaryMem.id;
-        }
-      }
-
-      dup.deletedAt = new Date();
-      dup.archivedAt = new Date();
-      dup.leadStatus = 'Archived';
-      dup.updatedAt = new Date();
-      totalRemoved++;
-    }
-
-    backupGroups.push({
-      groupKey: group.groupKey,
-      primaryBefore,
-      duplicatesBefore,
-      movedActivities,
-      movedClients,
-      movedAiContent,
-      movedSmsReadStates,
-    });
-  }
-
-  inMemoryDedupBackups.push({
-    id: inMemoryDedupBackups.length + 1,
-    batchId,
-    organizationId: organizationId ?? null,
-    executedBy,
-    totalScanned: report.totalLeadsScanned,
-    groupsCount: backupGroups.length,
-    removedCount: totalRemoved,
-    snapshot: { groups: backupGroups },
-    restoredAt: null,
-    createdAt: new Date(),
-  });
-
-  return {
-    success: true,
-    batchId,
-    totalLeadsScanned: report.totalLeadsScanned,
-    confirmedDuplicateGroupCount: report.confirmedDuplicateGroupCount,
-    consolidatedGroupsCount: backupGroups.length,
-    removedCount: totalRemoved,
-    uniqueLeadsRetained: report.totalLeadsScanned - totalRemoved,
-    possibleDuplicatesCount: report.possibleDuplicatesCount,
-    possibleDuplicatesForReview: report.possibleDuplicatesForReview,
-  };
-}
-
-function structuredCloneSafe<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val));
-}
-
-export async function restoreDbDuplicateCleanup(batchId: string, organizationId?: number | null) {
-  if (!batchId) {
-    return { success: false, error: 'batchId is required' };
-  }
-  const orgId =
-    organizationId !== undefined && organizationId !== null ? Number(organizationId) : NaN;
-  if (!Number.isInteger(orgId) || orgId <= 0) {
-    return { success: false, status: 403, error: 'Forbidden: organisation scope is required to restore a backup' };
-  }
-
-  if (isDbConfigured && db) {
-    await ensureLeadDedupBackupsTable();
-
-    return await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
-
-      const backupRes = await tx.execute(
-        sql`SELECT id, batch_id AS "batchId", organization_id AS "organizationId", snapshot, restored_at AS "restoredAt" FROM "lead_dedup_backups" WHERE batch_id = ${batchId} LIMIT 1`
-      );
-      const backupRow = (backupRes as any)?.rows?.[0];
-      if (!backupRow || dedupBackupOrgId(backupRow) !== orgId) {
-        return { success: false, status: 404, error: 'Backup batch not found' };
-      }
-      if (backupRow.restoredAt) {
-        return { success: false, status: 409, error: 'Backup batch has already been restored' };
-      }
-
-      const snapshot = backupRow.snapshot || { groups: [] };
-      let restoredLeadsCount = 0;
-
-      for (const group of snapshot.groups || []) {
-        const primaryBefore = group.primaryBefore;
-        if (primaryBefore?.id) {
-          await tx
-            .update(schema.leads)
-            .set({
-              contactName: primaryBefore.contactName,
-              phone: primaryBefore.phone,
-              phoneE164: primaryBefore.phoneE164,
-              email: primaryBefore.email,
-              website: primaryBefore.website,
-              yelpUrl: primaryBefore.yelpUrl,
-              address: primaryBefore.address,
-              city: primaryBefore.city,
-              stateRegion: primaryBefore.stateRegion,
-              postalCode: primaryBefore.postalCode,
-              googleMapsUrl: primaryBefore.googleMapsUrl,
-              googlePlaceId: primaryBefore.googlePlaceId,
-              ccbLicenseNumber: primaryBefore.ccbLicenseNumber,
-              niche: primaryBefore.niche,
-              industry: primaryBefore.industry,
-              serviceCategory: primaryBefore.serviceCategory,
-              opportunityAngle: primaryBefore.opportunityAngle,
-              recommendedService: primaryBefore.recommendedService,
-              leadStatus: primaryBefore.leadStatus,
-              leadScore: primaryBefore.leadScore,
-              isHotTarget: primaryBefore.isHotTarget,
-              doNotContact: primaryBefore.doNotContact,
-              firstConnectionAttempt: primaryBefore.firstConnectionAttempt
-                ? new Date(primaryBefore.firstConnectionAttempt)
-                : null,
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.leads.id, Number(primaryBefore.id)));
-        }
-
-        for (const dupBefore of group.duplicatesBefore || []) {
-          await tx
-            .update(schema.leads)
-            .set({
-              deletedAt: dupBefore.deletedAt ? new Date(dupBefore.deletedAt) : null,
-              archivedAt: dupBefore.archivedAt ? new Date(dupBefore.archivedAt) : null,
-              leadStatus: dupBefore.leadStatus,
-              normalizedPhone: null,
-              normalizedDomain: null,
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.leads.id, Number(dupBefore.id)));
-          restoredLeadsCount++;
-        }
-
-        for (const childRef of group.reassignedChildren || []) {
-          const tableDef = STANDARD_LEAD_CHILD_TABLES.find((t) => t.key === childRef.tableKey);
-          if (!tableDef || !Array.isArray(childRef.rowIds) || childRef.rowIds.length === 0) continue;
-          await tx
-            .update(tableDef.table as any)
-            .set({ leadId: Number(childRef.originalLeadId) })
-            .where(inArray((tableDef.table as any).id, childRef.rowIds.map(Number)));
-        }
-
-        const ldBackup = group.leadDetailsBackup;
-        if (ldBackup?.reassignedId?.id) {
-          await tx
-            .update(schema.leadDetails)
-            .set({ leadId: Number(ldBackup.reassignedId.originalLeadId), updatedAt: new Date() })
-            .where(eq(schema.leadDetails.id, Number(ldBackup.reassignedId.id)));
-        } else if (ldBackup?.primaryBefore?.id) {
-          await tx
-            .update(schema.leadDetails)
-            .set({
-              description: ldBackup.primaryBefore.description,
-              businessHours: ldBackup.primaryBefore.businessHours,
-              yearEstablished: ldBackup.primaryBefore.yearEstablished,
-              employeeSize: ldBackup.primaryBefore.employeeSize,
-              serviceArea: ldBackup.primaryBefore.serviceArea,
-              notes: ldBackup.primaryBefore.notes,
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.leadDetails.id, Number(ldBackup.primaryBefore.id)));
-        }
-
-        for (const delLd of ldBackup?.deletedDuplicates || []) {
-          await tx.insert(schema.leadDetails).values({
-            organizationId: Number(delLd.organizationId ?? orgId),
-            leadId: Number(delLd.leadId),
-            description: delLd.description,
-            businessHours: delLd.businessHours,
-            yearEstablished: delLd.yearEstablished,
-            employeeSize: delLd.employeeSize,
-            serviceArea: delLd.serviceArea,
-            websiteStatus: delLd.websiteStatus,
-            notes: delLd.notes,
-          });
-        }
-      }
-
-      await tx.execute(
-        sql`UPDATE "lead_dedup_backups" SET restored_at = now() WHERE batch_id = ${batchId}`
-      );
-
-      return {
-        success: true,
-        batchId,
-        restoredLeadsCount,
-      };
-    });
-  }
-
-  // In-memory restore
-  const backup = inMemoryDedupBackups.find((b) => b.batchId === batchId);
-  if (!backup || dedupBackupOrgId(backup) !== orgId) {
-    return { success: false, status: 404, error: 'Backup batch not found' };
-  }
-  if (backup.restoredAt) {
-    return { success: false, status: 409, error: 'Backup batch has already been restored' };
-  }
-
-  let restoredLeadsCount = 0;
-  for (const group of backup.snapshot?.groups || []) {
-    const pIdx = inMemoryLeads.findIndex((l) => String(l.id) === String(group.primaryBefore.id));
-    if (pIdx >= 0) {
-      inMemoryLeads[pIdx] = structuredCloneSafe(group.primaryBefore);
-    }
-    for (const dupBefore of group.duplicatesBefore || []) {
-      const dIdx = inMemoryLeads.findIndex((l) => String(l.id) === String(dupBefore.id));
-      if (dIdx >= 0) {
-        inMemoryLeads[dIdx] = structuredCloneSafe(dupBefore);
-        restoredLeadsCount++;
-      }
-    }
-    for (const actRef of group.movedActivities || []) {
-      const a = inMemoryActivities.find((x) => x.id === actRef.id);
-      if (a) a.leadId = actRef.originalLeadId;
-    }
-    for (const cliRef of group.movedClients || []) {
-      const c = inMemoryClients.find((x) => x.id === cliRef.id);
-      if (c) c.leadId = cliRef.originalLeadId;
-    }
-    for (const aiRef of group.movedAiContent || []) {
-      const ai = inMemoryAiContent.find((x) => x.id === aiRef.id);
-      if (ai) ai.leadId = aiRef.originalLeadId;
-    }
-    for (const rsRef of group.movedSmsReadStates || []) {
-      const rs = inMemorySmsReadStates.find((x) => x.id === rsRef.id);
-      if (rs) rs.leadId = rsRef.originalLeadId;
-    }
-  }
-
-  backup.restoredAt = new Date();
-  return {
-    success: true,
-    batchId,
-    restoredLeadsCount,
-  };
-}
-
-function buildStrictPrimaryMergeUpdates(primaryRow: any, dupRow: any): Record<string, any> {
-  const mergeUpdates = computeNonDestructiveEnrichment(primaryRow, dupRow);
-
-  const primaryFirst = primaryRow.firstConnectionAttempt ? new Date(primaryRow.firstConnectionAttempt) : null;
-  const dupFirst = dupRow.firstConnectionAttempt ? new Date(dupRow.firstConnectionAttempt) : null;
-  if (dupFirst && !isNaN(dupFirst.getTime())) {
-    if (!primaryFirst || isNaN(primaryFirst.getTime()) || dupFirst.getTime() < primaryFirst.getTime()) {
-      mergeUpdates.firstConnectionAttempt = dupFirst;
-    }
-  }
-
-  const primaryScore = Number(primaryRow.leadScore ?? 0);
-  const dupScore = Number(dupRow.leadScore ?? 0);
-  if (Number.isFinite(dupScore) && dupScore > primaryScore) {
-    mergeUpdates.leadScore = dupScore;
-  }
-
-  if (!primaryRow.isHotTarget && dupRow.isHotTarget) {
-    mergeUpdates.isHotTarget = true;
-  }
-  if (!primaryRow.doNotContact && dupRow.doNotContact) {
-    mergeUpdates.doNotContact = true;
-  }
-
-  return mergeUpdates;
-}
-
-export async function mergeDbDuplicatePair(params: {
-  primaryId: number;
-  duplicateId: number;
-  executedBy?: string;
-  organizationId?: number | null;
-}) {
-  const primaryId = Number(params.primaryId);
-  const duplicateId = Number(params.duplicateId);
-  const executedBy = params.executedBy || 'Agency Administrator';
-  const scopedOrgId =
-    params.organizationId !== undefined && params.organizationId !== null
-      ? Number(params.organizationId)
-      : undefined;
-
-  if (!Number.isFinite(primaryId) || !Number.isFinite(duplicateId) || primaryId === duplicateId) {
-    return { success: false, status: 400, error: 'Valid distinct primaryId and duplicateId are required' };
-  }
-  if (scopedOrgId === undefined || !Number.isInteger(scopedOrgId) || scopedOrgId <= 0) {
-    return { success: false, status: 403, error: 'Forbidden: organisation scope is required for duplicate merge' };
-  }
-
-  const batchId = `DEDUP-PAIR-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-  if (isDbConfigured && db) {
-    await ensureLeadsYelpUrlColumn();
-    await ensureLeadDedupBackupsTable();
-    await ensureLeadDedupDismissalsTable();
-
-    return await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
-
-      const [primaryRow] = await tx
-        .select()
-        .from(schema.leads)
-        .where(eq(schema.leads.id, primaryId))
-        .limit(1);
-      const [dupRow] = await tx
-        .select()
-        .from(schema.leads)
-        .where(eq(schema.leads.id, duplicateId))
-        .limit(1);
-
-      if (!primaryRow || primaryRow.deletedAt || !dupRow || dupRow.deletedAt) {
-        return { success: false, status: 404, error: 'One or both leads not found or already archived' };
-      }
-      if (
-        scopedOrgId !== undefined &&
-        (Number(primaryRow.organizationId ?? 1) !== scopedOrgId ||
-          Number(dupRow.organizationId ?? 1) !== scopedOrgId)
-      ) {
-        return { success: false, status: 403, error: 'Forbidden: cross-organization lead merge denied' };
-      }
-
-      const mergeUpdates = buildStrictPrimaryMergeUpdates(primaryRow, dupRow);
-      const groupKey = `manual-pair-${primaryId}-${duplicateId}`;
-
-      const groupBackup: any = {
-        groupKey,
-        primaryBefore: primaryRow,
-        duplicatesBefore: [dupRow],
-        reassignedChildren: [],
-        leadDetailsBackup: {
-          primaryBefore: null,
-          deletedDuplicates: [],
-          reassignedId: null,
-        },
-      };
-
-      const [primaryDetails] = await tx
-        .select()
-        .from(schema.leadDetails)
-        .where(eq(schema.leadDetails.leadId, primaryId))
-        .limit(1);
-      groupBackup.leadDetailsBackup.primaryBefore = primaryDetails || null;
-
-      const [dupDetails] = await tx
-        .select()
-        .from(schema.leadDetails)
-        .where(eq(schema.leadDetails.leadId, duplicateId))
-        .limit(1);
-
-      if (dupDetails) {
-        if (!groupBackup.leadDetailsBackup.primaryBefore) {
-          await tx
-            .update(schema.leadDetails)
-            .set({ leadId: primaryId, updatedAt: new Date() })
-            .where(eq(schema.leadDetails.id, dupDetails.id));
-          groupBackup.leadDetailsBackup.reassignedId = {
-            id: dupDetails.id,
-            originalLeadId: duplicateId,
-          };
-          groupBackup.leadDetailsBackup.primaryBefore = dupDetails;
-        } else {
-          groupBackup.leadDetailsBackup.deletedDuplicates.push(dupDetails);
-          const curPrimary = groupBackup.leadDetailsBackup.primaryBefore;
-          const detailPatch: any = {};
-          if (!isMeaningfulValue(curPrimary?.description) && isMeaningfulValue(dupDetails.description)) {
-            detailPatch.description = dupDetails.description;
-          }
-          if (!isMeaningfulValue(curPrimary?.businessHours) && isMeaningfulValue(dupDetails.businessHours)) {
-            detailPatch.businessHours = dupDetails.businessHours;
-          }
-          if (!curPrimary?.yearEstablished && dupDetails.yearEstablished) {
-            detailPatch.yearEstablished = dupDetails.yearEstablished;
-          }
-          if (!isMeaningfulValue(curPrimary?.employeeSize) && isMeaningfulValue(dupDetails.employeeSize)) {
-            detailPatch.employeeSize = dupDetails.employeeSize;
-          }
-          if (!isMeaningfulValue(curPrimary?.serviceArea) && isMeaningfulValue(dupDetails.serviceArea)) {
-            detailPatch.serviceArea = dupDetails.serviceArea;
-          }
-          if (isMeaningfulValue(dupDetails.notes)) {
-            if (!isMeaningfulValue(curPrimary?.notes)) {
-              detailPatch.notes = dupDetails.notes;
-            } else if (!String(curPrimary.notes).includes(String(dupDetails.notes))) {
-              detailPatch.notes = `${curPrimary.notes}\n---\n${dupDetails.notes}`;
-            }
-          }
-          if (Object.keys(detailPatch).length > 0 && curPrimary?.id) {
-            detailPatch.updatedAt = new Date();
-            await tx
-              .update(schema.leadDetails)
-              .set(detailPatch)
-              .where(eq(schema.leadDetails.id, curPrimary.id));
-          }
-          await tx.delete(schema.leadDetails).where(eq(schema.leadDetails.id, dupDetails.id));
-        }
-      }
-
-      for (const childDef of STANDARD_LEAD_CHILD_TABLES) {
-        const childRows = await tx
-          .select({ id: (childDef.table as any).id })
-          .from(childDef.table as any)
-          .where(eq((childDef.table as any).leadId, duplicateId));
-        const rowIds = childRows.map((r: any) => Number(r.id)).filter(Number.isFinite);
-        if (rowIds.length > 0) {
-          await tx
-            .update(childDef.table as any)
-            .set({ leadId: primaryId })
-            .where(inArray((childDef.table as any).id, rowIds));
-          groupBackup.reassignedChildren.push({
-            tableKey: childDef.key,
-            rowIds,
-            originalLeadId: duplicateId,
-          });
-        }
-      }
-
-      const now = new Date();
-      await tx
-        .update(schema.leads)
-        .set({
-          deletedAt: now,
-          archivedAt: now,
-          leadStatus: 'Archived',
-          normalizedPhone: null,
-          normalizedDomain: null,
-          updatedAt: now,
-        })
-        .where(eq(schema.leads.id, duplicateId));
-
-      const primaryUpdated = { ...primaryRow, ...mergeUpdates };
-      const primaryKeys = computeLeadDedupKeys(primaryUpdated);
-      await tx
-        .update(schema.leads)
-        .set({
-          ...mergeUpdates,
-          normalizedPhone: primaryKeys.normalizedPhone,
-          normalizedDomain: primaryKeys.normalizedDomain,
-          normalizedNameCity: primaryKeys.normalizedNameCity,
-          updatedAt: now,
-        })
-        .where(eq(schema.leads.id, primaryId));
-
-      const backupSnapshot = { groups: [groupBackup] };
-      await tx.execute(
-        sql`INSERT INTO "lead_dedup_backups" ("batch_id", "organization_id", "executed_by", "total_scanned", "groups_count", "removed_count", "snapshot")
-            VALUES (${batchId}, ${scopedOrgId ?? null}, ${executedBy}, 2, 1, 1, ${JSON.stringify(backupSnapshot)}::jsonb)`
-      );
-
-      await tx.insert(schema.auditLogs).values({
-        organizationId: Number(scopedOrgId ?? 1),
-        actorEmail: executedBy,
-        action: 'leads.dedup_pair_merged',
-        resourceType: 'lead',
-        resourceId: batchId,
-        previousDataReference: { primaryId, duplicateId },
-        newDataReference: { primaryId, archivedDuplicateId: duplicateId, executedBy },
-      });
-
-      return {
-        success: true,
-        batchId,
-        primaryId,
-        duplicateId,
-        removedCount: 1,
-      };
-    });
-  }
-
-  // In-memory manual pair merge
-  const primaryMem = inMemoryLeads.find((l) => Number(l.id) === primaryId && !l.deletedAt);
-  const dupMem = inMemoryLeads.find((l) => Number(l.id) === duplicateId && !l.deletedAt);
-  if (!primaryMem || !dupMem) {
-    return { success: false, status: 404, error: 'One or both leads not found or already archived' };
-  }
-  if (
-    scopedOrgId !== undefined &&
-    (Number(primaryMem.organizationId ?? 1) !== scopedOrgId ||
-      Number(dupMem.organizationId ?? 1) !== scopedOrgId)
-  ) {
-    return { success: false, status: 403, error: 'Forbidden: cross-organization lead merge denied' };
-  }
-
-  const primaryBefore = structuredCloneSafe(primaryMem);
-  const duplicatesBefore = [structuredCloneSafe(dupMem)];
-  const movedActivities: Array<{ id: number; originalLeadId: number }> = [];
-  const movedClients: Array<{ id: number; originalLeadId: number }> = [];
-  const movedAiContent: Array<{ id: number; originalLeadId: number }> = [];
-  const movedSmsReadStates: Array<{ id: number; originalLeadId: number }> = [];
-
-  const mergeUpdates = buildStrictPrimaryMergeUpdates(primaryMem, dupMem);
-  Object.assign(primaryMem, mergeUpdates, { updatedAt: new Date() });
-  const pKeys = computeLeadDedupKeys(primaryMem);
-  primaryMem.normalizedPhone = pKeys.normalizedPhone;
-  primaryMem.normalizedDomain = pKeys.normalizedDomain;
-  primaryMem.normalizedNameCity = pKeys.normalizedNameCity;
-
-  for (const arrKey of ['notes', 'calls', 'emails', 'sms', 'tasks', 'audits', 'scores', 'statusHistory']) {
-    if (!Array.isArray(primaryMem[arrKey])) primaryMem[arrKey] = [];
-    const seenIds = new Set(primaryMem[arrKey].map((item: any) => String(item.id ?? JSON.stringify(item))));
-    for (const item of dupMem[arrKey] || []) {
-      const itemKey = String(item.id ?? JSON.stringify(item));
-      if (!seenIds.has(itemKey)) {
-        seenIds.add(itemKey);
-        primaryMem[arrKey].push({ ...item, leadId: primaryMem.id });
-      }
-    }
-  }
-
-  for (const act of inMemoryActivities) {
-    if (act.leadId === dupMem.id) {
-      movedActivities.push({ id: act.id, originalLeadId: dupMem.id });
-      act.leadId = primaryMem.id;
-    }
-  }
-  for (const cli of inMemoryClients) {
-    if (cli.leadId === dupMem.id) {
-      movedClients.push({ id: cli.id, originalLeadId: dupMem.id });
-      cli.leadId = primaryMem.id;
-    }
-  }
-  for (const ai of inMemoryAiContent) {
-    if (ai.leadId === dupMem.id) {
-      movedAiContent.push({ id: ai.id, originalLeadId: dupMem.id });
-      ai.leadId = primaryMem.id;
-    }
-  }
-  for (const rs of inMemorySmsReadStates) {
-    if (rs.leadId === dupMem.id) {
-      movedSmsReadStates.push({ id: rs.id, originalLeadId: dupMem.id });
-      rs.leadId = primaryMem.id;
-    }
-  }
-
-  dupMem.deletedAt = new Date();
-  dupMem.archivedAt = new Date();
-  dupMem.leadStatus = 'Archived';
-  dupMem.normalizedPhone = null;
-  dupMem.normalizedDomain = null;
-  dupMem.updatedAt = new Date();
-
-  inMemoryDedupBackups.push({
-    id: inMemoryDedupBackups.length + 1,
-    batchId,
-    organizationId: scopedOrgId ?? null,
-    executedBy,
-    totalScanned: 2,
-    groupsCount: 1,
-    removedCount: 1,
-    snapshot: {
-      groups: [
-        {
-          groupKey: `manual-pair-${primaryId}-${duplicateId}`,
-          primaryBefore,
-          duplicatesBefore,
-          movedActivities,
-          movedClients,
-          movedAiContent,
-          movedSmsReadStates,
-        },
-      ],
-    },
-    restoredAt: null,
-    createdAt: new Date(),
-  });
-
-  return {
-    success: true,
-    batchId,
-    primaryId,
-    duplicateId,
-    removedCount: 1,
-  };
-}
-
-export async function dismissDbPossibleDuplicatePair(params: {
-  leadAId: number;
-  leadBId: number;
-  reason?: string;
-  dismissedBy?: string;
-  organizationId?: number | null;
-}) {
-  const leadAId = Number(params.leadAId);
-  const leadBId = Number(params.leadBId);
-  if (!Number.isFinite(leadAId) || !Number.isFinite(leadBId) || leadAId === leadBId) {
-    return { success: false, status: 400, error: 'Valid distinct leadAId and leadBId are required' };
-  }
-
-  const pairKey = canonicalPossiblePairKey(leadAId, leadBId);
-  const [minId, maxId] = leadAId < leadBId ? [leadAId, leadBId] : [leadBId, leadAId];
-  const reason = params.reason || 'Confirmed distinct businesses sharing identifier';
-  const dismissedBy = params.dismissedBy || 'Agency Administrator';
-  const orgId =
-    params.organizationId !== undefined && params.organizationId !== null
-      ? Number(params.organizationId)
-      : NaN;
-  if (!Number.isInteger(orgId) || orgId <= 0) {
-    return { success: false, status: 403, error: 'Forbidden: organisation scope is required to dismiss a duplicate pair' };
-  }
-
-  if (isDbConfigured && db) {
-    await ensureLeadDedupDismissalsTable();
-    await db.execute(
-      sql`INSERT INTO "lead_dedup_dismissals" ("pair_key", "organization_id", "lead_a_id", "lead_b_id", "reason", "dismissed_by")
-          VALUES (${pairKey}, ${orgId}, ${minId}, ${maxId}, ${reason}, ${dismissedBy})
-          ON CONFLICT ("pair_key") DO UPDATE SET "reason" = EXCLUDED."reason", "dismissed_by" = EXCLUDED."dismissed_by", "organization_id" = EXCLUDED."organization_id"`
-    );
-    await db.insert(schema.auditLogs).values({
-      organizationId: orgId,
-      action: 'leads.dedup_pair_dismissed',
-      resourceType: 'lead',
-      resourceId: pairKey,
-      newDataReference: { leadAId: minId, leadBId: maxId, reason, dismissedBy },
-    });
-    return { success: true, pairKey };
-  }
-
-  inMemoryDedupDismissals.set(pairKey, orgId);
-  return { success: true, pairKey };
-}
-
-function stripMapsKeysFromRawPayload(rawPayload: any) {
-  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
-    return rawPayload;
-  }
-  const cloned = { ...rawPayload };
-  delete cloned.google_maps_url;
-  delete cloned.googleMapsUrl;
-  delete cloned.gmbMapsUrl;
-  delete cloned.gmb_url;
-  delete cloned['Google Maps URL'];
-  delete cloned.google_place_id;
-  delete cloned.googlePlaceId;
-  delete cloned.place_id;
-  delete cloned.placeId;
-  return cloned;
-}
-
-export async function unlinkDbMismatchedMapsUrl(params: {
-  leadId: number;
-  executedBy?: string;
-  organizationId?: number | null;
-}) {
-  const leadId = Number(params.leadId);
-  const executedBy = params.executedBy || 'Agency Administrator';
-  const scopedOrgId =
-    params.organizationId !== undefined && params.organizationId !== null
-      ? Number(params.organizationId)
-      : undefined;
-  if (!Number.isFinite(leadId)) {
-    return { success: false, status: 400, error: 'Valid numeric leadId is required' };
-  }
-
-  if (isDbConfigured && db) {
-    await ensureLeadsYelpUrlColumn();
-    const [row] = await db
-      .select()
-      .from(schema.leads)
-      .where(eq(schema.leads.id, leadId))
-      .limit(1);
-
-    if (!row || row.deletedAt) {
-      return { success: false, status: 404, error: 'Lead not found or archived' };
-    }
-    if (scopedOrgId !== undefined && Number(row.organizationId ?? 1) !== scopedOrgId) {
-      return { success: false, status: 403, error: 'Forbidden: cross-organization access denied' };
-    }
-
-    const previousGoogleMapsUrl = row.googleMapsUrl || '';
-    const cleanedPayload = stripMapsKeysFromRawPayload(row.rawPayload);
-
-    await db
-      .update(schema.leads)
-      .set({
-        googleMapsUrl: '',
-        googlePlaceId: null,
-        rawPayload: cleanedPayload,
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.leads.id, leadId));
-
-    await db.insert(schema.auditLogs).values({
-      organizationId: Number(row.organizationId ?? 1),
-      action: 'leads.unlink_mismatched_maps_url',
-      resourceType: 'lead',
-      resourceId: String(leadId),
-      previousDataReference: { googleMapsUrl: previousGoogleMapsUrl, googlePlaceId: row.googlePlaceId },
-      newDataReference: { googleMapsUrl: '', googlePlaceId: null, executedBy },
-    });
-
-    return { success: true, leadId, previousGoogleMapsUrl };
-  }
-
-  const lead = inMemoryLeads.find((l) => Number(l.id) === leadId && !l.deletedAt);
-  if (!lead) {
-    return { success: false, status: 404, error: 'Lead not found or archived' };
-  }
-  if (scopedOrgId !== undefined && Number(lead.organizationId ?? 1) !== scopedOrgId) {
-    return { success: false, status: 403, error: 'Forbidden: cross-organization access denied' };
-  }
-
-  const previousGoogleMapsUrl = lead.googleMapsUrl || '';
-  lead.googleMapsUrl = '';
-  lead.googlePlaceId = null;
-  if (lead.rawPayload) {
-    lead.rawPayload = stripMapsKeysFromRawPayload(lead.rawPayload);
-  }
-  lead.updatedAt = new Date();
-
-  return { success: true, leadId, previousGoogleMapsUrl };
-}
-
-// ==========================================
-// 11. NO-REPLY SMS AUTO-ARCHIVE AUTOMATION
-// ==========================================
-export interface NoReplySmsArchiveSettings {
-  enabled: boolean;
-  afterDays: number;
-  lastAutoRunAt: string | null;
-  lastAutoArchivedCount: number;
-}
-
-export interface NoReplySmsArchiveCandidate {
-  id: number;
-  leadId: string;
-  businessName: string;
-  phone: string;
-  leadStatus: string;
-  firstOutboundAt: string;
-  daysSinceFirstOutbound: number;
-}
-
-export interface NoReplySmsArchiveResult {
-  success: boolean;
-  dryRun: boolean;
-  minAgeDays: number;
-  archivedCount: number;
-  eligibleCount: number;
-  archivedIds: string[];
-  candidates: NoReplySmsArchiveCandidate[];
-  ranAt: string;
-}
-
-export interface NoReplySmsArchiveSummary {
-  settings: NoReplySmsArchiveSettings;
-  allNoReplyCount: number;
-  autoEligibleCount: number;
-  allCandidates: NoReplySmsArchiveCandidate[];
-  autoEligibleCandidates: NoReplySmsArchiveCandidate[];
-}
-
-const NO_REPLY_ARCHIVE_SETTING_KEY = 'sms_auto_archive_no_reply';
-const AUTO_ARCHIVE_SWEEP_COOLDOWN_MS = 10 * 60 * 1000;
-
-function isEarlyOutreachStageForNoReplyArchive(rawStatus: unknown): boolean {
-  const normalized = String(rawStatus || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[-_\s]+/g, ' ');
-  return (
-    normalized === '' ||
-    normalized === 'new' ||
-    normalized === 'new lead' ||
-    normalized === 'new leads' ||
-    normalized === 'contacted'
-  );
-}
-
-function clampNoReplyArchiveDays(value: unknown, fallback = 3): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(90, Math.floor(n)));
-}
-
-export async function getDbNoReplySmsArchiveSettings(): Promise<NoReplySmsArchiveSettings> {
-  if (isDbConfigured && db) {
-    try {
-      const rows = await db
-        .select({ settingValue: schema.organizationSettings.settingValue })
-        .from(schema.organizationSettings)
-        .where(eq(schema.organizationSettings.settingKey, NO_REPLY_ARCHIVE_SETTING_KEY))
-        .limit(1);
-      if (rows[0]?.settingValue) {
-        const parsed = JSON.parse(rows[0].settingValue);
-        const normalized: NoReplySmsArchiveSettings = {
-          enabled: typeof parsed?.enabled === 'boolean' ? parsed.enabled : true,
-          afterDays: Math.max(1, clampNoReplyArchiveDays(parsed?.afterDays, 3)),
-          lastAutoRunAt: typeof parsed?.lastAutoRunAt === 'string' ? parsed.lastAutoRunAt : null,
-          lastAutoArchivedCount: Number.isFinite(Number(parsed?.lastAutoArchivedCount))
-            ? Number(parsed.lastAutoArchivedCount)
-            : 0,
-        };
-        inMemoryAutoArchiveSettings = normalized;
-        return { ...normalized };
-      }
-    } catch (err: any) {
-      console.warn('[Auto-Archive SMS] getDbNoReplySmsArchiveSettings warning:', err?.message);
-    }
-  }
-  return { ...inMemoryAutoArchiveSettings };
-}
-
-export async function updateDbNoReplySmsArchiveSettings(updates: {
-  enabled?: boolean;
-  afterDays?: number;
-  lastAutoRunAt?: string | null;
-  lastAutoArchivedCount?: number;
-  updatedBy?: string;
-}): Promise<NoReplySmsArchiveSettings> {
-  const current = await getDbNoReplySmsArchiveSettings();
-  const next: NoReplySmsArchiveSettings = {
-    enabled: typeof updates.enabled === 'boolean' ? updates.enabled : current.enabled,
-    afterDays:
-      updates.afterDays !== undefined
-        ? Math.max(1, clampNoReplyArchiveDays(updates.afterDays, current.afterDays))
-        : current.afterDays,
-    lastAutoRunAt:
-      updates.lastAutoRunAt !== undefined ? updates.lastAutoRunAt : current.lastAutoRunAt,
-    lastAutoArchivedCount:
-      updates.lastAutoArchivedCount !== undefined
-        ? Math.max(0, Math.floor(Number(updates.lastAutoArchivedCount) || 0))
-        : current.lastAutoArchivedCount,
-  };
-
-  inMemoryAutoArchiveSettings = next;
-
-  if (isDbConfigured && db) {
-    try {
-      const existing = await db
-        .select({ id: schema.organizationSettings.id })
-        .from(schema.organizationSettings)
-        .where(eq(schema.organizationSettings.settingKey, NO_REPLY_ARCHIVE_SETTING_KEY))
-        .limit(1);
-      const serialized = JSON.stringify(next);
-      const updatedBy = updates.updatedBy || 'System';
-      if (existing[0]?.id) {
-        await db
-          .update(schema.organizationSettings)
-          .set({
-            settingValue: serialized,
-            updatedBy,
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.organizationSettings.id, existing[0].id));
-      } else {
-        await db.insert(schema.organizationSettings).values({
-          organizationId: null,
-          settingKey: NO_REPLY_ARCHIVE_SETTING_KEY,
-          settingValue: serialized,
-          updatedBy,
-          updatedAt: new Date(),
-        });
-      }
-    } catch (err: any) {
-      console.warn('[Auto-Archive SMS] updateDbNoReplySmsArchiveSettings warning:', err?.message);
-    }
-  }
-
-  return { ...next };
-}
-
-function collectInMemoryNoReplyCandidates(params: {
-  cutoffMs: number;
-  nowMs: number;
-  restrictedUserId?: number;
-  organizationId?: number;
-}): NoReplySmsArchiveCandidate[] {
-  const { cutoffMs, nowMs, restrictedUserId, organizationId } = params;
-  const candidates: NoReplySmsArchiveCandidate[] = [];
-
-  for (const mem of inMemoryLeads) {
-    if (!mem || mem.deletedAt) continue;
-    if (organizationId !== undefined && Number(mem.organizationId ?? 1) !== organizationId) {
-      continue;
-    }
-    if (restrictedUserId !== undefined && Number(mem.assignedUserId) !== restrictedUserId) {
-      continue;
-    }
-    if (!isEarlyOutreachStageForNoReplyArchive(mem.leadStatus)) {
-      continue;
-    }
-
-    const leadLast10 = getPhoneLast10(mem.phoneE164 || mem.phone);
-    const matchedSms: any[] = [...(Array.isArray(mem.sms) ? mem.sms : [])];
-    for (const orphan of inMemoryOrphanSms) {
-      if (orphan?.leadId && Number(orphan.leadId) === Number(mem.id)) {
-        matchedSms.push(orphan);
-        continue;
-      }
-      if (leadLast10) {
-        const oLast10 = getPhoneLast10(orphan?.phone);
-        if (oLast10 && oLast10 === leadLast10) {
-          matchedSms.push(orphan);
-        }
-      }
-    }
-
-    let firstOutboundMs: number | null = null;
-    const inboundTimestampsMs: number[] = [];
-
-    for (const m of matchedSms) {
-      const dir = String(m?.direction || 'outbound').trim().toLowerCase();
-      const ts = parseDateSafe(m?.sentAt || m?.createdAt)?.getTime() ?? null;
-      if (dir === 'inbound') {
-        if (ts !== null) inboundTimestampsMs.push(ts);
-        continue;
-      }
-      if (!isFailedSmsStatus(m?.status) && ts !== null) {
-        if (firstOutboundMs === null || ts < firstOutboundMs) {
-          firstOutboundMs = ts;
-        }
-      }
-    }
-
-    if (firstOutboundMs === null) {
-      for (const act of inMemoryActivities) {
-        if (
-          act &&
-          Number(act.leadId) === Number(mem.id) &&
-          (act.activityType === 'sms_sent' || act.activityType === 'sms_delivered') &&
-          !isFailedSmsStatus(act.metadata?.status)
-        ) {
-          const ts = parseDateSafe(act.createdAt)?.getTime() ?? null;
-          if (ts !== null && (firstOutboundMs === null || ts < firstOutboundMs)) {
-            firstOutboundMs = ts;
-          }
-        }
-      }
-    }
-
-    if (firstOutboundMs === null) continue;
-    if (firstOutboundMs > cutoffMs) continue;
-
-    const hasInboundReplyAfterFirstOutbound = inboundTimestampsMs.some(
-      (inTs) => inTs >= firstOutboundMs!
-    );
-    if (hasInboundReplyAfterFirstOutbound) continue;
-
-    const ageDays = Math.max(0, Math.floor((nowMs - firstOutboundMs) / 86400000));
-    candidates.push({
-      id: Number(mem.id),
-      leadId: String(mem.leadId || mem.id),
-      businessName: String(mem.businessName || mem.leadId || 'Prospect'),
-      phone: String(mem.phoneE164 || mem.phone || ''),
-      leadStatus: String(mem.leadStatus || 'New Lead'),
-      firstOutboundAt: new Date(firstOutboundMs).toISOString(),
-      daysSinceFirstOutbound: ageDays,
-    });
-  }
-
-  candidates.sort(
-    (a, b) => new Date(a.firstOutboundAt).getTime() - new Date(b.firstOutboundAt).getTime()
-  );
-  return candidates;
-}
-
-export async function archiveNoReplySmsLeads(params: {
-  minAgeDays?: number;
-  dbUser?: { id: number; role: string; status?: string; displayName?: string; organizationId?: number | null } | null;
-  dryRun?: boolean;
-  changedBy?: string;
-  changeSource?: 'Automation' | 'User';
-  reason?: string;
-  limit?: number;
-} = {}): Promise<NoReplySmsArchiveResult> {
-  const minAgeDays = clampNoReplyArchiveDays(params.minAgeDays ?? 3, 3);
-  const dryRun = Boolean(params.dryRun);
-  const now = new Date();
-  const nowMs = now.getTime();
-  const cutoffDate = minAgeDays > 0 ? new Date(nowMs - minAgeDays * 86400000) : now;
-  const scopedOrgId =
-    params.dbUser?.organizationId !== undefined && params.dbUser?.organizationId !== null
-      ? Number(params.dbUser.organizationId)
-      : undefined;
-  const restrictedUserId =
-    params.dbUser && isRestrictedSalesRole(params.dbUser.role)
-      ? Number(params.dbUser.id)
-      : undefined;
-  const changedBy =
-    params.changedBy ||
-    params.dbUser?.displayName ||
-    (params.changeSource === 'User' ? 'Agency User' : 'CRM Automation');
-  const changeSource = params.changeSource || (params.dbUser ? 'User' : 'Automation');
-  const reason =
-    params.reason ||
-    (minAgeDays > 0
-      ? `Auto-archived: no SMS reply received ${minAgeDays}+ days after 1st outbound SMS`
-      : 'Archived: no SMS reply received after 1st outbound SMS');
-  const previewLimit = Math.min(Math.max(Number(params.limit || 200), 1), 1000);
-
-  if (isDbConfigured && db) {
-    const orgPredicate =
-      scopedOrgId !== undefined
-        ? sql`AND COALESCE(l.organization_id, 1) = ${scopedOrgId}`
-        : sql``;
-    const scopePredicate =
-      restrictedUserId !== undefined
-        ? sql`AND l.assigned_user_id = ${restrictedUserId}`
-        : sql``;
-
-    const findCandidatesQuery = (txOrDb: any) =>
-      txOrDb.execute(sql`
-        WITH active_outreach_leads AS (
-          SELECT
-            l.id,
-            l.lead_id,
-            l.business_name,
-            COALESCE(l.phone_e164, l.phone, '') AS phone,
-            COALESCE(l.phone, '') AS raw_phone,
-            COALESCE(l.phone_e164, '') AS phone_e164,
-            COALESCE(l.lead_status, 'New Lead') AS lead_status,
-            l.organization_id
-          FROM leads l
-          WHERE l.deleted_at IS NULL
-            AND (
-              l.lead_status IS NULL
-              OR LOWER(REGEXP_REPLACE(TRIM(l.lead_status), '[-_\\s]+', ' ', 'g')) IN ('', 'new', 'new lead', 'new leads', 'contacted')
-            )
-            ${orgPredicate}
-            ${scopePredicate}
-        ),
-        lead_sms_matches AS (
-          SELECT
-            l.id AS lead_pk,
-            LOWER(COALESCE(m.direction, 'outbound')) AS dir,
-            UPPER(COALESCE(m.status, 'SENT')) AS st,
-            COALESCE(m.sent_at, m.created_at, NOW()) AS msg_ts
-          FROM active_outreach_leads l
-          JOIN sms_messages m
-            ON m.lead_id = l.id
-            OR (
-              length(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g')) >= 10
-              AND (
-                right(regexp_replace(coalesce(l.raw_phone, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
-                OR right(regexp_replace(coalesce(l.phone_e164, ''), '[^0-9]', '', 'g'), 10) = right(regexp_replace(coalesce(m.phone, ''), '[^0-9]', '', 'g'), 10)
-              )
-            )
-        ),
-        lead_outbound_from_sms AS (
-          SELECT
-            lead_pk,
-            MIN(msg_ts) AS first_outbound_at
-          FROM lead_sms_matches
-          WHERE dir IN ('outbound', '')
-            AND st NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
-          GROUP BY lead_pk
-        ),
-        lead_outbound_from_act AS (
-          SELECT
-            a.lead_id AS lead_pk,
-            MIN(COALESCE(a.created_at, NOW())) AS first_act_at
-          FROM activities a
-          JOIN active_outreach_leads l ON l.id = a.lead_id
-          WHERE a.activity_type IN ('sms_sent', 'sms_delivered')
-            AND UPPER(COALESCE(a.metadata->>'status', '')) NOT IN ('FAILED','TIMEOUT','ERROR','UNDELIVERED','DELIVERY_FAILED','SENDING_FAILED','REJECTED','CANCELLED','BLOCKED')
-          GROUP BY a.lead_id
-        ),
-        lead_first_outbound AS (
-          SELECT
-            l.id AS lead_pk,
-            l.lead_id,
-            l.business_name,
-            l.phone,
-            l.lead_status,
-            l.organization_id,
-            COALESCE(s.first_outbound_at, act.first_act_at) AS first_outbound_at
-          FROM active_outreach_leads l
-          LEFT JOIN lead_outbound_from_sms s ON s.lead_pk = l.id
-          LEFT JOIN lead_outbound_from_act act ON act.lead_pk = l.id
-          WHERE COALESCE(s.first_outbound_at, act.first_act_at) IS NOT NULL
-        )
-        SELECT
-          o.lead_pk AS "id",
-          o.lead_id AS "leadId",
-          o.business_name AS "businessName",
-          o.phone AS "phone",
-          o.lead_status AS "leadStatus",
-          o.organization_id AS "organizationId",
-          o.first_outbound_at AS "firstOutboundAt"
-        FROM lead_first_outbound o
-        WHERE NOT EXISTS (
-          SELECT 1
-          FROM lead_sms_matches m
-          WHERE m.lead_pk = o.lead_pk
-            AND m.dir = 'inbound'
-            AND m.msg_ts >= o.first_outbound_at
-        )
-        AND o.first_outbound_at <= ${cutoffDate}
-        ORDER BY o.first_outbound_at ASC
-      `);
-
-    if (dryRun) {
-      const res: any = await findCandidatesQuery(db);
-      const rows: any[] = res?.rows || [];
-      const candidates: NoReplySmsArchiveCandidate[] = rows.slice(0, previewLimit).map((r) => {
-        const firstMs = parseDateSafe(r.firstOutboundAt)?.getTime() || nowMs;
-        return {
-          id: Number(r.id),
-          leadId: String(r.leadId || r.id),
-          businessName: String(r.businessName || r.leadId || 'Prospect'),
-          phone: String(r.phone || ''),
-          leadStatus: String(r.leadStatus || 'New Lead'),
-          firstOutboundAt: new Date(firstMs).toISOString(),
-          daysSinceFirstOutbound: Math.max(0, Math.floor((nowMs - firstMs) / 86400000)),
-        };
-      });
-      return {
-        success: true,
-        dryRun: true,
-        minAgeDays,
-        archivedCount: 0,
-        eligibleCount: rows.length,
-        archivedIds: [],
-        candidates,
-        ranAt: now.toISOString(),
-      };
-    }
-
-    const txResult = await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(9042188)`);
-      const res: any = await findCandidatesQuery(tx);
-      const rows: any[] = res?.rows || [];
-      if (rows.length === 0) {
-        return { archivedRows: [] as any[], candidates: [] as NoReplySmsArchiveCandidate[] };
-      }
-
-      const targetIds = rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
-      const archivedIso = now.toISOString();
-
-      await tx.execute(sql`
-        UPDATE leads
-        SET
-          lead_status = 'Archived',
-          archived_at = COALESCE(archived_at, ${now}),
-          updated_at = ${now},
-          raw_payload = COALESCE(raw_payload, '{}'::jsonb) || jsonb_build_object(
-            'pipeline_stage', 'Archived',
-            'archived_at', ${archivedIso}::text,
-            'archive_reason', ${reason}::text
-          )
-        WHERE id IN (${sql.join(targetIds.map((id) => sql`${id}`), sql`, `)})
-          AND deleted_at IS NULL
-      `);
-
-      const historyValues: Array<{
-        organizationId: number;
-        leadId: number;
-        previousStatus: string;
-        newStatus: string;
-        changedBy: string;
-        changeSource: string;
-        reason: string;
-        createdAt: Date;
-      }> = [];
-      const activityValues: Array<{
-        organizationId: number;
-        userId: number | null;
-        leadId: number;
-        activityType: string;
-        title: string;
-        description: string;
-        metadata: Record<string, any>;
-        createdAt: Date;
-      }> = [];
-
-      const candidates: NoReplySmsArchiveCandidate[] = [];
-      for (const r of rows) {
-        const numericId = Number(r.id);
-        const publicLeadId = String(r.leadId || r.id);
-        const prevStatus = String(r.leadStatus || 'New Lead');
-        const firstDate = parseDateSafe(r.firstOutboundAt) || now;
-        const ageDays = Math.max(0, Math.floor((nowMs - firstDate.getTime()) / 86400000));
-        const rowOrgId =
-          Number.isInteger(Number(r.organizationId)) && Number(r.organizationId) > 0
-            ? Number(r.organizationId)
-            : Number.isInteger(Number(params.dbUser?.organizationId)) &&
-              Number(params.dbUser?.organizationId) > 0
-            ? Number(params.dbUser?.organizationId)
-            : 1;
-
-        historyValues.push({
-          organizationId: rowOrgId,
-          leadId: numericId,
-          previousStatus: prevStatus,
-          newStatus: 'Archived',
-          changedBy,
-          changeSource,
-          reason,
-          createdAt: now,
-        });
-
-        activityValues.push({
-          organizationId: rowOrgId,
-          userId: params.dbUser?.id ? Number(params.dbUser.id) : null,
-          leadId: numericId,
-          activityType: 'stage_changed',
-          title: `Archived (No SMS Reply): ${r.businessName || publicLeadId}`,
-          description: reason,
-          metadata: {
-            leadId: publicLeadId,
-            from: prevStatus,
-            to: 'Archived',
-            automation: 'no_reply_sms_archive',
-            firstOutboundAt: firstDate.toISOString(),
-            daysSinceFirstOutbound: ageDays,
-            minAgeDays,
-          },
-          createdAt: now,
-        });
-
-        if (candidates.length < previewLimit) {
-          candidates.push({
-            id: numericId,
-            leadId: publicLeadId,
-            businessName: String(r.businessName || publicLeadId),
-            phone: String(r.phone || ''),
-            leadStatus: prevStatus,
-            firstOutboundAt: firstDate.toISOString(),
-            daysSinceFirstOutbound: ageDays,
-          });
-        }
-      }
-
-      if (historyValues.length > 0) {
-        await tx.insert(schema.leadStatusHistory).values(historyValues);
-      }
-      if (activityValues.length > 0) {
-        await tx.insert(schema.activities).values(activityValues);
-      }
-
-      return { archivedRows: rows, candidates };
-    });
-
-    const archivedDbIds = new Set(txResult.archivedRows.map((r: any) => Number(r.id)));
-    const archivedLeadIds = txResult.archivedRows.map((r: any) =>
-      String(r.leadId || r.id)
-    );
-    const archivedLeadIdSet = new Set(archivedLeadIds);
-
-    for (const memLead of inMemoryLeads) {
-      if (
-        (memLead.id !== undefined && archivedDbIds.has(Number(memLead.id))) ||
-        (memLead.leadId && archivedLeadIdSet.has(String(memLead.leadId)))
-      ) {
-        memLead.leadStatus = 'Archived';
-        memLead.archivedAt = memLead.archivedAt || now;
-        memLead.updatedAt = now;
-        memLead.rawPayload = {
-          ...(memLead.rawPayload || {}),
-          pipeline_stage: 'Archived',
-          archived_at: now.toISOString(),
-          archive_reason: reason,
-        };
-      }
-    }
-
-    return {
-      success: true,
-      dryRun: false,
-      minAgeDays,
-      archivedCount: archivedLeadIds.length,
-      eligibleCount: archivedLeadIds.length,
-      archivedIds: archivedLeadIds,
-      candidates: txResult.candidates,
-      ranAt: now.toISOString(),
-    };
-  }
-
-  // In-memory branch
-  return await withInMemoryLeadWriteLock(async () => {
-    const candidates = collectInMemoryNoReplyCandidates({
-      cutoffMs: cutoffDate.getTime(),
-      nowMs,
-      restrictedUserId,
-      organizationId: scopedOrgId,
-    });
-
-    if (dryRun || candidates.length === 0) {
-      return {
-        success: true,
-        dryRun,
-        minAgeDays,
-        archivedCount: 0,
-        eligibleCount: candidates.length,
-        archivedIds: [],
-        candidates: candidates.slice(0, previewLimit),
-        ranAt: now.toISOString(),
-      };
-    }
-
-    const archivedIds: string[] = [];
-    for (const c of candidates) {
-      const memLead = inMemoryLeads.find(
-        (l) => !l.deletedAt && (Number(l.id) === c.id || String(l.leadId) === c.leadId)
-      );
-      if (!memLead) continue;
-      const prevStatus = String(memLead.leadStatus || 'New Lead');
-      memLead.leadStatus = 'Archived';
-      memLead.archivedAt = memLead.archivedAt || now;
-      memLead.updatedAt = now;
-      memLead.rawPayload = {
-        ...(memLead.rawPayload || {}),
-        pipeline_stage: 'Archived',
-        archived_at: now.toISOString(),
-        archive_reason: reason,
-      };
-      memLead.statusHistory = memLead.statusHistory || [];
-      memLead.statusHistory.unshift({
-        id: Date.now() + memLead.statusHistory.length,
-        leadId: memLead.id,
-        previousStatus: prevStatus,
-        newStatus: 'Archived',
-        changedBy,
-        changeSource,
-        reason,
-        createdAt: now,
-      });
-      inMemoryActivities.unshift({
-        id: inMemoryActivities.length + 1,
-        userId: params.dbUser?.id || null,
-        leadId: memLead.id,
-        activityType: 'stage_changed',
-        title: `Archived (No SMS Reply): ${memLead.businessName || c.leadId}`,
-        description: reason,
-        metadata: {
-          leadId: c.leadId,
-          from: prevStatus,
-          to: 'Archived',
-          automation: 'no_reply_sms_archive',
-          firstOutboundAt: c.firstOutboundAt,
-          daysSinceFirstOutbound: c.daysSinceFirstOutbound,
-          minAgeDays,
-        },
-        createdAt: now,
-      });
-      archivedIds.push(c.leadId);
-    }
-
-    return {
-      success: true,
-      dryRun: false,
-      minAgeDays,
-      archivedCount: archivedIds.length,
-      eligibleCount: candidates.length,
-      archivedIds,
-      candidates: candidates.slice(0, previewLimit),
-      ranAt: now.toISOString(),
-    };
-  });
-}
-
-export async function getNoReplySmsArchiveSummary(
-  dbUser?: { id: number; role: string; status?: string; displayName?: string; organizationId?: number | null } | null
-): Promise<NoReplySmsArchiveSummary> {
-  const settings = await getDbNoReplySmsArchiveSettings();
-  const [allPreview, autoPreview] = await Promise.all([
-    archiveNoReplySmsLeads({ minAgeDays: 0, dryRun: true, dbUser, limit: 50 }),
-    archiveNoReplySmsLeads({ minAgeDays: settings.afterDays, dryRun: true, dbUser, limit: 50 }),
-  ]);
-
-  return {
-    settings,
-    allNoReplyCount: allPreview.eligibleCount,
-    autoEligibleCount: autoPreview.eligibleCount,
-    allCandidates: allPreview.candidates,
-    autoEligibleCandidates: autoPreview.candidates,
-  };
-}
-
-export async function runAutoArchiveNoReplySmsIfDue(
-  options: { force?: boolean } = {}
-): Promise<NoReplySmsArchiveResult | null> {
-  if (autoArchiveSweepPromise) {
-    return await autoArchiveSweepPromise;
-  }
-
-  const nowMs = Date.now();
-  if (!options.force && nowMs - lastAutoArchiveSweepAt < AUTO_ARCHIVE_SWEEP_COOLDOWN_MS) {
-    return null;
-  }
-
-  // Cross-org system sweep: service RLS context regardless of caller.
-  autoArchiveSweepPromise = runWithServiceContext(async () => {
-    try {
-      const settings = await getDbNoReplySmsArchiveSettings();
-      lastAutoArchiveSweepAt = Date.now();
-      if (!settings.enabled) {
-        return null;
-      }
-      const result = await archiveNoReplySmsLeads({
-        minAgeDays: settings.afterDays,
-        dryRun: false,
-        changedBy: 'CRM Automation',
-        changeSource: 'Automation',
-        reason: `Auto-archived: no SMS reply received ${settings.afterDays}+ days after 1st outbound SMS`,
-      });
-      await updateDbNoReplySmsArchiveSettings({
-        lastAutoRunAt: result.ranAt,
-        lastAutoArchivedCount: result.archivedCount,
-        updatedBy: 'CRM Automation',
-      });
-      return result;
-    } catch (err: any) {
-      console.warn('[Auto-Archive SMS] Scheduled sweep warning:', err?.message);
-      return null;
-    } finally {
-      autoArchiveSweepPromise = null;
-    }
-  });
-
-  return await autoArchiveSweepPromise;
-}
-
-
-

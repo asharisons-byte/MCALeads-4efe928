@@ -182,6 +182,23 @@ const ROUTE_LIMITS: RouteLimit[] = [
         p.startsWith('/api/support/')),
   },
   {
+    // Sprint 7 batch B: MFA verify / SSO start brute-force damper
+    // (route-level limiters also apply; this is defence in depth).
+    name: 'security-mfa-sso',
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    test: (m, p) =>
+      m === 'POST' &&
+      (p.startsWith('/api/security/mfa/') || p.startsWith('/api/security/sso/')),
+  },
+  {
+    name: 'security-compliance-mutations',
+    windowMs: 60 * 1000,
+    max: 120,
+    test: (m, p) =>
+      m !== 'GET' && (p.startsWith('/api/security/') || p.startsWith('/api/compliance/')),
+  },
+  {
     name: 'import',
     windowMs: 10 * 60 * 1000,
     max: 30,

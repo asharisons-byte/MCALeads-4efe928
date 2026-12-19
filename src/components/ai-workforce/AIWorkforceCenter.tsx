@@ -418,7 +418,7 @@ export const AIWorkforceCenter: React.FC<AIWorkforceCenterProps> = ({
                 <h3 className="font-bold text-white text-base">Run Task: {quickLaunchAgent.name}</h3>
                 <p className="text-xs text-slate-400">{quickLaunchAgent.role}</p>
               </div>
-              <button onClick={() => setQuickLaunchAgent(null)} className="p-1 text-slate-400 hover:text-white">
+              <button onClick={() => setQuickLaunchAgent(null)} className="p-1 text-slate-400 hover:text-white" aria-label="Close">
                 ✕
               </button>
             </div>
@@ -432,7 +432,7 @@ export const AIWorkforceCenter: React.FC<AIWorkforceCenterProps> = ({
                   value={quickLaunchLeadId}
                   onChange={(e) => setQuickLaunchLeadId(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500"
-                >
+                 aria-label="Quick launch lead id">
                   {leads.map((l) => (
                     <option key={l.lead_id} value={l.lead_id}>
                       {l.business_name} ({l.niche || 'Contractor'} - {l.city || 'OR'})

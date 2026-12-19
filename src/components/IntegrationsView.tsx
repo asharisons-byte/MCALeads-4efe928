@@ -541,7 +541,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simPhone}
                     onChange={(e) => setSimPhone(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white font-mono"
-                  />
+                   aria-label="Sim phone"/>
                 </div>
 
                 <div>
@@ -551,7 +551,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simSmsText}
                     onChange={(e) => setSimSmsText(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white text-xs"
-                  />
+                   aria-label="Sim sms text"/>
                 </div>
 
                 <button
@@ -591,7 +591,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simCallOutcome}
                     onChange={(e) => setSimCallOutcome(e.target.value as any)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white text-xs"
-                  >
+                   aria-label="Sim call outcome">
                     <option value="call.transcription.saved">call.transcription.saved (AI Summary)</option>
                     <option value="call.answered">call.answered (In-Progress)</option>
                     <option value="call.hangup">call.hangup (Completed)</option>
@@ -605,7 +605,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simCallTranscript}
                     onChange={(e) => setSimCallTranscript(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white text-xs"
-                  />
+                   aria-label="Sim call transcript"/>
                 </div>
 
                 <button
@@ -646,7 +646,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simWorkflowName}
                     onChange={(e) => setSimWorkflowName(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white text-xs"
-                  />
+                   aria-label="Sim workflow name"/>
                 </div>
 
                 <div>
@@ -656,7 +656,7 @@ export const IntegrationsView: React.FC = () => {
                     value={simLeadId}
                     onChange={(e) => setSimLeadId(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-white font-mono"
-                  />
+                   aria-label="Sim lead id"/>
                 </div>
 
                 <button
@@ -704,7 +704,7 @@ export const IntegrationsView: React.FC = () => {
                   }}
                   placeholder="Search phone, event ID, lead..."
                   className="bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-56"
-                />
+                 aria-label="Search phone, event ID, lead"/>
               </div>
 
               <select
@@ -715,7 +715,7 @@ export const IntegrationsView: React.FC = () => {
                   void reloadWebhooks({ status: next });
                 }}
                 className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Webhook status filter">
                 <option value="ALL">All Statuses</option>
                 <option value="PROCESSED">PROCESSED</option>
                 <option value="UNMATCHED_LEAD">UNMATCHED_LEAD</option>
@@ -731,7 +731,7 @@ export const IntegrationsView: React.FC = () => {
                   void reloadWebhooks({ limit: next });
                 }}
                 className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Webhook limit">
                 <option value={100}>Last 100</option>
                 <option value={250}>Last 250</option>
                 <option value={500}>Last 500</option>

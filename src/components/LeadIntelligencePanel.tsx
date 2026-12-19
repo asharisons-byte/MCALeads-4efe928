@@ -275,7 +275,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.opportunity)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -304,7 +304,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.service_match)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -333,7 +333,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.revenue_potential)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -362,7 +362,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.contactability)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -400,7 +400,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.buying_intent)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -429,7 +429,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.data_confidence)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -458,7 +458,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.engagement)}
                   className="text-slate-500 hover:text-indigo-400 transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -487,7 +487,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={() => setSelectedExplanation(intelligence.score_explanations?.overall_priority)}
                   className="text-indigo-400 hover:text-white transition-colors"
                   title="Explain Score"
-                >
+                 aria-label="Explain Score">
                   <HelpCircle className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -815,28 +815,28 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onClick={onOpenCall}
                   className="p-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 transition-colors"
                   title="Call Prospect"
-                >
+                 aria-label="Call Prospect">
                   <PhoneCall className="w-4 h-4" />
                 </button>
                 <button
                   onClick={onOpenAICall}
                   className="p-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 transition-colors"
                   title="Sophia AI Call"
-                >
+                 aria-label="Sophia AI Call">
                   <Bot className="w-4 h-4" />
                 </button>
                 <button
                   onClick={onOpenEmail}
                   className="p-2 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 text-sky-400 transition-colors"
                   title="Send Email"
-                >
+                 aria-label="Send Email">
                   <Mail className="w-4 h-4" />
                 </button>
                 <button
                   onClick={onOpenSMS}
                   className="p-2 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 text-purple-400 transition-colors"
                   title="Send SMS"
-                >
+                 aria-label="Send SMS">
                   <MessageSquare className="w-4 h-4" />
                 </button>
               </div>
@@ -862,7 +862,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
               <button
                 onClick={() => setSelectedExplanation(null)}
                 className="text-slate-400 hover:text-white transition-colors"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>
@@ -960,7 +960,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                 type="button"
                 onClick={() => setShowOverrideModal(false)}
                 className="text-slate-400 hover:text-white transition-colors"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>
@@ -975,7 +975,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                     setOverrideValue((intelligence as any)[e.target.value] || 80);
                   }}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                >
+                 aria-label="Override score type">
                   <option value="overall_priority_score">Overall Priority Score</option>
                   <option value="opportunity_score">Opportunity Score</option>
                   <option value="service_match_score">Service Match Score</option>
@@ -998,7 +998,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                     value={overrideValue}
                     onChange={(e) => setOverrideValue(Number(e.target.value))}
                     className="flex-1 accent-indigo-500"
-                  />
+                   aria-label="Override value"/>
                   <input
                     type="number"
                     min="0"
@@ -1006,7 +1006,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                     value={overrideValue}
                     onChange={(e) => setOverrideValue(Number(e.target.value))}
                     className="w-16 bg-slate-950 border border-slate-700 rounded-xl px-2 py-1.5 text-center text-white text-xs font-bold"
-                  />
+                   aria-label="Override value"/>
                 </div>
               </div>
 
@@ -1021,7 +1021,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                   onChange={(e) => setOverrideReason(e.target.value)}
                   placeholder="e.g., Prospect confirmed direct budget allocation on owner call."
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                />
+                 aria-label="Override reason"/>
               </div>
 
               <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300">
@@ -1060,7 +1060,7 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
               <button
                 onClick={() => setShowHistoryModal(false)}
                 className="text-slate-400 hover:text-white transition-colors"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } from 'react';
+import { QueueStatusChip } from './a11y';
 import {
   Lead,
   SMSMessage,
@@ -532,7 +533,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   }
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6 animate-fadeIn">
+    <div className="p-3 sm:p-6 max-w-7xl mx-auto space-y-4 sm:space-y-6 animate-fadeIn">
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -554,7 +555,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           <button
             type="button"
             onClick={() => setIsExportModalOpen(true)}
-            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold shadow-md flex items-center gap-2 transition-all"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold shadow-md flex items-center gap-2 transition-all"
           >
             <Download className="w-4 h-4 text-sky-400" />
             <span>Export SMS</span>
@@ -563,7 +564,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
             <button
               id="new-sms-btn"
               onClick={() => handleOpenComposer(leads[0])}
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 text-white text-xs font-bold shadow-lg shadow-sky-600/20 flex items-center gap-2 transition-all"
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 text-white text-xs font-bold shadow-lg shadow-sky-600/20 flex items-center gap-2 transition-all"
             >
               <Plus className="w-4 h-4" />
               <span>Compose New SMS</span>
@@ -813,12 +814,14 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         <div className={`${activeThreadLead ? 'lg:col-span-7' : 'lg:col-span-12'} space-y-4`}>
           {/* Controls Bar */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto">
+            <div role="group" aria-label="Message filters" className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto">
               {(['ALL', 'OUTBOUND', 'INBOUND', 'UNLINKED', 'OPTED_OUT'] as const).map((tab) => (
                 <button
                   key={tab}
+                  type="button"
+                  aria-pressed={filterTab === tab}
                   onClick={() => setFilterTab(tab)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                  className={`min-h-[44px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
                     filterTab === tab
                       ? 'bg-sky-600 text-white'
                       : 'text-slate-400 hover:text-white hover:bg-slate-800'
@@ -861,7 +864,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                     setFilterTab('ALL');
                   }
                 }}
-                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors ${
+                className={`min-h-[44px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors ${
                   unreadOnly
                     ? 'bg-sky-600 hover:bg-sky-500 border-sky-500 text-white shadow-sm shadow-sky-600/30'
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300 hover:text-white'
@@ -885,7 +888,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   type="button"
                   onClick={handleMarkAllRead}
                   disabled={isMarkingAllRead}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 hover:text-white text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  className="min-h-[44px] px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 hover:text-white text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors disabled:opacity-50"
                   title="Mark all unread inbound SMS as read"
                 >
                   <CheckCheck className="w-3.5 h-3.5" />
@@ -899,8 +902,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   placeholder="Search business, phone, text..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
-                />
+                  className="min-h-[44px] w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-base sm:text-xs text-white placeholder-slate-400 focus:outline-none focus:border-sky-500"
+                 aria-label="Search business, phone, text"/>
               </div>
             </div>
           </div>
@@ -908,7 +911,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           {/* Messages Feed Table */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg">
             {filteredMessages.length === 0 ? (
-              <div className="p-12 text-center text-slate-500">
+              <div role="status" className="p-8 sm:p-12 text-center text-slate-400">
                 <MessageSquare className="w-8 h-8 text-slate-600 mx-auto mb-2" />
                 <p className="text-sm font-semibold text-slate-300">
                   {unreadOnly ? 'No unread messages' : 'No messages match your filter'}
@@ -1087,7 +1090,21 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {isOutbound && !isFailed && (
+                          <QueueStatusChip status={msg.status} />
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenMessageRow(msg, lead);
+                          }}
+                          aria-label={`Open conversation with ${rowTitle}`}
+                          className="min-h-[44px] px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-[11px] font-semibold transition-colors"
+                        >
+                          Open thread
+                        </button>
                         {unread && (
                           <button
                             type="button"
@@ -1095,7 +1112,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                               e.stopPropagation();
                               void handleMarkMessageRead(msg, lead);
                             }}
-                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
+                            className="min-h-[44px] px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
                             title="Mark as read"
                           >
                             <CheckCheck className="w-3 h-3" />
@@ -1109,7 +1126,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                               if (unread) void handleMarkMessageRead(msg, lead);
                               onSelectLead(lead);
                             }}
-                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-medium transition-colors"
+                            className="min-h-[44px] px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-medium transition-colors"
                           >
                             Lead CRM
                           </button>
@@ -1120,7 +1137,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                             if (unread) void handleMarkMessageRead(msg, lead);
                             handleOpenComposer(lead || buildFallbackLeadFromMessage(msg));
                           }}
-                          className="px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/30 text-sky-300 text-[11px] font-semibold transition-colors"
+                          className="min-h-[44px] px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/30 text-sky-300 text-[11px] font-semibold transition-colors"
                         >
                           Reply
                         </button>
@@ -1135,15 +1152,15 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
 
         {/* Live Conversation Inspector Side Panel */}
         {activeThreadLead && (
-          <div className="lg:col-span-5 space-y-3 sticky top-6">
+          <div className="order-first space-y-3 lg:order-none lg:col-span-5 lg:sticky lg:top-6">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
                 Conversation Thread
               </span>
               <button
                 onClick={() => setActiveThreadLead(null)}
-                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
-              >
+                className="mca-touch flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-slate-800"
+               aria-label="Close conversation thread">
                 <X className="w-4 h-4" />
               </button>
             </div>

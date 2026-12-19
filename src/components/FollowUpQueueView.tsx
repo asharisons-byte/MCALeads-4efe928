@@ -213,7 +213,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
             onClick={reloadTasks}
             className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 transition-colors"
             title="Refresh Tasks"
-          >
+           aria-label="Refresh Tasks">
             <RefreshCw className="w-4 h-4" />
           </button>
 
@@ -301,7 +301,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full bg-slate-900/80 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-            />
+             aria-label="Search by prospect, contact, or follow-up reason"/>
           </div>
 
           {/* Priority Filter */}
@@ -309,7 +309,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
             value={priorityFilter}
             onChange={(e) => setPriorityFilter(e.target.value as any)}
             className="bg-slate-900 border border-slate-800 text-xs text-slate-300 rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Priority filter">
             <option value="All">All Priorities</option>
             <option value="Critical">Critical</option>
             <option value="High">High</option>
@@ -322,7 +322,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
             value={channelFilter}
             onChange={(e) => setChannelFilter(e.target.value as any)}
             className="bg-slate-900 border border-slate-800 text-xs text-slate-300 rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Channel filter">
             <option value="All">All Channels</option>
             <option value="Email">Email</option>
             <option value="SMS">SMS</option>
@@ -366,7 +366,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                           : 'border-slate-600 hover:border-indigo-400 bg-slate-950'
                       }`}
                       title={task.status === 'Completed' ? 'Mark Incomplete' : 'Mark Completed'}
-                    >
+                     aria-label={task.status === 'Completed' ? 'Mark Incomplete' : 'Mark Completed'}>
                       {task.status === 'Completed' && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                     </button>
 
@@ -467,7 +467,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                       }}
                       className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
                       title="Reschedule"
-                    >
+                     aria-label="Reschedule">
                       <Clock className="w-3.5 h-3.5" />
                     </button>
 
@@ -477,7 +477,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                         onClick={() => onSelectLead(matchedLead)}
                         className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
                         title="View Lead Profile"
-                      >
+                       aria-label="View Lead Profile">
                         <ExternalLink className="w-3.5 h-3.5" />
                       </button>
                     )}
@@ -490,7 +490,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                       }}
                       className="p-1.5 rounded-lg bg-slate-800/60 hover:bg-rose-950/60 text-slate-400 hover:text-rose-400 border border-slate-800 transition-colors"
                       title="Delete Task"
-                    >
+                     aria-label="Delete Task">
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -526,7 +526,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
               value={newRescheduleDate}
               onChange={(e) => setNewRescheduleDate(e.target.value)}
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-            />
+             aria-label="New reschedule date"/>
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -558,7 +558,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
               <button
                 onClick={() => setIsCreateModalOpen(false)}
                 className="text-slate-400 hover:text-white"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>
@@ -572,7 +572,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                   value={newTaskLeadId}
                   onChange={(e) => setNewTaskLeadId(e.target.value)}
                   className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                >
+                 aria-label="New task lead id">
                   {leads.map((l) => (
                     <option key={l.lead_id} value={l.lead_id}>
                       {l.business_name} ({l.city})
@@ -590,7 +590,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                     value={newTaskType}
                     onChange={(e) => setNewTaskType(e.target.value as any)}
                     className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  >
+                   aria-label="New task type">
                     <option value="Send Audit">Send Audit</option>
                     <option value="Send Proposal">Send Proposal</option>
                     <option value="Call Follow-Up">Call Follow-Up</option>
@@ -609,7 +609,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                     value={newTaskChannel}
                     onChange={(e) => setNewTaskChannel(e.target.value as any)}
                     className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  >
+                   aria-label="New task channel">
                     <option value="Email">Email</option>
                     <option value="SMS">SMS</option>
                     <option value="Call">Phone Call</option>
@@ -627,7 +627,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                     value={newTaskPriority}
                     onChange={(e) => setNewTaskPriority(e.target.value as any)}
                     className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  >
+                   aria-label="New task priority">
                     <option value="Critical">Critical</option>
                     <option value="High">High</option>
                     <option value="Medium">Medium</option>
@@ -644,7 +644,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                     value={newTaskDate}
                     onChange={(e) => setNewTaskDate(e.target.value)}
                     className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
+                   aria-label="New task date"/>
                 </div>
               </div>
 
@@ -659,7 +659,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                   onChange={(e) => setNewTaskReason(e.target.value)}
                   className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
                   required
-                />
+                 aria-label="New task reason"/>
               </div>
 
               <div>
@@ -672,7 +672,7 @@ export const FollowUpQueueView: React.FC<FollowUpQueueViewProps> = ({
                   value={newTaskNotes}
                   onChange={(e) => setNewTaskNotes(e.target.value)}
                   className="w-full mt-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                />
+                 aria-label="New task notes"/>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">

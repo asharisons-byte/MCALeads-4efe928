@@ -298,7 +298,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search business, email, subject..."
             className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
-          />
+           aria-label="Search business, email, subject"/>
         </div>
       </div>
 
@@ -397,7 +397,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                               if (lead) onOpenEmailComposer(lead);
                             }}
                             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
-                          >
+                           aria-label="Open in Email Composer">
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
 
@@ -406,7 +406,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                             onClick={(e) => handleOpenInGmail(e, draft)}
                             disabled={!draft.recipient || !draft.recipient.includes('@')}
                             className="p-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 border border-blue-500/30 text-blue-300 hover:text-white transition-all disabled:opacity-40"
-                          >
+                           aria-label="Open in Gmail Compose">
                             <ExternalLink className="w-3.5 h-3.5" />
                           </button>
 
@@ -414,7 +414,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                             title="Delete Draft"
                             onClick={(e) => handleDeleteDraft(e, draft.id)}
                             className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 hover:text-rose-400 text-slate-400 transition-colors"
-                          >
+                           aria-label="Delete Draft">
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
@@ -440,7 +440,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
               <button
                 onClick={() => setPreviewDraft(null)}
                 className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>
@@ -521,7 +521,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                 <button
                   onClick={() => setIsBulkModalOpen(false)}
                   className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800"
-                >
+                 aria-label="Close">
                   ✕
                 </button>
               )}

@@ -91,7 +91,7 @@ export const PlaybooksView: React.FC<PlaybooksViewProps> = ({
             value={selectedIndustry}
             onChange={(e) => setSelectedIndustry(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected industry">
             <option value="All">All Playbooks ({playbooks.length})</option>
             <option value="Plumbing">Plumbing</option>
             <option value="HVAC">HVAC</option>
@@ -183,7 +183,7 @@ export const PlaybooksView: React.FC<PlaybooksViewProps> = ({
                 <h3 className="font-bold text-white text-base">Execute Playbook</h3>
                 <p className="text-xs text-slate-400">{runningPlaybook.name}</p>
               </div>
-              <button onClick={() => setRunningPlaybook(null)} className="p-1 text-slate-400 hover:text-white">
+              <button onClick={() => setRunningPlaybook(null)} className="p-1 text-slate-400 hover:text-white" aria-label="Close">
                 ✕
               </button>
             </div>
@@ -197,7 +197,7 @@ export const PlaybooksView: React.FC<PlaybooksViewProps> = ({
                   value={targetLeadId}
                   onChange={(e) => setTargetLeadId(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500"
-                >
+                 aria-label="Target lead id">
                   {leads.map((l) => (
                     <option key={l.lead_id} value={l.lead_id}>
                       {l.business_name} ({l.niche || 'Contractor'} - {l.city || 'OR'})

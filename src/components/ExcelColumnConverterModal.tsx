@@ -327,7 +327,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
               id="converter-modal-close"
               onClick={onClose}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -461,7 +461,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                   onChange={(e) => handleParseData(e.target.value)}
                   placeholder={`Paste your Excel or Google Sheets columns here...\nExample:\nCompany Name\tContact Person\tPhone Number\tWebsite\tCity\tCategory\nApex Pacific Roofing\tDavid Miller\t(503) 555-8821\thttps://apexroof.com\tPortland\tRoofing`}
                   className="w-full font-mono text-xs p-3.5 bg-[#070b14] border border-slate-700/80 rounded-xl text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors"
-                />
+                 aria-label="Pasted text"/>
               </div>
 
               {/* Column Mapping Matrix */}
@@ -516,7 +516,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                               value={m.mappedField}
                               onChange={(e) => handleUpdateMapping(m.rawColumn, e.target.value as any)}
                               className="w-full bg-[#070b14] border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-emerald-500"
-                            >
+                             aria-label="Mapped field">
                               <option value="ignore">❌ Ignore this column</option>
                               <optgroup label="Suite Database Fields">
                                 {SUITE_DATABASE_FIELDS.map((f) => (
@@ -557,7 +557,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
                         onClick={handleCopyConvertedForExcel}
                         className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-colors cursor-pointer"
                         title="Copy converted columns in standard format to paste directly into your Google Sheet or Excel"
-                      >
+                       aria-label="Copy converted columns in standard format to paste directly into your Google Sheet or Excel">
                         {isCopied ? (
                           <>
                             <Check className="w-3.5 h-3.5 text-emerald-400" />

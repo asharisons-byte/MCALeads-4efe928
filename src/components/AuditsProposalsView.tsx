@@ -450,7 +450,7 @@ export const AuditsProposalsView: React.FC<AuditsProposalsViewProps> = ({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search audits by business or priority..."
                 className="w-full pl-9 pr-3.5 py-1.5 text-xs bg-mca-void/40 border border-white/10 rounded-lg text-white focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-              />
+               aria-label="Search audits by business or priority"/>
             </div>
 
             <div className="flex items-center gap-2 w-full sm:w-auto overflow-x-auto">
@@ -589,7 +589,7 @@ export const AuditsProposalsView: React.FC<AuditsProposalsViewProps> = ({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search proposals by client or title..."
                 className="w-full pl-9 pr-3.5 py-1.5 text-xs bg-mca-void/40 border border-white/10 rounded-lg text-white focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-              />
+               aria-label="Search proposals by client or title"/>
             </div>
 
             <div className="flex items-center gap-2 w-full sm:w-auto overflow-x-auto">

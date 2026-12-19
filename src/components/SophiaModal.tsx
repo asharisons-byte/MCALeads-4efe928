@@ -147,7 +147,7 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -249,13 +249,13 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
               value={inputMessage}
               onChange={(e) => setInputMessage(e.target.value)}
               placeholder="Ask Sophia anything about leads or outreach pitch..."
-              className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-            />
+              className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
+             aria-label="Ask Sophia anything about leads or outreach pitch"/>
             <button
               type="submit"
               disabled={!inputMessage.trim() || isTyping}
               className="p-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white transition-colors"
-            >
+             aria-label="Send">
               <Send className="w-4 h-4" />
             </button>
           </form>

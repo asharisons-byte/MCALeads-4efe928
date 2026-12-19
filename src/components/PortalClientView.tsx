@@ -36,11 +36,11 @@ const post = (path: string, payload: any = {}) =>
 const cardCls = 'rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 const labelCls = 'text-xs font-semibold uppercase tracking-wide text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 w-full';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400 w-full';
 
 export function PortalClientView() {
   const [state, setState] = useState<'loading' | 'login' | 'ready' | 'error'>('loading');
@@ -281,7 +281,7 @@ export function PortalClientView() {
                       value={decisionNotes[a.id] || ''}
                       onChange={(e) => setDecisionNotes({
                         ...decisionNotes, [a.id]: e.target.value,
-                      })} />
+                      })}  aria-label="Note (optional)"/>
                     <button className={primaryCls}
                       onClick={() => act(
                         () => post(`/api/portal/approval-items/${a.id}/decide`, {
@@ -314,7 +314,7 @@ export function PortalClientView() {
         <div className={cardCls}>
           <div className={labelCls}>Feedback for your agency</div>
           <textarea className={inputCls} placeholder="Write a comment or feedback…"
-            value={feedbackBody} onChange={(e) => setFeedbackBody(e.target.value)} />
+            value={feedbackBody} onChange={(e) => setFeedbackBody(e.target.value)}  aria-label="Write a comment or feedback"/>
           <button className={primaryCls}
             onClick={() => act(async () => {
               const result = await post('/api/portal/feedback', {

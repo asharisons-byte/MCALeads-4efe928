@@ -34,7 +34,7 @@ export const BulkManualMultiDialer: React.FC<BulkManualMultiDialerProps> = ({
           <Phone className="w-4 h-4 text-rose-500" />
           Multi-Dial Session
         </h3>
-        <button onClick={onClose} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+        <button onClick={onClose} className="text-slate-400 hover:text-white" aria-label="Close"><X className="w-4 h-4" /></button>
       </div>
 
       <div className="text-sm text-slate-300 mb-4">

@@ -487,7 +487,7 @@ export const TableHeaderFilterPopover: React.FC<TableHeaderFilterPopoverProps> =
                 }
                 onKeyDown={(e) => e.key === 'Enter' && handleApplyCurrent()}
                 className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-              />
+               aria-label="Phone, contact name, email"/>
             </div>
 
             <div className="space-y-2 pt-1 border-t border-slate-800">
@@ -798,7 +798,7 @@ export const TableHeaderFilterPopover: React.FC<TableHeaderFilterPopoverProps> =
                 }
                 onKeyDown={(e) => e.key === 'Enter' && handleApplyCurrent()}
                 className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-              />
+               aria-label="Search gap keyword"/>
             </div>
 
             <div className="space-y-1">
@@ -1441,7 +1441,7 @@ export const TableHeaderFilterPopover: React.FC<TableHeaderFilterPopoverProps> =
           type="button"
           onClick={onClose}
           className="text-slate-400 hover:text-white p-0.5 rounded transition-colors"
-        >
+         aria-label="Close">
           <X className="w-4 h-4" />
         </button>
       </div>

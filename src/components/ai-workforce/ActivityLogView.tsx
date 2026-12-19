@@ -59,7 +59,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ activities }) 
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search activities or entity names..."
             className="w-full pl-9 pr-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-          />
+           aria-label="Search activities or entity names"/>
         </div>
 
         <div className="flex items-center space-x-2">
@@ -67,7 +67,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ activities }) 
             value={selectedAgent}
             onChange={(e) => setSelectedAgent(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-300 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected agent">
             <option value="all">All Agents</option>
             <option value="sophia">Sophia</option>
             <option value="atlas">Atlas</option>
@@ -82,7 +82,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ activities }) 
             value={selectedStatus}
             onChange={(e) => setSelectedStatus(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-300 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected status">
             <option value="all">All Statuses</option>
             <option value="success">Success</option>
             <option value="warning">Warning / Approval</option>

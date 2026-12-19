@@ -124,7 +124,7 @@ export const AskSophiaModal: React.FC<AskSophiaModalProps> = ({
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-500 hover:text-white hover:bg-mca-card/10 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -202,7 +202,7 @@ export const AskSophiaModal: React.FC<AskSophiaModalProps> = ({
             onKeyDown={(e) => e.key === 'Enter' && handleAsk()}
             placeholder="Ask Sophia anything: revenue, renewals, hot targets, bottleneck analysis..."
             className="flex-1 px-3.5 py-2.5 rounded-xl border border-white/10 text-xs text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
-          />
+           aria-label="Ask Sophia anything: revenue, renewals, hot targets, bottleneck analysis"/>
           <button
             onClick={() => handleAsk()}
             disabled={!query.trim() || isLoading}

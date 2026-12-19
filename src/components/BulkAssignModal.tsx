@@ -132,7 +132,7 @@ export const BulkAssignModal: React.FC<BulkAssignModalProps> = ({
               Reassign selected leads to a team member or Sophia AI
             </p>
           </div>
-          <button onClick={onClose} className="text-[var(--outline)] hover:text-white p-1 rounded-lg">
+          <button onClick={onClose} className="text-[var(--outline)] hover:text-white p-1 rounded-lg" aria-label="Close">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -146,7 +146,7 @@ export const BulkAssignModal: React.FC<BulkAssignModalProps> = ({
               value={selectedTarget}
               onChange={(e) => setSelectedTarget(e.target.value)}
               className="w-full bg-[var(--surface-container)] border border-[var(--hud-border-bright)] rounded-lg p-2.5 text-xs text-[var(--on-surface)] focus:outline-none focus:border-indigo-500"
-            >
+             aria-label="Selected target">
               <option value="">— Choose a representative or agent —</option>
               <option value="SOPHIA">Sophia (AI Autonomous Sales Rep)</option>
               {teamMembers.map((m) => (

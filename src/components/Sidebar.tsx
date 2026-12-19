@@ -29,6 +29,7 @@ export type NavigationItem =
   | 'onboarding'
   | 'team'
   | 'migrations'
+  | 'security_compliance'
   | 'ai_workforce'
   | 'ai_approvals'
   | 'client_portal'
@@ -46,6 +47,9 @@ interface SidebarProps {
   followUpsCount?: number;
   approvalsCount?: number;
   currentUserRole?: string;
+  /** MCA-056: on narrow viewports the rail becomes a drawer. */
+  mobileOpen?: boolean;
+  onMobileClose?: () => void;
 }
 
 /**
@@ -58,22 +62,22 @@ interface SidebarProps {
 
 /* ── Badge presets (verbatim from the Stitch markup) ───────────────────── */
 const badge = {
-  count: 'text-[9px] font-mono bg-slate-800 text-slate-300 px-1.5 rounded',
-  countMuted: 'text-[9px] font-mono bg-slate-800 text-slate-400 px-1.5 rounded',
-  phaseBlue: 'text-[9px] font-mono bg-blue-900/40 text-blue-400 px-1.5 py-0.5 rounded border border-blue-800/50',
-  csv: 'text-[9px] font-mono text-cyan-400 bg-cyan-950/60 px-1 rounded',
-  agents: 'text-[9px] font-mono bg-purple-900/50 text-purple-300 px-1.5 rounded',
-  whiteLabel: 'font-mono border border-slate-700 text-slate-400 px-1 rounded text-[8px]',
-  phaseAmber: 'text-[9px] font-mono bg-amber-950/60 text-amber-400 px-1.5 rounded border border-amber-900/40',
-  indigo: 'text-[9px] font-mono bg-indigo-950 text-indigo-300 px-1.5 rounded border border-indigo-800/40',
-  purple: 'text-[9px] font-mono bg-purple-950 text-purple-300 px-1.5 rounded',
-  hot: 'text-[9px] font-mono bg-amber-500/20 text-amber-400 px-1.5 rounded border border-amber-500/30',
-  live: 'text-[9px] font-mono bg-mca-neonGreen/10 text-mca-neonGreen px-1 rounded',
-  cyan: 'text-[9px] font-mono bg-cyan-950 text-cyan-300 px-1.5 rounded',
-  blue: 'text-[9px] font-mono bg-blue-950 text-blue-300 px-1.5 rounded',
-  amber: 'text-[9px] font-mono bg-amber-950/60 text-amber-300 px-1.5 rounded border border-amber-900/40',
+  count: 'text-[11px] font-mono bg-slate-800 text-slate-300 px-1.5 rounded',
+  countMuted: 'text-[11px] font-mono bg-slate-800 text-slate-400 px-1.5 rounded',
+  phaseBlue: 'text-[11px] font-mono bg-blue-900/40 text-blue-400 px-1.5 py-0.5 rounded border border-blue-800/50',
+  csv: 'text-[11px] font-mono text-cyan-400 bg-cyan-950/60 px-1 rounded',
+  agents: 'text-[11px] font-mono bg-purple-900/50 text-purple-300 px-1.5 rounded',
+  whiteLabel: 'font-mono border border-slate-700 text-slate-400 px-1 rounded text-[11px]',
+  phaseAmber: 'text-[11px] font-mono bg-amber-950/60 text-amber-400 px-1.5 rounded border border-amber-900/40',
+  indigo: 'text-[11px] font-mono bg-indigo-950 text-indigo-300 px-1.5 rounded border border-indigo-800/40',
+  purple: 'text-[11px] font-mono bg-purple-950 text-purple-300 px-1.5 rounded',
+  hot: 'text-[11px] font-mono bg-amber-500/20 text-amber-400 px-1.5 rounded border border-amber-500/30',
+  live: 'text-[11px] font-mono bg-mca-neonGreen/10 text-mca-neonGreen px-1 rounded',
+  cyan: 'text-[11px] font-mono bg-cyan-950 text-cyan-300 px-1.5 rounded',
+  blue: 'text-[11px] font-mono bg-blue-950 text-blue-300 px-1.5 rounded',
+  amber: 'text-[11px] font-mono bg-amber-950/60 text-amber-300 px-1.5 rounded border border-amber-900/40',
   approvalsPending:
-    'text-[9px] font-mono bg-amber-500/20 text-amber-300 px-1.5 rounded border border-amber-500/40 animate-pulse',
+    'text-[11px] font-mono bg-amber-500/20 text-amber-300 px-1.5 rounded border border-amber-500/40 animate-pulse',
 } as const;
 
 interface NavItemProps {
@@ -91,17 +95,17 @@ const NavItem: React.FC<NavItemProps> = ({ id, active, onClick, icon, iconClass 
     id={id}
     onClick={onClick}
     aria-current={active ? 'page' : undefined}
-    className={`w-full text-left flex items-center justify-between px-2.5 py-1.5 rounded-md transition ${
+    className={`w-full min-h-[44px] md:min-h-0 text-left flex items-center justify-between px-2.5 py-1.5 rounded-md transition ${
       active
         ? 'bg-gradient-to-r from-mca-neonGreen/10 to-transparent text-mca-neonGreen border-l-2 border-mca-neonGreen font-semibold shadow-glass'
         : 'text-slate-400 hover:text-white hover:bg-mca-hover'
     }`}
   >
     <span className="flex items-center gap-2 min-w-0">
-      <i className={`fa-solid ${icon} w-4 text-center shrink-0 ${active ? '' : iconClass}`}></i>
+      <i aria-hidden="true" className={`fa-solid ${icon} w-4 text-center shrink-0 ${active ? '' : iconClass}`}></i>
       <span className="truncate">{label}</span>
     </span>
-    {badgeEl ? badgeEl : active ? <i className="fa-solid fa-circle text-[6px] animate-pulse"></i> : null}
+    {badgeEl ? badgeEl : active ? <i aria-hidden="true" className="fa-solid fa-circle text-[6px] animate-pulse"></i> : null}
   </button>
 );
 
@@ -123,6 +127,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   followUpsCount = 0,
   approvalsCount = 0,
   currentUserRole,
+  mobileOpen = false,
+  onMobileClose,
 }) => {
   const normalizedRole = normalizeAppRole(currentUserRole || '') || (currentUserRole as AppRole);
   const canAccessTeam = canAccess(normalizedRole as AppRole, 'TeamManagement', 'READ');
@@ -132,23 +138,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const go = (t: NavigationItem) => () => onNavigate(t);
 
   return (
-    <aside
-      id="mca-sidebar"
-      className="w-64 h-screen bg-mca-surface border-r border-mca-border flex flex-col flex-shrink-0 z-30 select-none"
-      data-purpose="sidebar-navigation"
-    >
+    <>
+      {/* Mobile drawer scrim (MCA-056) */}
+      {mobileOpen && (
+        <button
+          type="button"
+          aria-label="Close navigation menu"
+          onClick={onMobileClose}
+          className="fixed inset-0 z-30 bg-black/70 md:hidden"
+        />
+      )}
+      <aside
+        id="mca-sidebar"
+        aria-label="Primary"
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') onMobileClose?.();
+        }}
+        className={`w-64 max-w-[85vw] h-[100dvh] bg-mca-surface border-r border-mca-border flex flex-col flex-shrink-0 z-40 select-none max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:shadow-2xl max-md:transition-transform ${
+          mobileOpen ? 'max-md:translate-x-0' : 'max-md:-translate-x-full max-md:invisible'
+        }`}
+        data-purpose="sidebar-navigation"
+      >
       {/* Sidebar Branding Header */}
       <div className="h-16 border-b border-mca-border flex items-center px-4 gap-3 bg-mca-void/50 shrink-0">
         <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-cyan-500 to-mca-neonGreen flex items-center justify-center font-mono font-bold text-black shadow-neon-green">
           MCA
         </div>
-        <div>
+        <div className="flex-1 min-w-0">
           <div className="text-xs font-bold text-white tracking-widest uppercase">Lead Agency Suite</div>
           <div className="text-[10px] font-mono text-mca-neonGreen flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-mca-neonGreen animate-pulse"></span>
             SWARM ONLINE v5.4
           </div>
         </div>
+        <button
+          type="button"
+          onClick={onMobileClose}
+          aria-label="Close navigation menu"
+          className="mca-touch flex items-center justify-center rounded-lg text-slate-300 hover:text-white md:hidden"
+        >
+          <i aria-hidden="true" className="fa-solid fa-xmark text-base"></i>
+        </button>
       </div>
 
       {/* Navigation Directory */}
@@ -157,9 +187,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div>
           <GroupHeader
             title="Workspace"
-            tag={<span className="text-[9px] bg-slate-800 text-slate-400 px-1 rounded">HUD</span>}
+            tag={<span className="text-[11px] bg-slate-800 text-slate-400 px-1 rounded">HUD</span>}
           />
-          <nav className="space-y-0.5">
+          <nav aria-label="Workspace" className="space-y-0.5">
             {!isSalesRep && (
               <NavItem
                 id="nav-command-center"
@@ -215,7 +245,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <GroupHeader
             title="AI Workforce"
           />
-          <nav className="space-y-0.5">
+          <nav aria-label="AI Workforce" className="space-y-0.5">
             {!isSalesRep && (
               <NavItem
                 id="nav-ai-workforce"
@@ -247,7 +277,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <GroupHeader
             title="Client Experience"
           />
-          <nav className="space-y-0.5">
+          <nav aria-label="Client Experience" className="space-y-0.5">
             <NavItem
               id="nav-client-portal"
               active={is('client_portal')}
@@ -269,7 +299,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Group: Intelligence */}
         <div>
           <GroupHeader title="Intelligence" />
-          <nav className="space-y-0.5">
+          <nav aria-label="Intelligence" className="space-y-0.5">
             <NavItem
               id="nav-lead-intelligence"
               active={is('lead_intelligence')}
@@ -316,7 +346,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Group: Outreach & Ops */}
         <div>
           <GroupHeader title="Outreach & Ops" />
-          <nav className="space-y-0.5">
+          <nav aria-label="Outreach & Ops" className="space-y-0.5">
             <NavItem
               id="nav-calls"
               active={is('calls')}
@@ -365,7 +395,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Group: Reporting */}
         <div>
           <GroupHeader title="Reporting" />
-          <nav className="space-y-0.5">
+          <nav aria-label="Reporting" className="space-y-0.5">
             {!isSalesRep && (
               <NavItem
                 id="nav-analytics"
@@ -390,7 +420,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Group: Settings */}
         <div>
           <GroupHeader title="Settings" />
-          <nav className="space-y-0.5">
+          <nav aria-label="Settings" className="space-y-0.5">
             {!isSalesRep && (
               <NavItem
                 id="nav-agency-settings"
@@ -442,6 +472,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               iconClass="text-cyan-400"
               label="Help & Support"
             />
+            <NavItem
+              id="nav-security-compliance"
+              active={is('security_compliance')}
+              onClick={go('security_compliance')}
+              icon="fa-shield-halved"
+              iconClass="text-emerald-400"
+              label="Security & Compliance"
+            />
             {normalizedRole === 'AGENCY_DIRECTOR' && (
               <NavItem
                 id="nav-migrations"
@@ -457,9 +495,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Sidebar Bottom Telemetry Widget */}
       <div className="p-3 border-t border-mca-border bg-mca-void/60 text-[11px] shrink-0">
-        <div
+        <button
+          type="button"
           onClick={() => onNavigate('ai_workforce')}
-          className="p-2.5 rounded-lg bg-mca-card border border-white/5 flex items-center justify-between cursor-pointer hover:border-white/15 transition"
+          aria-label="Open Sophia and AI Workforce"
+          className="w-full min-h-[44px] p-2.5 rounded-lg bg-mca-card border border-white/5 flex items-center justify-between text-left hover:border-white/15 transition"
         >
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-md bg-purple-950 border border-purple-800/40 flex items-center justify-center text-purple-300 font-mono text-[10px] font-bold">
@@ -467,14 +507,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
             <div>
               <div className="font-bold text-white leading-none">Sophia &amp; Workforce</div>
-              <div className="text-[9px] text-mca-neonGreen font-mono mt-0.5">Phase 4A Multi-Agent Ready</div>
+              <div className="text-[11px] text-mca-neonGreen font-mono mt-0.5">Phase 4A Multi-Agent Ready</div>
             </div>
           </div>
-          <button className="text-slate-400 hover:text-white" aria-label="Open AI Workforce">
+          <span aria-hidden="true" className="text-slate-400">
             <i className="fa-solid fa-chevron-right text-xs"></i>
-          </button>
-        </div>
+          </span>
+        </button>
       </div>
-    </aside>
+      </aside>
+    </>
   );
 };

@@ -351,7 +351,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
             onClick={onClose}
             disabled={isSubmitting}
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors disabled:opacity-50"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -378,7 +378,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setBusinessName(e.target.value)}
                   placeholder="e.g. Cascade Summit Roofing &amp; Construction LLC"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Business name"/>
               </div>
 
               <div>
@@ -390,7 +390,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setContactName(e.target.value)}
                   placeholder="e.g. Michael Henderson"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Contact name"/>
               </div>
 
               <div>
@@ -402,7 +402,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="e.g. +1 503-555-0142"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Phone"/>
               </div>
 
               <div>
@@ -414,7 +414,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="e.g. contact@cascaderoofing.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Email"/>
               </div>
 
               <div>
@@ -431,7 +431,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   }}
                   placeholder="e.g. https://cascaderoofing.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Website"/>
               </div>
 
               <div className="sm:col-span-2">
@@ -452,7 +452,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                       ? 'border-rose-500 focus:border-rose-400'
                       : 'border-slate-700 focus:border-indigo-500'
                   }`}
-                />
+                 aria-label="Yelp url"/>
                 {yelpUrlError && (
                   <p id="lead-input-yelp-url-error" className="mt-1 text-[11px] text-rose-400">
                     {yelpUrlError}
@@ -477,7 +477,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={industry}
                   onChange={(e) => setIndustry(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Industry">
                   <option value="Contractor">Contractor / Trades</option>
                   <option value="Home Services">Home Services</option>
                   <option value="Commercial Construction">Commercial Construction</option>
@@ -492,7 +492,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={niche}
                   onChange={(e) => setNiche(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Niche">
                   <option value="General Contractor">General Contractor</option>
                   <option value="Plumbers">Plumber / Plumbing</option>
                   <option value="Electricians">Electrician / Electrical</option>
@@ -512,7 +512,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={serviceCategory}
                   onChange={(e) => setServiceCategory(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Service category">
                   <option value="Residential & Commercial">Residential &amp; Commercial</option>
                   <option value="Residential Only">Residential Only</option>
                   <option value="Commercial Only">Commercial Only</option>
@@ -529,7 +529,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setCcbLicenseNumber(e.target.value)}
                   placeholder="e.g. 219842"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs"
-                />
+                 aria-label="Ccb license number"/>
               </div>
             </div>
           </div>
@@ -551,7 +551,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   onChange={(e) => setAddress(e.target.value)}
                   placeholder="e.g. 1420 SE Powell Blvd"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                />
+                 aria-label="Address"/>
               </div>
 
               <div>
@@ -562,7 +562,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                />
+                 aria-label="City"/>
               </div>
 
               <div>
@@ -573,7 +573,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={county}
                   onChange={(e) => setCounty(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                />
+                 aria-label="County"/>
               </div>
               
               <div>
@@ -582,7 +582,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={country}
                   onChange={(e) => setCountry(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Country">
                   <option value="">Select a country</option>
                   {COUNTRIES.map(c => <option key={c} value={c}>{c}</option>)}
                 </select>
@@ -596,13 +596,13 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                     value={state}
                     onChange={(e) => setState(e.target.value)}
                     className="w-12 bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs text-center"
-                  />
+                   aria-label="State"/>
                   <input
                     type="text"
                     value={postalCode}
                     onChange={(e) => setPostalCode(e.target.value)}
                     className="flex-1 bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs text-center"
-                  />
+                   aria-label="Postal code"/>
                 </div>
               </div>
             </div>
@@ -623,7 +623,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={websiteStatus}
                   onChange={(e) => setWebsiteStatus(e.target.value as any)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Website status">
                   <option value="Active">Active Website</option>
                   <option value="No Website">No Website</option>
                   <option value="Slow / Unreachable Server">Slow Server</option>
@@ -637,7 +637,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={gmbStatus}
                   onChange={(e) => setGmbStatus(e.target.value as any)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Gmb status">
                   <option value="Established">Established</option>
                   <option value="Thin GMB">Thin GMB (&lt;10 reviews)</option>
                   <option value="Unclaimed">Unclaimed</option>
@@ -655,7 +655,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={gmbRating}
                   onChange={(e) => setGmbRating(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs text-center"
-                />
+                 aria-label="Gmb rating"/>
               </div>
 
               <div>
@@ -666,7 +666,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={gmbReviews}
                   onChange={(e) => setGmbReviews(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs text-center"
-                />
+                 aria-label="Gmb reviews"/>
               </div>
 
               <div>
@@ -675,7 +675,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={googleAdsStatus}
                   onChange={(e) => setGoogleAdsStatus(e.target.value as any)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Google ads status">
                   <option value="No Ads">No Ads Detected</option>
                   <option value="Active">Active Ads</option>
                 </select>
@@ -698,7 +698,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={pipelineStage}
                   onChange={(e) => setPipelineStage(e.target.value as PipelineStage)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Pipeline stage">
                   <option value="New Lead">New Lead</option>
                   <option value="Contacted">Contacted</option>
                   <option value="Audit Sent">Audit Sent</option>
@@ -717,7 +717,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={leadSource}
                   onChange={(e) => setLeadSource(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                >
+                 aria-label="Lead source">
                   <option value="Manual Intake">Manual Intake</option>
                   <option value="Oregon CCB Registry">Oregon CCB Registry</option>
                   <option value="Google Maps Scrape">Google Maps Scrape</option>
@@ -735,7 +735,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                   value={estimatedRetainer}
                   onChange={(e) => setEstimatedRetainer(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs"
-                />
+                 aria-label="Estimated retainer"/>
               </div>
 
               <div className="flex flex-col justify-end">
@@ -762,7 +762,7 @@ export const AddLeadModal: React.FC<AddLeadModalProps> = ({
                 placeholder="Optional notes: Owner contact hours, specific project types, or referral notes..."
                 rows={2}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white focus:outline-none focus:border-indigo-500 text-xs resize-none"
-              />
+               aria-label="Optional notes: Owner contact hours, specific project types, or referral notes"/>
             </div>
           </div>
 

@@ -95,7 +95,7 @@ export const TaskQueueTable: React.FC<TaskQueueTableProps> = ({
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search tasks, entity name, or agent..."
             className="w-full pl-9 pr-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-          />
+           aria-label="Search tasks, entity name, or agent"/>
         </div>
 
         <div className="flex items-center space-x-2 flex-wrap">
@@ -104,7 +104,7 @@ export const TaskQueueTable: React.FC<TaskQueueTableProps> = ({
             value={selectedAgent}
             onChange={(e) => setSelectedAgent(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-300 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected agent">
             <option value="all">All Agents (7)</option>
             <option value="sophia">Sophia</option>
             <option value="atlas">Atlas</option>
@@ -120,7 +120,7 @@ export const TaskQueueTable: React.FC<TaskQueueTableProps> = ({
             value={selectedStatus}
             onChange={(e) => setSelectedStatus(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-300 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected status">
             <option value="all">All Statuses</option>
             <option value="Queued">Queued</option>
             <option value="Processing">Processing</option>
@@ -135,7 +135,7 @@ export const TaskQueueTable: React.FC<TaskQueueTableProps> = ({
             value={selectedPriority}
             onChange={(e) => setSelectedPriority(e.target.value)}
             className="bg-slate-800 border border-slate-700 text-slate-300 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
-          >
+           aria-label="Selected priority">
             <option value="all">All Priorities</option>
             <option value="Critical">Critical</option>
             <option value="High">High</option>
@@ -242,7 +242,7 @@ export const TaskQueueTable: React.FC<TaskQueueTableProps> = ({
               <button
                 onClick={() => setInspectTask(null)}
                 className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
+               aria-label="Close">
                 ✕
               </button>
             </div>

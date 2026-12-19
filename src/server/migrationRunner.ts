@@ -47,6 +47,12 @@ import {
   MIGRATION_0014_SQL,
   MIGRATION_0014_TABLES,
 } from './migrations/sql0014.generated.js';
+import {
+  MIGRATION_0015_SHA256,
+  MIGRATION_0015_SOURCE_FILE,
+  MIGRATION_0015_SQL,
+  MIGRATION_0015_TABLES,
+} from './migrations/sql0015.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -87,6 +93,20 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0014_SHA256,
     tables: MIGRATION_0014_TABLES,
     sql: MIGRATION_0014_SQL,
+  },
+  // 0015 (Sprint 7 batch B): SSO/MFA/security policy + SOC 2
+  // readiness tables. Hardened phased shape like 0012-0014; apply
+  // after 0014 (FKs reference organizations/users plus its own
+  // mfa_enrolments/access_reviews, so it also completes standalone
+  // with warnings if a referenced table is missing). Applying it
+  // never locks legacy users out: policy defaults are off +
+  // grandfathered-exempt.
+  '0015': {
+    id: '0015',
+    sourceFile: MIGRATION_0015_SOURCE_FILE,
+    sha256: MIGRATION_0015_SHA256,
+    tables: MIGRATION_0015_TABLES,
+    sql: MIGRATION_0015_SQL,
   },
 };
 

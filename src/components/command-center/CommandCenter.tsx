@@ -431,13 +431,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                       value={customRange.startDate}
                       onChange={(e) => setCustomRange((prev) => ({ ...prev, startDate: e.target.value }))}
                       className="w-full text-xs p-1.5 rounded bg-mca-void/80 border border-white/10 text-slate-200"
-                    />
+                     aria-label="Start date"/>
                     <input
                       type="date"
                       value={customRange.endDate}
                       onChange={(e) => setCustomRange((prev) => ({ ...prev, endDate: e.target.value }))}
                       className="w-full text-xs p-1.5 rounded bg-mca-void/80 border border-white/10 text-slate-200"
-                    />
+                     aria-label="End date"/>
                     <button
                       onClick={() => setShowDatePicker(false)}
                       className="w-full py-1 bg-blue-600 text-white rounded text-xs font-semibold"
@@ -459,7 +459,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               disabled={isRefreshingBriefing}
               className="w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-xs text-slate-400 hover:text-white flex items-center justify-center transition disabled:opacity-50"
               title="Refresh Feed"
-            >
+             aria-label="Refresh Feed">
               <i className={`fa-solid fa-arrows-rotate ${isRefreshingBriefing ? 'animate-spin' : ''}`}></i>
             </button>
 
@@ -468,7 +468,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               onClick={() => setIsCustomizerOpen(true)}
               className="w-8 h-8 rounded-lg bg-mca-card hover:bg-mca-hover border border-white/10 text-xs text-slate-400 hover:text-white flex items-center justify-center transition"
               title="Customize Dashboard Layout"
-            >
+             aria-label="Customize Dashboard Layout">
               <i className="fa-solid fa-sliders"></i>
             </button>
 

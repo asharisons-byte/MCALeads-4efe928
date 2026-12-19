@@ -4,95 +4,60 @@ import { auth, googleAuthProvider, firebaseInitError } from './lib/firebase';
 import { Sidebar, NavigationItem } from './components/Sidebar';
 import { Header } from './components/Header';
 import { QuickActionDock } from './components/QuickActionDock';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { SkipLink } from './components/a11y';
 import { generateAgencyAlerts, getCampaigns } from './services/commandCenterService';
+import {
+  Dashboard,
+  LeadsPage,
+  LeadsTable,
+  LeadDetail,
+  PipelineView,
+  ImportModal,
+  AddLeadModal,
+  SophiaModal,
+  AgencySettings,
+  IntegrationsView,
+  BillingUsageView,
+  MigrationAdminView,
+  SecurityComplianceView,
+  OnboardingSignup,
+  OnboardingChecklistView,
+  SampleModeBanner,
+  TeamPage,
+  LeadListsView,
+  LeadManagementView,
+  AnalyticsView,
+  EmailOutreachView,
+  SMSOutreachView,
+  CallsView,
+  DialerModal,
+  SophiaAICallModal,
+  EmailComposerModal,
+  SMSComposerModal,
+  CallDetailModal,
+  CommandCenter,
+  CallIntelligenceDashboard,
+  FollowUpQueueView,
+  LeadIntelligenceView,
+  AuditsProposalsView,
+  AIWorkforceCenter,
+  PortalAdminPanel,
+  PortalClientView,
+  HelpSupportView,
+  AcceptInvitePage,
+  ImportLeadsView,
+  AIAnalysisView,
+  LeadScoringView,
+  OpportunitiesView,
+  ViewLoadingFallback,
+  FullScreenLoadingFallback,
+  ModalLoadingFallback,
+} from './app/lazyViews';
 // MCA-052: legacy browser-only client portal (localStorage + PIN)
 // is retired/hidden; the server-side portal lives at /portal
 // (external viewers) and the Client Portal tab (agency admin).
 
-import { lazyNamed, lazyDefault } from './utils/lazyRetry';
-
-const Dashboard = lazyNamed(() => import('./components/Dashboard'), 'Dashboard');
-const LeadsPage = lazyNamed(() => import('./components/LeadsPage'), 'LeadsPage');
-const LeadsTable = lazyNamed(() => import('./components/LeadsTable'), 'LeadsTable');
-const LeadDetail = lazyNamed(() => import('./components/LeadDetail'), 'LeadDetail');
-const PipelineView = lazyNamed(() => import('./components/PipelineView'), 'PipelineView');
-const ImportModal = lazyNamed(() => import('./components/ImportModal'), 'ImportModal');
-const AddLeadModal = lazyNamed(() => import('./components/AddLeadModal'), 'AddLeadModal');
-const SophiaModal = lazyNamed(() => import('./components/SophiaModal'), 'SophiaModal');
-const AgencySettings = lazyNamed(() => import('./components/AgencySettings'), 'AgencySettings');
-const IntegrationsView = lazyNamed(() => import('./components/IntegrationsView'), 'IntegrationsView');
-const BillingUsageView = lazyNamed(() => import('./components/BillingUsageView'), 'BillingUsageView');
-const MigrationAdminView = lazyNamed(() => import('./components/MigrationAdminView'), 'MigrationAdminView');
-const OnboardingSignup = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingSignup');
-const OnboardingChecklistView = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingChecklistView');
-const SampleModeBanner = lazyNamed(() => import('./components/OnboardingView'), 'SampleModeBanner');
-const TeamPage = lazyDefault(() => import('./components/TeamPage'));
-const LeadListsView = lazyNamed(() => import('./components/LeadListsView'), 'LeadListsView');
-const LeadManagementView = lazyNamed(() => import('./components/LeadManagementView'), 'LeadManagementView');
-const AnalyticsView = lazyNamed(() => import('./components/AnalyticsView'), 'AnalyticsView');
-const EmailOutreachView = lazyNamed(() => import('./components/EmailOutreachView'), 'EmailOutreachView');
-const SMSOutreachView = lazyNamed(() => import('./components/SMSOutreachView'), 'SMSOutreachView');
-const CallsView = lazyNamed(() => import('./components/CallsView'), 'CallsView');
-const DialerModal = lazyNamed(() => import('./components/DialerModal'), 'DialerModal');
-const SophiaAICallModal = lazyNamed(() => import('./components/SophiaAICallModal'), 'SophiaAICallModal');
-const EmailComposerModal = lazyNamed(() => import('./components/EmailComposerModal'), 'EmailComposerModal');
-const SMSComposerModal = lazyNamed(() => import('./components/SMSComposerModal'), 'SMSComposerModal');
-const CallDetailModal = lazyNamed(() => import('./components/CallDetailModal'), 'CallDetailModal');
-const CommandCenter = lazyNamed(() => import('./components/command-center/CommandCenter'), 'CommandCenter');
-const CallIntelligenceDashboard = lazyNamed(
-  () => import('./components/CallIntelligenceDashboard'),
-  'CallIntelligenceDashboard'
-);
-const FollowUpQueueView = lazyNamed(() => import('./components/FollowUpQueueView'), 'FollowUpQueueView');
-const LeadIntelligenceView = lazyNamed(() => import('./components/LeadIntelligenceView'), 'LeadIntelligenceView');
-const AuditsProposalsView = lazyNamed(() => import('./components/AuditsProposalsView'), 'AuditsProposalsView');
-const AIWorkforceCenter = lazyNamed(
-  () => import('./components/ai-workforce/AIWorkforceCenter'),
-  'AIWorkforceCenter'
-);
-const PortalAdminPanel = lazyNamed(
-  () => import('./components/PortalAdminPanel'),
-  'PortalAdminPanel'
-);
-const PortalClientView = lazyNamed(
-  () => import('./components/PortalClientView'),
-  'PortalClientView'
-);
-const HelpSupportView = lazyNamed(
-  () => import('./components/HelpSupportView'),
-  'HelpSupportView'
-);
-const AcceptInvitePage = lazyDefault(() => import('./components/AcceptInvitePage.js'));
-const ImportLeadsView = lazyNamed(() => import('./components/RouteSummaryViews'), 'ImportLeadsView');
-const AIAnalysisView = lazyNamed(() => import('./components/RouteSummaryViews'), 'AIAnalysisView');
-const LeadScoringView = lazyNamed(() => import('./components/RouteSummaryViews'), 'LeadScoringView');
-const OpportunitiesView = lazyNamed(() => import('./components/RouteSummaryViews'), 'OpportunitiesView');
-
-const ViewLoadingFallback = () => (
-  <div className="flex flex-1 items-center justify-center p-12 text-slate-400">
-    <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
-      Loading view…
-    </p>
-  </div>
-);
-
-const FullScreenLoadingFallback = () => (
-  <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100">
-    <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
-      Loading MCA Lead Suite…
-    </p>
-  </div>
-);
-
-const ModalLoadingFallback = () => (
-  <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs">
-    <div className="rounded-xl border border-emerald-500/30 bg-[#0d121f] px-5 py-3 shadow-2xl">
-      <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">
-        Loading module…
-      </p>
-    </div>
-  </div>
-);
 import { getEmailDrafts } from './services/emailService';
 import {
   getSMSMessages,
@@ -172,6 +137,7 @@ export function App() {
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
   const [smsComposerLead, setSmsComposerLead] = useState<Lead | null>(null);
   const [dialerModalOpen, setDialerModalOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [dialerLead, setDialerLead] = useState<Lead | null>(null);
   const [dialerPhoneNumber, setDialerPhoneNumber] = useState<string>('');
   const [sophiaAICallLead, setSophiaAICallLead] = useState<Lead | null>(null);
@@ -1074,7 +1040,7 @@ export function App() {
 
   if (authLoading) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100">
+      <div role="status" aria-live="polite" className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
         <p className="font-mono text-xs uppercase tracking-[0.12em] text-emerald-400 animate-pulse">Loading MCA Lead Suite…</p>
       </div>
     );
@@ -1102,8 +1068,8 @@ export function App() {
 
   if (accessDenied.denied) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
-        <div className="w-full max-w-md bg-[#0d0f17] border border-white/10 border-t-2 border-t-rose-500 p-8 text-center space-y-6 shadow-2xl">
+      <main className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
+        <div role="alert" className="w-full max-w-md bg-[#0d0f17] border border-white/10 border-t-2 border-t-rose-500 p-8 text-center space-y-6 shadow-2xl">
           <div className="mx-auto w-12 h-12 border border-rose-500/40 flex items-center justify-center font-mono font-bold text-rose-400 bg-rose-500/10">
             !
           </div>
@@ -1124,26 +1090,26 @@ export function App() {
             Sign Out
           </button>
         </div>
-      </div>
+      </main>
     );
   }
 
   if (!auth) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
-        <div className="w-full max-w-md bg-[#0d0f17] border border-white/10 border-t-2 border-t-amber-400 p-8 text-center space-y-4">
+      <main className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
+        <div role="alert" className="w-full max-w-md bg-[#0d0f17] border border-white/10 border-t-2 border-t-amber-400 p-8 text-center space-y-4">
           <h1 className="text-xl font-bold tracking-tight text-white">Authentication Unavailable</h1>
           <p className="font-mono text-xs text-slate-300 leading-relaxed">
             {firebaseInitError || 'Firebase authentication could not be initialized in this environment.'}
           </p>
         </div>
-      </div>
+      </main>
     );
   }
 
   if (!firebaseUser) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100">
+      <main className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
         <div className="w-full max-w-sm bg-[#0d0f17] border border-white/10 border-t-2 border-t-emerald-400 p-8 text-center space-y-5">
           <div className="mx-auto w-12 h-12 border border-emerald-400/40 flex items-center justify-center font-mono font-bold text-emerald-400">
             MCA
@@ -1154,12 +1120,12 @@ export function App() {
           </div>
           <button
             onClick={() => signInWithPopup(auth, googleAuthProvider)}
-            className="w-full px-6 py-3 bg-emerald-400 text-slate-950 font-mono text-xs font-bold uppercase tracking-[0.08em] hover:shadow-[0_0_14px_rgba(0,255,157,0.55)] transition-shadow"
+            className="mca-touch w-full px-6 py-3 bg-emerald-400 text-slate-950 font-mono text-xs font-bold uppercase tracking-[0.08em] hover:shadow-[0_0_14px_rgba(0,255,157,0.55)] transition-shadow"
           >
             Sign in with Google
           </button>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -1774,9 +1740,12 @@ export function App() {
   };
 
   return (
-    <div id="mca-app-root" className="flex h-screen text-slate-300 antialiased font-sans selection:bg-mca-neonGreen selection:text-black">
-      {/* Sidebar */}
+    <div id="mca-app-root" className="flex h-[100dvh] text-slate-300 antialiased font-sans selection:bg-mca-neonGreen selection:text-black">
+      <SkipLink />
+      {/* Sidebar (drawer on mobile, rail on md+) */}
       <Sidebar
+        mobileOpen={mobileNavOpen}
+        onMobileClose={() => setMobileNavOpen(false)}
         currentTab={currentTab}
         onNavigate={(tab) => {
           sessionStorage.removeItem('leads-scroll-top');
@@ -1786,6 +1755,7 @@ export function App() {
           setSelectedLead(null);
           setCustomLeadListIds(null);
           setTargetSmsThread(null);
+          setMobileNavOpen(false);
           setCurrentTab(tab);
         }}
         onOpenImport={() => setImportModalOpen(true)}
@@ -1819,19 +1789,19 @@ export function App() {
         />
 
         {/* View Routing */}
-        <main className="hud-main-content flex-1 flex flex-col overflow-y-auto min-h-0">
+        <main id="main-content" tabIndex={-1} aria-label="Workspace" className="hud-main-content flex-1 flex flex-col overflow-y-auto min-h-0 pb-16 md:pb-0">
           {sampleMode && (
             <Suspense fallback={null}>
               <SampleModeBanner />
             </Suspense>
           )}
           {syncNotice && (
-            <div className="mx-5 mt-3 px-4 py-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
+            <div role="status" aria-live="polite" className="mx-3 sm:mx-5 mt-3 px-4 py-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
               <span>{syncNotice}</span>
               <button
                 type="button"
                 onClick={() => setSyncNotice(null)}
-                className="text-amber-300 hover:text-white font-semibold px-2 py-0.5 rounded"
+                className="mca-touch text-amber-300 hover:text-white font-semibold px-3 py-0.5 rounded"
               >
                 Dismiss
               </button>
@@ -1845,7 +1815,7 @@ export function App() {
                   404
                 </div>
                 <div className="space-y-2">
-                  <h2 className="text-lg font-bold text-white">Page Not Found</h2>
+                  <h1 className="text-lg font-bold text-white">Page Not Found</h1>
                   <p className="text-xs text-slate-400">
                     No CRM workspace route matches{' '}
                     <span className="font-mono text-slate-200">{unknownRoutePath}</span>.
@@ -2175,6 +2145,8 @@ export function App() {
             <TeamPage currentUserRole={currentUserRole as AppRole} />
           ) : currentTab === 'migrations' ? (
             <MigrationAdminView />
+          ) : currentTab === 'security_compliance' ? (
+            <SecurityComplianceView />
           ) : (
             <LeadsTable
               leads={leads}
@@ -2250,6 +2222,26 @@ export function App() {
           }}
         />
       </div>
+
+      {/* MCA-056: one-handed mobile navigation (md:hidden inside) */}
+      <MobileBottomNav
+        currentTab={currentTab}
+        menuOpen={mobileNavOpen}
+        smsCount={smsCount}
+        approvalsCount={sidebarCounts.approvalsCount}
+        onNavigate={(tab) => {
+          setUnknownRoutePath(null);
+          setSelectedLead(null);
+          setMobileNavOpen(false);
+          setCurrentTab(tab);
+        }}
+        onOpenDialer={() => {
+          setDialerLead(selectedLead || null);
+          setDialerPhoneNumber(selectedLead?.phone || '');
+          setDialerModalOpen(true);
+        }}
+        onOpenMenu={() => setMobileNavOpen((open) => !open)}
+      />
 
       {/* Import Modal */}
       {importModalOpen && (

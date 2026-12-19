@@ -65,7 +65,7 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
     <section data-purpose="primary-top-metrics" id="mca-telemetry-grid">
       <div className="text-[10px] font-mono tracking-widest text-slate-400 uppercase mb-2 flex items-center justify-between">
         <span className="flex items-center gap-1.5">
-          <i className="fa-solid fa-chart-line text-cyan-400"></i>
+          <i aria-hidden="true" className="fa-solid fa-chart-line text-cyan-400"></i>
           Agency Executive Telemetry (Live Sync)
         </span>
         <span className="text-slate-500 hidden sm:inline">Separating Confirmed from Pipeline Deals</span>
@@ -73,99 +73,99 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
 
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
         {/* Card 1: Total Leads (Neon Cyan) */}
-        <div
+        <button type="button"
           onClick={click('pipeline')}
-          className="glass-panel p-3.5 rounded-xl hud-border-cyan hover:border-cyan-500/40 transition group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-cyan hover:border-cyan-500/40 transition group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Total Leads</span>
-            <i className="fa-solid fa-database text-cyan-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-database text-cyan-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white group-hover:text-cyan-400 transition">
             {leads.length}
           </div>
           <div className="text-[10px] font-mono text-cyan-400/90 mt-0.5">Discovered in OR</div>
-        </div>
+        </button>
 
         {/* Card 2: Hot Leads (Laser Emerald) */}
-        <div
+        <button type="button"
           onClick={click('pipeline')}
-          className="glass-panel p-3.5 rounded-xl hud-border-green hover:border-mca-neonGreen transition group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-green hover:border-mca-neonGreen transition group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Hot Leads</span>
-            <i className="fa-solid fa-fire text-mca-neonGreen animate-bounce"></i>
+            <i aria-hidden="true" className="fa-solid fa-fire text-mca-neonGreen animate-bounce"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-mca-neonGreen">{m.hot}</div>
           <div className="text-[10px] font-mono text-emerald-400 mt-0.5">High Intent &gt; 80</div>
-        </div>
+        </button>
 
         {/* Card 3: Qualified Opps (Electric Purple) */}
-        <div
+        <button type="button"
           onClick={click('pipeline')}
-          className="glass-panel p-3.5 rounded-xl hud-border-purple hover:border-purple-500/40 transition group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-purple hover:border-purple-500/40 transition group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Qualified Opps</span>
-            <i className="fa-solid fa-bolt text-purple-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-bolt text-purple-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-purple-300 group-hover:text-white transition">
             {m.qualified}
           </div>
           <div className="text-[10px] font-mono text-purple-400/90 mt-0.5">Score ≥ 60</div>
-        </div>
+        </button>
 
         {/* Card 4: Active Clients */}
-        <div
+        <button type="button"
           onClick={click('clients')}
-          className="glass-panel p-3.5 rounded-xl hud-border-green hover:border-emerald-500/40 transition group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-green hover:border-emerald-500/40 transition group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Active Clients</span>
-            <i className="fa-solid fa-shield-halved text-emerald-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-shield-halved text-emerald-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white group-hover:text-emerald-300 transition">
             {m.live}
           </div>
           <div className="text-[10px] font-mono text-emerald-400 mt-0.5">{m.retention}% Retention</div>
-        </div>
+        </button>
 
         {/* Card 5: Won MRR */}
-        <div
+        <button type="button"
           onClick={click('revenue')}
-          className="glass-panel p-3.5 rounded-xl hud-border-green bg-gradient-to-br from-emerald-950/20 to-transparent group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-green bg-gradient-to-br from-emerald-950/20 to-transparent group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Won MRR</span>
-            <i className="fa-solid fa-dollar-sign text-mca-neonGreen"></i>
+            <i aria-hidden="true" className="fa-solid fa-dollar-sign text-mca-neonGreen"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-mca-neonGreen">{money(m.wonMRR)}</div>
           <div className="text-[10px] font-mono text-slate-300 mt-0.5">CONFIRMED Retainers</div>
-        </div>
+        </button>
 
         {/* Card 6: Pipeline MRR */}
-        <div
+        <button type="button"
           onClick={click('revenue')}
-          className="glass-panel p-3.5 rounded-xl border-l-2 border-slate-600 hover:border-slate-500 transition group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl border-l-2 border-slate-600 hover:border-slate-500 transition group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Pipeline MRR</span>
-            <i className="fa-solid fa-arrow-trend-up text-slate-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-arrow-trend-up text-slate-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-slate-200 group-hover:text-white transition">
             {money(m.pipelineMRR)}
           </div>
           <div className="text-[10px] font-mono text-slate-500 mt-0.5">Active Pipeline Deals</div>
-        </div>
+        </button>
 
         {/* Card 7: At-Risk MRR (Crimson) */}
-        <div
+        <button type="button"
           onClick={click('clients')}
-          className="glass-panel p-3.5 rounded-xl hud-border-red bg-rose-950/20 group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-red bg-rose-950/20 group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-rose-300 font-mono">
             <span>At-Risk MRR</span>
-            <i className="fa-solid fa-triangle-exclamation text-rose-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-triangle-exclamation text-rose-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-rose-400 group-hover:text-rose-300 transition">
             {money(m.atRiskMRR)}
@@ -175,13 +175,13 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
               ? `${m.atRisk.length} account${m.atRisk.length === 1 ? '' : 's'} flagged (${firstWord(m.atRisk[0].business_name)})`
               : 'No accounts flagged'}
           </div>
-        </div>
+        </button>
 
         {/* Card 8: Renewals <90d (Amber) */}
-        <div onClick={click('clients')} className="glass-panel p-3.5 rounded-xl hud-border-amber group cursor-pointer">
+        <button type="button" onClick={click('clients')} className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl hud-border-amber group cursor-pointer">
           <div className="flex items-center justify-between text-[11px] text-amber-300 font-mono">
             <span>Renewals &lt;90d</span>
-            <i className="fa-solid fa-hourglass-half text-amber-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-hourglass-half text-amber-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-amber-300 group-hover:text-white transition">
             {m.renewals.length}
@@ -189,37 +189,37 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
           <div className="text-[10px] font-mono text-amber-400 mt-0.5">
             {nextRenewal ? `${shortName(nextRenewal.c.business_name)} (${nextRenewal.d}d)` : 'None due'}
           </div>
-        </div>
+        </button>
 
         {/* Card 9: AI Tasks Today */}
-        <div
+        <button type="button"
           onClick={click('ai_workforce')}
-          className="glass-panel p-3.5 rounded-xl border-l-2 border-purple-500/50 group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl border-l-2 border-purple-500/50 group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>AI Tasks Today</span>
-            <i className="fa-solid fa-robot text-purple-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-robot text-purple-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white group-hover:text-purple-300 transition">
             {m.aiToday}
           </div>
           <div className="text-[10px] font-mono text-purple-400 mt-0.5">7 Autonomous Agents</div>
-        </div>
+        </button>
 
         {/* Card 10: Pending Approvals */}
-        <div
+        <button type="button"
           onClick={click('ai_workforce')}
-          className="glass-panel p-3.5 rounded-xl border-l-2 border-slate-600 group cursor-pointer"
+          className="glass-panel min-h-[44px] w-full p-3.5 text-left rounded-xl border-l-2 border-slate-600 group cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
             <span>Pending Approvals</span>
-            <i className="fa-solid fa-user-check text-slate-400"></i>
+            <i aria-hidden="true" className="fa-solid fa-user-check text-slate-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-slate-200 group-hover:text-white transition">
             {m.pending}
           </div>
           <div className="text-[10px] font-mono text-slate-500 mt-0.5">Human-in-the-Loop</div>
-        </div>
+        </button>
       </div>
     </section>
   );

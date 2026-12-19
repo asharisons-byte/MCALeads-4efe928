@@ -63,7 +63,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           <button
             onClick={onClose}
             className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
-          >
+           aria-label="Close">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -79,7 +79,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs focus:outline-none focus:border-indigo-500"
-              />
+               aria-label="Date"/>
             </div>
             <div>
               <label className="text-slate-400 block mb-1 font-semibold">Time</label>
@@ -87,7 +87,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                 value={time}
                 onChange={(e) => setTime(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs focus:outline-none focus:border-indigo-500"
-              >
+               aria-label="Time">
                 <option value="9:00 AM">9:00 AM</option>
                 <option value="10:00 AM">10:00 AM</option>
                 <option value="11:30 AM">11:30 AM</option>
@@ -105,7 +105,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               value={type}
               onChange={(e) => setType(e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white text-xs focus:outline-none focus:border-indigo-500"
-            >
+             aria-label="Type">
               <option value="Discovery Call">Discovery Call</option>
               <option value="Audit Review Call">Audit Review Call</option>
               <option value="Proposal Decision Call">Proposal Decision Call</option>
@@ -148,8 +148,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder={`e.g. Call ${lead.contact_name || 'owner'} to review the ${lead.recommended_service} package and answer pricing questions.`}
-              className="w-full bg-slate-800/90 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:outline-none focus:border-indigo-500 placeholder:text-slate-500"
-            />
+              className="w-full bg-slate-800/90 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:outline-none focus:border-indigo-500 placeholder:text-slate-400"
+             aria-label="Note"/>
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">

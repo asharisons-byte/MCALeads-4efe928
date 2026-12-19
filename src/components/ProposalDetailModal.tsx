@@ -234,13 +234,13 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
               onClick={() => window.print()}
               className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-mca-hover rounded-lg transition-colors"
               title="Print Proposal"
-            >
+             aria-label="Print Proposal">
               <Printer className="w-4 h-4" />
             </button>
             <button
               onClick={onClose}
               className="p-1.5 text-slate-500 hover:text-slate-200 hover:bg-mca-hover rounded-lg transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -598,7 +598,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                               onClick={() => handleRemoveService(srv.id)}
                               className="mt-1 p-1 text-slate-500 hover:text-rose-400 transition-colors block ml-auto"
                               title="Remove service"
-                            >
+                             aria-label="Remove service">
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -645,7 +645,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                         value={setupFee}
                         onChange={(e) => setSetupFee(Number(e.target.value) || 0)}
                         className="w-full px-3 py-2 text-sm bg-mca-void/40 border border-white/15 rounded-lg text-white focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                      />
+                       aria-label="Setup fee"/>
                     </div>
 
                     <div>
@@ -656,7 +656,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                         value={contractMonths}
                         onChange={(e) => setContractMonths(Number(e.target.value) || 6)}
                         className="w-full px-3 py-2 text-sm bg-mca-void/40 border border-white/15 rounded-lg text-white focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                      >
+                       aria-label="Contract months">
                         <option value={3}>3 Months (Milestone Pilot)</option>
                         <option value={6}>6 Months (Standard Agreement)</option>
                         <option value={12}>12 Months (Annual Growth Partner)</option>
@@ -718,7 +718,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                         onChange={(e) => setVersionNote(e.target.value)}
                         placeholder="e.g. Scoped down paid ads per client request"
                         className="w-full px-3 py-1.5 text-xs bg-mca-void/40 border border-white/15 rounded-lg text-white"
-                      />
+                       aria-label="Version note"/>
                     </div>
 
                     <button
@@ -769,7 +769,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                     onChange={(e) => setObjectionText(e.target.value)}
                     placeholder="e.g. 'We love the audit, but $2,400/month is out of our budget right now. Can we start smaller or do month-to-month?'"
                     className="w-full px-3.5 py-2 text-sm bg-mca-void/40 border border-white/15 rounded-lg text-white focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                  />
+                   aria-label="Objection text"/>
                 </div>
 
                 <div>
@@ -782,7 +782,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                     onChange={(e) => setTargetBudget(e.target.value)}
                     placeholder="e.g. 1500"
                     className="w-full max-w-xs px-3 py-2 text-sm bg-mca-void/40 border border-white/15 rounded-lg text-white"
-                  />
+                   aria-label="Target budget"/>
                 </div>
 
                 <button
@@ -932,7 +932,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                   disabled
                   placeholder="owner@business.com"
                   className="w-full px-3.5 py-2 text-sm bg-mca-void/40 border border-white/10 rounded-lg text-slate-200"
-                />
+                 aria-label="owner@business.com"/>
               </div>
 
               <div>
@@ -944,7 +944,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                   value={emailSubject}
                   onChange={(e) => setEmailSubject(e.target.value)}
                   className="w-full px-3.5 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                />
+                 aria-label="Email subject"/>
               </div>
 
               <div>
@@ -956,7 +956,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                   value={emailBody}
                   onChange={(e) => setEmailBody(e.target.value)}
                   className="w-full px-3.5 py-2.5 text-sm bg-mca-card border border-white/15 rounded-lg text-white font-sans"
-                />
+                 aria-label="Email body"/>
               </div>
 
               <div className="flex items-center justify-between pt-2">
@@ -1060,7 +1060,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                   value={confirmRetainer}
                   onChange={(e) => setConfirmRetainer(Number(e.target.value) || 0)}
                   className="w-full px-3 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white font-bold"
-                />
+                 aria-label="Confirm retainer"/>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1073,7 +1073,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                     value={confirmSetup}
                     onChange={(e) => setConfirmSetup(Number(e.target.value) || 0)}
                     className="w-full px-3 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white"
-                  />
+                   aria-label="Confirm setup"/>
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-200 mb-1">
@@ -1084,7 +1084,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                     value={confirmContract}
                     onChange={(e) => setConfirmContract(e.target.value)}
                     className="w-full px-3 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white"
-                  />
+                   aria-label="Confirm contract"/>
                 </div>
               </div>
 
@@ -1097,7 +1097,7 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                   value={confirmStartDate}
                   onChange={(e) => setConfirmStartDate(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-mca-card border border-white/15 rounded-lg text-white"
-                />
+                 aria-label="Confirm start date"/>
               </div>
             </div>
 

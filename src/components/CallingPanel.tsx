@@ -34,11 +34,11 @@ const patch = (path: string, payload: any) =>
   api(path, { method: 'PATCH', body: JSON.stringify(payload) });
 
 const inputCls =
-  'rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500';
+  'min-h-[44px] rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-400';
 const btnCls =
-  'rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+  'min-h-[44px] rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 const primaryCls =
-  'rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
+  'min-h-[44px] rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50';
 const cardCls = 'rounded border border-slate-800 bg-slate-900/60 p-4 space-y-3';
 
 function useAction() {
@@ -193,7 +193,7 @@ export function CallingPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Agent name (e.g. Home PC)"
-            value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+            value={agentName} onChange={(e) => setAgentName(e.target.value)}  aria-label="Agent name (e.g. Home PC)"/>
           <button className={primaryCls} disabled={!agentName.trim()}
             onClick={async () => {
               const result = await refresh(
@@ -271,28 +271,28 @@ export function CallingPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Config name" value={sipForm.name}
-            onChange={(e) => setSipForm({ ...sipForm, name: e.target.value })} />
+            onChange={(e) => setSipForm({ ...sipForm, name: e.target.value })}  aria-label="Config name"/>
           <input className={inputCls} placeholder="Called number +1…" value={sipForm.calledNumberE164}
-            onChange={(e) => setSipForm({ ...sipForm, calledNumberE164: e.target.value })} />
+            onChange={(e) => setSipForm({ ...sipForm, calledNumberE164: e.target.value })}  aria-label="Called number +1"/>
           <input className={inputCls} placeholder="SIP destination e.g. sip:sophia@host"
             value={sipForm.sipDestination}
-            onChange={(e) => setSipForm({ ...sipForm, sipDestination: e.target.value })} />
+            onChange={(e) => setSipForm({ ...sipForm, sipDestination: e.target.value })}  aria-label="SIP destination e.g. sip:sophia@host"/>
           <input className={inputCls} placeholder="SIP trunk ID (reference only)"
             value={sipForm.sipTrunkId}
-            onChange={(e) => setSipForm({ ...sipForm, sipTrunkId: e.target.value })} />
+            onChange={(e) => setSipForm({ ...sipForm, sipTrunkId: e.target.value })}  aria-label="SIP trunk ID (reference only)"/>
           <input className={inputCls} placeholder="SIP trunk name"
             value={sipForm.sipTrunkName}
-            onChange={(e) => setSipForm({ ...sipForm, sipTrunkName: e.target.value })} />
+            onChange={(e) => setSipForm({ ...sipForm, sipTrunkName: e.target.value })}  aria-label="SIP trunk name"/>
           <label className="flex items-center gap-1 text-sm text-slate-400">
             Ring timeout (s)
             <input className={inputCls} type="number" min={5} max={300}
               value={sipForm.sipRingTimeoutSeconds}
-              onChange={(e) => setSipForm({ ...sipForm, sipRingTimeoutSeconds: e.target.value })} />
+              onChange={(e) => setSipForm({ ...sipForm, sipRingTimeoutSeconds: e.target.value })}  aria-label="Sip ring timeout seconds"/>
           </label>
           <label className="flex items-center gap-1 text-sm text-slate-400">
             Agent-offline fallback
             <select className={inputCls} value={sipForm.sipFallbackMode}
-              onChange={(e) => setSipForm({ ...sipForm, sipFallbackMode: e.target.value })}>
+              onChange={(e) => setSipForm({ ...sipForm, sipFallbackMode: e.target.value })} aria-label="Sip fallback mode">
               <option value="ivr">IVR (failover leg)</option>
               <option value="voicemail">Voicemail (failover leg)</option>
             </select>
@@ -300,7 +300,7 @@ export function CallingPanel() {
           <label className="flex items-center gap-1 text-sm text-slate-400">
             No-answer action
             <select className={inputCls} value={sipForm.sipNoAnswerAction}
-              onChange={(e) => setSipForm({ ...sipForm, sipNoAnswerAction: e.target.value })}>
+              onChange={(e) => setSipForm({ ...sipForm, sipNoAnswerAction: e.target.value })} aria-label="Sip no answer action">
               <option value="voicemail">Voicemail + callback task</option>
               <option value="ivr">IVR + callback task</option>
               <option value="task_only">Callback task only</option>
@@ -486,7 +486,7 @@ export function CallingPanel() {
             <div className="flex flex-wrap gap-2">
               <input className={inputCls} placeholder="Verified number +1…"
                 value={poolPhones[pool.id] || ''}
-                onChange={(e) => setPoolPhones((prev) => ({ ...prev, [pool.id]: e.target.value }))} />
+                onChange={(e) => setPoolPhones((prev) => ({ ...prev, [pool.id]: e.target.value }))}  aria-label="Verified number +1"/>
               <button className={btnCls} disabled={!poolPhones[pool.id]}
                 onClick={() => refresh(
                   () => post(`/api/calling/pools/${pool.id}/members`,
@@ -499,7 +499,7 @@ export function CallingPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="New pool name"
-            value={poolName} onChange={(e) => setPoolName(e.target.value)} />
+            value={poolName} onChange={(e) => setPoolName(e.target.value)}  aria-label="New pool name"/>
           <button className={primaryCls} disabled={!poolName.trim()}
             onClick={async () => {
               await refresh(() => post('/api/calling/pools', { name: poolName }), 'Pool created.');
@@ -599,11 +599,11 @@ export function CallingPanel() {
         ))}
         <div className="flex flex-wrap gap-2">
           <input className={inputCls} placeholder="Session name"
-            value={sessionName} onChange={(e) => setSessionName(e.target.value)} />
+            value={sessionName} onChange={(e) => setSessionName(e.target.value)}  aria-label="Session name"/>
           <input className={inputCls} placeholder="Lead IDs, comma separated"
-            value={sessionLeadIds} onChange={(e) => setSessionLeadIds(e.target.value)} />
+            value={sessionLeadIds} onChange={(e) => setSessionLeadIds(e.target.value)}  aria-label="Lead IDs, comma separated"/>
           <select className={inputCls} value={sessionPoolId}
-            onChange={(e) => setSessionPoolId(e.target.value)}>
+            onChange={(e) => setSessionPoolId(e.target.value)} aria-label="Session pool id">
             <option value="">No pool (backend default caller ID)</option>
             {pools.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>

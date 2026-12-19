@@ -81,7 +81,7 @@ export const MultiAgentPipelineRunner: React.FC<MultiAgentPipelineRunnerProps> =
               onChange={(e) => setSelectedLeadId(e.target.value)}
               disabled={isRunning}
               className="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:border-indigo-500 max-w-xs"
-            >
+             aria-label="Selected lead id">
               {leads.map((l) => (
                 <option key={l.lead_id} value={l.lead_id}>
                   {l.business_name} ({l.niche || 'Contractor'} - {l.city || 'OR'})

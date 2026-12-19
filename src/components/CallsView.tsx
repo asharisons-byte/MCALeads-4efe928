@@ -325,7 +325,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full pl-9 pr-4 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-              />
+               aria-label="Search business, contact, phone"/>
             </div>
 
             {/* Filter Pills */}
@@ -451,7 +451,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
                                   }}
                                   className="text-slate-400 hover:text-indigo-400"
                                   title="View lead profile"
-                                >
+                                 aria-label="View lead profile">
                                   <ExternalLink className="w-3 h-3" />
                                 </button>
                               )}
@@ -724,7 +724,7 @@ export const CallsView: React.FC<CallsViewProps> = ({
                           }}
                           className="p-1 rounded text-slate-400 hover:text-rose-400"
                           title="Remove from queue"
-                        >
+                         aria-label="Remove from queue">
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
