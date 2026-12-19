@@ -41,6 +41,12 @@ import {
   MIGRATION_0013_SQL,
   MIGRATION_0013_TABLES,
 } from './migrations/sql0013.generated.js';
+import {
+  MIGRATION_0014_SHA256,
+  MIGRATION_0014_SOURCE_FILE,
+  MIGRATION_0014_SQL,
+  MIGRATION_0014_TABLES,
+} from './migrations/sql0014.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -69,6 +75,18 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0013_SHA256,
     tables: MIGRATION_0013_TABLES,
     sql: MIGRATION_0013_SQL,
+  },
+  // 0014 (Sprint 6 batch D): API/portal tables. Hardened phased
+  // shape from the start like 0012/0013; apply after 0013 (its FKs
+  // reference organizations/users/leads/usage_records only, so it
+  // also completes standalone with warnings if a referenced table
+  // is missing — re-run after 0012/0013 to add those FKs).
+  '0014': {
+    id: '0014',
+    sourceFile: MIGRATION_0014_SOURCE_FILE,
+    sha256: MIGRATION_0014_SHA256,
+    tables: MIGRATION_0014_TABLES,
+    sql: MIGRATION_0014_SQL,
   },
 };
 

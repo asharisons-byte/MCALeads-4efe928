@@ -595,6 +595,24 @@ export async function runEvals(
     return { run: publicEvalRun(run!), results: [] };
   }
 
+  // MCA-044 budget gate (dynamic import: aiCostService depends on
+  // callQualityService, which depends on this module). Eval runs are
+  // AI-spend actions; a reached/unverifiable blocking budget pauses
+  // them fail-closed. Core CRM is unaffected.
+  const { checkAiBudget } = await import('./aiCostService.js');
+  const budget = await checkAiBudget({
+    organizationId, action: 'sophia_eval.run', actor, ctx, env,
+  });
+  if (!budget.allowed) {
+    await updateSophiaEvalRun(organizationId, run!.id!, {
+      status: 'failed', error: budget.reason, completedAt: new Date(),
+    }).catch(() => null);
+    await auditCalling(organizationId, actor, ctx, 'sophia_eval.run',
+      'sophia_eval_run', String(run!.id), 'denied', budget.code,
+      { configVersion: config.version, budgetId: budget.budgetId });
+    throw callingForbidden(budget.reason, budget.code);
+  }
+
   let passed = 0;
   let errors = 0;
   const latencies: number[] = [];

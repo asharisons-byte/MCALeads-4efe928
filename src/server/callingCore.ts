@@ -18,6 +18,13 @@ import {
   type SipNoAnswerAction,
 } from '../db/callingRepository.js';
 import { recordAudit } from './auditLog.js';
+import { listPiiRedactionPolicies } from '../db/costAttributionRepository.js';
+import {
+  DEFAULT_PII_POLICY,
+  PII_FIELDS,
+  redactForLog,
+  type EffectivePiiPolicy,
+} from './piiRedactionCore.js';
 import {
   LeadManagementError,
   type LeadManagementActor,
@@ -50,6 +57,34 @@ export async function auditCalling(
   reason: string | null = null,
   newData?: unknown
 ) {
+  // MCA-044: audit payloads are log copies — PII in newData is masked
+  // per the org redaction policy (default: phone/email). Actor
+  // identity fields stay intact for accountability; stored lead data
+  // is never touched.
+  let safeNewData = newData;
+  if (newData !== undefined) {
+    let policy: EffectivePiiPolicy = { ...DEFAULT_PII_POLICY };
+    try {
+      const row = (await listPiiRedactionPolicies(organizationId))[0];
+      if (row) {
+        policy = {
+          fields: (row.fields ?? []).filter((f) => PII_FIELDS.includes(f)),
+          applyToLogs: row.applyToLogs,
+          applyToExports: row.applyToExports,
+          applyToPrompts: row.applyToPrompts,
+          maskStyle: row.maskStyle === 'partial' ? 'partial' : 'full',
+          isActive: row.isActive,
+          source: 'stored',
+          storeAvailable: true,
+          updatedByUserId: row.updatedByUserId,
+          updatedAt: row.updatedAt?.toISOString() ?? null,
+        };
+      }
+    } catch {
+      // Pre-migration / store error: default policy still masks.
+    }
+    safeNewData = redactForLog(newData, policy);
+  }
   await recordAudit(getAuditStore(), {
     organizationId,
     userId: actor.userId,
@@ -62,7 +97,7 @@ export async function auditCalling(
     resourceId,
     outcome,
     reason,
-    ...(newData !== undefined ? { newData } : {}),
+    ...(newData !== undefined ? { newData: safeNewData } : {}),
   });
 }
 

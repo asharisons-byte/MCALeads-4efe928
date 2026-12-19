@@ -752,12 +752,31 @@ export async function recordDialerDisposition(
     status: 'completed', disposition, dispositionNote: note,
     completedAt: new Date(),
   });
-  await insertCallDispositionRecord({
+  const dispositionRecord = await insertCallDispositionRecord({
     id: null, organizationId, leadId: item.leadId,
     inboundCallId: null, dialerItemId: itemId,
     disposition, note, recordedByUserId: actor.userId,
     recordedByLabel: actor.email, createdAt: null, updatedAt: null,
   });
+  // MCA-050: appointment_booked queues calendar/connector sync +
+  // meeting.booked webhook (lazy import avoids a module cycle; the
+  // hook never throws into the disposition path and records honest
+  // not_configured/failed outcomes in connector sync logs).
+  let meetingSync: { calendarEventId: number | null; jobId: number | null } | null = null;
+  if (disposition === 'appointment_booked') {
+    try {
+      const { onMeetingBooked } = await import('./connectorService.js');
+      meetingSync = await onMeetingBooked({
+        organizationId, leadId: item.leadId,
+        dispositionRecordId: dispositionRecord?.id ?? null,
+        sourceRef: `dialer-item-${itemId}`,
+        note,
+        startsAt: input?.meetingStartsAt ? new Date(input.meetingStartsAt) : undefined,
+      });
+    } catch (err: any) {
+      console.error('[connectors] meeting-booked hook failed', err?.message || err);
+    }
+  }
   let consentRevoked = false;
   if (SUPPRESSING_DISPOSITIONS.has(disposition) && item.phoneE164) {
     consentRevoked = await recordContactConsent({
@@ -769,7 +788,7 @@ export async function recordDialerDisposition(
     'dialer_queue_item', String(itemId), 'success', null,
     { disposition, leadId: item.leadId, consentRevoked });
   await maybeCompleteSession(organizationId, item.sessionId);
-  return { item: publicItem(updated!), consentRevoked };
+  return { item: publicItem(updated!), consentRevoked, meetingSync };
 }
 
 export async function dialerOutcomesReport(organizationId: number) {

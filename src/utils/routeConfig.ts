@@ -2,6 +2,7 @@ import type { NavigationItem } from '../components/Sidebar';
 
 export type ParsedAppRoute =
   | { kind: 'accept_invite' }
+  | { kind: 'portal' }
   | { kind: 'crm'; tab: NavigationItem; leadId?: string }
   | { kind: 'not_found'; pathname: string };
 
@@ -34,6 +35,7 @@ const TAB_TO_PATH: Record<NavigationItem, string> = {
   ai_workforce: '/ai-workforce',
   ai_approvals: '/ai-approvals',
   client_portal: '/client-portal',
+  help_support: '/help',
 };
 
 const SEGMENT_TO_TAB: Record<string, NavigationItem> = {};
@@ -63,6 +65,12 @@ export function parseAppLocation(pathname: string): ParsedAppRoute {
 
   if (lower === '/accept-invite') {
     return { kind: 'accept_invite' };
+  }
+
+  // External client portal (MCA-052): separate minimal layout, no
+  // agency auth/nav. Magic link arrives as /portal?token=...
+  if (lower === '/portal' || lower.startsWith('/portal/')) {
+    return { kind: 'portal' };
   }
 
   if (normalized === '/') {

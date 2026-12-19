@@ -1710,5 +1710,7 @@ export interface ProposalAnalyticsMetrics {
 }
 
 export * from './types/aiWorkforce';
-export * from './types/clientPortal';
+// Sprint 6 batch D: legacy client-portal types deleted with the
+// dead localStorage portal (server-side portal types live in
+// src/db/portalSupportRepository.ts).
 export * from './types/commandCenter';

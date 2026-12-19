@@ -5,12 +5,9 @@ import { Sidebar, NavigationItem } from './components/Sidebar';
 import { Header } from './components/Header';
 import { QuickActionDock } from './components/QuickActionDock';
 import { generateAgencyAlerts, getCampaigns } from './services/commandCenterService';
-import { ClientPortalUser } from './types/clientPortal';
-import {
-  createClientPortalSession,
-  clearCurrentClientPortalSession,
-  getCurrentClientPortalSession,
-} from './services/clientPortalService';
+// MCA-052: legacy browser-only client portal (localStorage + PIN)
+// is retired/hidden; the server-side portal lives at /portal
+// (external viewers) and the Client Portal tab (agency admin).
 
 import { lazyNamed, lazyDefault } from './utils/lazyRetry';
 
@@ -53,17 +50,17 @@ const AIWorkforceCenter = lazyNamed(
   () => import('./components/ai-workforce/AIWorkforceCenter'),
   'AIWorkforceCenter'
 );
-const ClientPortalAgencyHub = lazyNamed(
-  () => import('./components/client-portal/ClientPortalAgencyHub'),
-  'ClientPortalAgencyHub'
+const PortalAdminPanel = lazyNamed(
+  () => import('./components/PortalAdminPanel'),
+  'PortalAdminPanel'
 );
-const ClientPortalLayout = lazyNamed(
-  () => import('./components/client-portal/ClientPortalLayout'),
-  'ClientPortalLayout'
+const PortalClientView = lazyNamed(
+  () => import('./components/PortalClientView'),
+  'PortalClientView'
 );
-const ClientLoginView = lazyNamed(
-  () => import('./components/client-portal/ClientLoginView'),
-  'ClientLoginView'
+const HelpSupportView = lazyNamed(
+  () => import('./components/HelpSupportView'),
+  'HelpSupportView'
 );
 const AcceptInvitePage = lazyDefault(() => import('./components/AcceptInvitePage.js'));
 const ImportLeadsView = lazyNamed(() => import('./components/RouteSummaryViews'), 'ImportLeadsView');
@@ -180,8 +177,6 @@ export function App() {
   const [sophiaAICallLead, setSophiaAICallLead] = useState<Lead | null>(null);
   const [activeBulkProgress, setActiveBulkProgress] = useState<BulkProgress | null>(null);
   const [selectedCallRecord, setSelectedCallRecord] = useState<CallRecord | null>(null);
-  const [clientPortalScreen, setClientPortalScreen] = useState<'none' | 'login' | 'portal'>('none');
-  const [clientPortalActiveUser, setClientPortalActiveUser] = useState<ClientPortalUser | null>(null);
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
   const [smsCount, setSmsCount] = useState(0);
   const [unreadSmsByLead, setUnreadSmsByLead] = useState<Record<string, LeadSMSUnreadInfo>>({});
@@ -831,10 +826,6 @@ export function App() {
       setSmsCount(messages.length);
       initSyncedRef.current = true;
 
-      const activePortalSession = getCurrentClientPortalSession();
-      if (activePortalSession && activePortalSession.user) {
-        setClientPortalActiveUser(activePortalSession.user);
-      }
     }
     initData();
     return () => {
@@ -990,6 +981,12 @@ export function App() {
 
       setIsAcceptInviteRoute(false);
 
+      if (parsed.kind === 'portal') {
+        // External portal is a full-page layout; reload into it.
+        window.location.reload();
+        return;
+      }
+
       if (parsed.kind === 'not_found') {
         setUnknownRoutePath(parsed.pathname);
         setSelectedLead(null);
@@ -1026,7 +1023,6 @@ export function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (isAcceptInviteRoute) return;
-    if (clientPortalScreen !== 'none') return;
 
     if (isPopStateNavRef.current) {
       isPopStateNavRef.current = false;
@@ -1053,13 +1049,25 @@ export function App() {
     if (currentNormalized !== desiredPath) {
       window.history.pushState({ tab: currentTab, leadId: selectedLead?.lead_id || null }, '', desiredPath);
     }
-  }, [currentTab, selectedLead, unknownRoutePath, isAcceptInviteRoute, clientPortalScreen]);
+  }, [currentTab, selectedLead, unknownRoutePath, isAcceptInviteRoute]);
 
   // Early returns (all Hooks must remain above this line)
   if (isAcceptInviteRoute || normalizePathname(window.location.pathname).toLowerCase() === '/accept-invite') {
     return (
       <Suspense fallback={<FullScreenLoadingFallback />}>
         <AcceptInvitePage />
+      </Suspense>
+    );
+  }
+
+  // External client portal (MCA-052): no agency auth/nav, grant-scoped.
+  if (
+    initialRoute.kind === 'portal' ||
+    normalizePathname(window.location.pathname).toLowerCase().startsWith('/portal')
+  ) {
+    return (
+      <Suspense fallback={<FullScreenLoadingFallback />}>
+        <PortalClientView />
       </Suspense>
     );
   }
@@ -1765,43 +1773,6 @@ export function App() {
     }
   };
 
-  // Full-Screen Client Portal Override (Strict Multi-Tenant Isolation from Agency Suite)
-  if (clientPortalScreen === 'portal' && clientPortalActiveUser) {
-    return (
-      <Suspense fallback={<FullScreenLoadingFallback />}>
-        <ClientPortalLayout
-          currentUser={clientPortalActiveUser}
-          onLogout={() => {
-            clearCurrentClientPortalSession();
-            setClientPortalActiveUser(null);
-            setClientPortalScreen('login');
-          }}
-          onExitToAgencySuite={() => {
-            setClientPortalScreen('none');
-            setCurrentTab('client_portal');
-          }}
-        />
-      </Suspense>
-    );
-  }
-
-  if (clientPortalScreen === 'login') {
-    return (
-      <Suspense fallback={<FullScreenLoadingFallback />}>
-        <ClientLoginView
-          onLoginSuccess={(user) => {
-            setClientPortalActiveUser(user);
-            setClientPortalScreen('portal');
-          }}
-          onExitToAgencySuite={() => {
-            setClientPortalScreen('none');
-            setCurrentTab('client_portal');
-          }}
-        />
-      </Suspense>
-    );
-  }
-
   return (
     <div id="mca-app-root" className="flex h-screen text-slate-300 antialiased font-sans selection:bg-mca-neonGreen selection:text-black">
       {/* Sidebar */}
@@ -2145,25 +2116,12 @@ export function App() {
                   getLeads().then((fresh) => setLeads(fresh));
                   setActivities(getActivities());
                 }}
-                onLaunchClientPortal={(user) => {
-                  createClientPortalSession(user, true);
-                  setClientPortalActiveUser(user);
-                  setClientPortalScreen('portal');
-                }}
               />
             </div>
           ) : currentTab === 'client_portal' ? (
-            <ClientPortalAgencyHub
-              onLaunchPortalAsUser={(user) => {
-                createClientPortalSession(user, true);
-                setClientPortalActiveUser(user);
-                setClientPortalScreen('portal');
-              }}
-              onOpenDirectLogin={() => {
-                setClientPortalScreen('login');
-              }}
-              onNavigateTab={(tab) => setCurrentTab(tab as NavigationItem)}
-            />
+            <PortalAdminPanel />
+          ) : currentTab === 'help_support' ? (
+            <HelpSupportView />
           ) : currentTab === 'lead_management' ? (
             <LeadManagementView />
           ) : currentTab === 'lead_lists' ? (

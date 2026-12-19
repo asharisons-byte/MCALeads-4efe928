@@ -31,7 +31,8 @@ export type NavigationItem =
   | 'migrations'
   | 'ai_workforce'
   | 'ai_approvals'
-  | 'client_portal';
+  | 'client_portal'
+  | 'help_support';
 
 interface SidebarProps {
   currentTab: NavigationItem;
@@ -433,6 +434,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 label="Team"
               />
             )}
+            <NavItem
+              id="nav-help-support"
+              active={is('help_support')}
+              onClick={go('help_support')}
+              icon="fa-circle-question"
+              iconClass="text-cyan-400"
+              label="Help & Support"
+            />
             {normalizedRole === 'AGENCY_DIRECTOR' && (
               <NavItem
                 id="nav-migrations"

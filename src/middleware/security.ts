@@ -9,7 +9,7 @@ import type { NextFunction, Request, Response } from 'express';
  * is the follow-up for hard cost caps.
  */
 
-const BASE_CSP_DIRECTIVES = [
+export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline' https://apis.google.com",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
@@ -20,30 +20,15 @@ const BASE_CSP_DIRECTIVES = [
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
-];
-
-export const CONTENT_SECURITY_POLICY = [
-  ...BASE_CSP_DIRECTIVES,
   "frame-ancestors 'self'",
 ].join('; ');
 
-export const APP_CONTENT_SECURITY_POLICY = [
-  ...BASE_CSP_DIRECTIVES,
-  "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com",
-].join('; ');
-
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
-  const path = req.path || '';
-  const isApiOrWebhook = path.startsWith('/api/') || path === '/api' || path.startsWith('/webhooks/');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  if (isApiOrWebhook) {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
-  } else {
-    res.setHeader('Content-Security-Policy', APP_CONTENT_SECURITY_POLICY);
-  }
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=()');
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   res.removeHeader('X-Powered-By');
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
   if (proto === 'https' || process.env.NODE_ENV === 'production') {
@@ -153,6 +138,48 @@ const ROUTE_LIMITS: RouteLimit[] = [
     test: (m, p) =>
       m === 'POST' &&
       (p.startsWith('/api/ai/') || p.startsWith('/api/ai-workforce/') || p === '/api/sms/analyzer/run'),
+  },
+  {
+    name: 'ai-cost-attribution-mutations',
+    windowMs: 60 * 1000,
+    max: 60,
+    test: (m, p) =>
+      m !== 'GET' &&
+      (p.startsWith('/api/ai-cost/') || p.startsWith('/api/attribution/')),
+  },
+  {
+    // Public API: coarse per-IP/Bearer damper in front of the
+    // per-credential limiter in publicApiService.
+    name: 'public-api',
+    windowMs: 60 * 1000,
+    max: 600,
+    test: (_m, p) => p.startsWith('/api/v1/'),
+  },
+  {
+    name: 'public-api-management-mutations',
+    windowMs: 60 * 1000,
+    max: 60,
+    test: (m, p) =>
+      m !== 'GET' &&
+      (p.startsWith('/api/integrations/api/') || p.startsWith('/api/integrations/connectors/')),
+  },
+  {
+    // Portal magic-link acceptance: brute-force damper (tokens are
+    // 256-bit random + hashed at rest; this is defence in depth).
+    name: 'portal-accept-invite',
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    test: (m, p) => m === 'POST' && p === '/api/portal/accept-invite',
+  },
+  {
+    name: 'portal-support-mutations',
+    windowMs: 60 * 1000,
+    max: 60,
+    test: (m, p) =>
+      m !== 'GET' &&
+      (p.startsWith('/api/portal-admin/') ||
+        p.startsWith('/api/portal/') ||
+        p.startsWith('/api/support/')),
   },
   {
     name: 'import',
