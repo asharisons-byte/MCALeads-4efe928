@@ -11,6 +11,17 @@ import {
 import { getAuthoritativeFromNumber } from '../config/telnyxConfig.js';
 import { runWithServiceContext } from '../db/rls.js';
 import { ingestRecordingWebhook } from '../server/recordingService.js';
+import {
+  handleInboundCallInitiated,
+  handleInboundGatherEnded,
+  handleInboundHangup,
+  handleInboundRecordingSaved,
+} from '../server/inboundVoiceService.js';
+import { handleDialerAmd } from '../server/powerDialerService.js';
+import {
+  extractSipResponseCode,
+  extractSipSignal,
+} from '../server/callingCore.js';
 
 export interface VoiceCallRecordState {
   id: number;
@@ -344,6 +355,10 @@ const HANDLED_VOICE_EVENTS = new Set([
   'call.recording.completed',
   'call.recording.failed',
   'call.transcription.saved',
+  // MCA-036 IVR + MCA-038 AMD (documented Telnyx Programmable Voice
+  // webhooks for gather_using_speak / answering machine detection).
+  'call.gather.ended',
+  'call.machine.detection.ended',
 ]);
 
 export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
@@ -473,6 +488,25 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       status: 'Initiating',
       startedAt: callPayload.start_time ? new Date(callPayload.start_time) : new Date(),
     });
+    if (direction === 'Inbound') {
+      // MCA-036: org by called number, lead by caller, Sophia-online
+      // vs IVR/voicemail fallback. Failure here must not lose the
+      // webhook ack; the decision is logged inside the service.
+      await handleInboundCallInitiated({
+        callControlId,
+        callSessionId: callPayload.call_session_id || null,
+        callLegId: callPayload.call_leg_id || null,
+        fromNumber: fromPhone || null,
+        toNumber: toPhone || null,
+        eventId: eventId || null,
+        // Batch D: SIP-trunk indications read defensively from the
+        // payload (fields/headers); shape to verify in Telnyx portal.
+        sip: extractSipSignal(callPayload),
+        payload: callPayload,
+      }).catch((err: any) =>
+        console.warn('[Voice Webhook] inbound routing warning:', err?.message || err)
+      );
+    }
   } else if (eventType === 'call.answered') {
     const answeredAt = new Date();
     savedCall = await upsertVoiceCallRecord({
@@ -499,7 +533,10 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
     }
   } else if (eventType === 'call.hangup') {
     const durationSeconds = computeDurationSeconds(callPayload);
-    const hangupCause = String(callPayload.hangup_cause || 'NORMAL_CLEARING');
+    const hangupCause = String(
+      callPayload.hangup_cause || callPayload.cause ||
+      callPayload.hangup_reason || callPayload.sip_reason || 'NORMAL_CLEARING'
+    );
     const failed = isFailedHangupCause(hangupCause);
     const status = failed ? 'Failed' : 'Completed';
     const endedAt = callPayload.end_time ? new Date(callPayload.end_time) : new Date();
@@ -520,6 +557,18 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       description: `Hangup cause: ${hangupCause}.`,
       metadata: { callControlId, durationSeconds, hangupCause, status },
     });
+    if (direction === 'Inbound') {
+      await handleInboundHangup({
+        callControlId, durationSeconds, hangupCause,
+        // Batch D: SIP response code (480/486/408/503...) + trunk
+        // signal, read defensively; drives missed-call handling.
+        sipResponseCode: extractSipResponseCode(callPayload),
+        sip: extractSipSignal(callPayload),
+        payload: callPayload,
+      }).catch((err: any) =>
+        console.warn('[Voice Webhook] inbound hangup warning:', err?.message || err)
+      );
+    }
   } else if (
     eventType === 'call.recording.saved' ||
     eventType === 'call.recording.completed' ||
@@ -557,6 +606,18 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
         : savedCall.organizationId != null && Number(savedCall.organizationId) > 0
           ? Number(savedCall.organizationId)
           : null;
+    if (eventType !== 'call.recording.failed') {
+      // MCA-036 voicemail: metadata row + callback task (idempotent;
+      // also covers a recording arriving after a SIP no-answer).
+      await handleInboundRecordingSaved({
+        callControlId,
+        telnyxRecordingId:
+          callPayload.recording_id || callPayload.recordingId || null,
+        durationSeconds: computeDurationSeconds(callPayload) || null,
+      }).catch((err: any) =>
+        console.warn('[Voice Webhook] inbound voicemail warning:', err?.message || err)
+      );
+    }
     if (recordingOrgId && numericLeadId) {
       await ingestRecordingWebhook({
         organizationId: recordingOrgId,
@@ -573,6 +634,37 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
         console.warn('[Voice Webhook] recording metadata ingest warning:', err?.message || err)
       );
     }
+  } else if (eventType === 'call.gather.ended') {
+    // MCA-036 IVR digit (documented gather_using_speak webhook).
+    savedCall = await upsertVoiceCallRecord({
+      externalCallId: callControlId,
+      leadId: numericLeadId,
+      phone: prospectPhone || 'Unknown',
+      direction,
+    });
+    await handleInboundGatherEnded({
+      callControlId,
+      digits: String(
+        callPayload.digits ?? callPayload.gather_result ??
+        callPayload.dtmf ?? callPayload.result ?? ''
+      ) || null,
+    }).catch((err: any) =>
+      console.warn('[Voice Webhook] inbound gather warning:', err?.message || err)
+    );
+  } else if (eventType === 'call.machine.detection.ended') {
+    // MCA-038/042 AMD classification + policy (unknown never human).
+    savedCall = await upsertVoiceCallRecord({
+      externalCallId: callControlId,
+      leadId: numericLeadId,
+      phone: prospectPhone || 'Unknown',
+      direction,
+    });
+    await handleDialerAmd({
+      providerCallId: callControlId,
+      payload: callPayload,
+    }).catch((err: any) =>
+      console.warn('[Voice Webhook] AMD warning:', err?.message || err)
+    );
   } else {
     // call.transcription.saved
     const transcript = String(

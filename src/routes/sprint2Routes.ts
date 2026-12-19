@@ -31,6 +31,10 @@ import { lookupTelnyxMessageStatus } from '../services/telnyxSmsSender.js';
 import { sql } from 'drizzle-orm';
 import { leadImportJobHandler } from '../server/leadImportService.js';
 import { emailJobHandler } from '../server/emailSendingService.js';
+import { powerDialerJobHandler } from '../server/powerDialerService.js';
+import { agentRunJobHandler } from '../server/agentRuntimeService.js';
+import { sequenceStepJobHandler } from '../server/sequenceInboxService.js';
+import { workflowRunJobHandler } from '../server/workflowService.js';
 
 export interface Sprint2RouteDeps {
   /** Execute one SMS dispatch with a synthetic request; returns status+body. */
@@ -193,6 +197,16 @@ export function createSprint2Router(deps: Sprint2RouteDeps) {
         email: handlerFor(deps.dispatchEmailJob) ?? emailJobHandler,
         // MCA-033: async lead import runs on the same durable queue.
         lead_import: leadImportJobHandler,
+        // MCA-038: power dialer items re-check every gate at dial time.
+        power_dialer: powerDialerJobHandler,
+        // MCA-043: server agent runs; external tools park awaiting
+        // a recorded human approval, never execute directly.
+        agent_run: agentRunJobHandler,
+        // MCA-047/048: sequence steps + workflow runs re-check exit
+        // conditions, consent/compliance and approval modes at
+        // execution; external actions queue on the gated queues.
+        sequence_step: sequenceStepJobHandler,
+        workflow_run: workflowRunJobHandler,
       }, { workerId: `cron-${process.pid}`, maxJobs })
     );
     return res.json({ success: true, ...stats, ranAt: new Date().toISOString() });

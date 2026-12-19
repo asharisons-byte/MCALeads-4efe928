@@ -327,3 +327,23 @@ export async function listUsageAlerts(
     .filter((a) => a.organizationId === organizationId && a.periodKey === periodKey)
     .map((a) => ({ ...a }));
 }
+
+/** Org-scoped usage records for a period (MCA-042 cost reporting). */
+export async function listUsageRecords(
+  organizationId: number,
+  periodKey: string,
+  limit = 10000
+): Promise<UsageRecord[]> {
+  const capped = Math.min(Math.max(limit, 1), 50000);
+  if (isDbConfigured && db) {
+    const res: any = await db.execute(sql`
+      SELECT * FROM usage_records
+      WHERE organization_id = ${organizationId} AND period_key = ${periodKey}
+      ORDER BY id ASC LIMIT ${capped}`);
+    return (res.rows || res).map(mapUsageRecord);
+  }
+  return memoryUsageRecords
+    .filter((r) => r.organizationId === organizationId && r.periodKey === periodKey)
+    .slice(0, capped)
+    .map((r) => ({ ...r }));
+}
