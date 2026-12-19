@@ -154,3 +154,25 @@ test('in-memory mode unchanged: no pool, fn runs under context with null client'
   assert.equal(seen.context, 5);
   assert.equal(getCurrentOrganizationContext(), null);
 });
+
+test('concurrent short pooled queries use separate clients and do not hijack each other', async () => {
+  const c1 = fakeClient('c1');
+  const c2 = fakeClient('c2');
+  const c3 = fakeClient('c3');
+  const { deps } = fakeDeps([c1, c2, c3]);
+  await runWithOrganizationContext(11, async () => {
+    const p1 = queryWithRlsContext(deps, ['SELECT SLOW_1']);
+    await Promise.resolve();
+    const p2 = queryWithRlsContext(deps, ['SELECT FAST_2']);
+    const p3 = queryWithRlsContext(deps, ['SELECT FAST_3']);
+    await Promise.all([p1, p2, p3]);
+  });
+  assert.ok(c1.log.includes('SELECT SLOW_1'));
+  assert.ok(!c1.log.includes('SELECT FAST_2'));
+  assert.ok(!c1.log.includes('SELECT FAST_3'));
+  assert.ok(c2.log.includes('SELECT FAST_2'));
+  assert.ok(c3.log.includes('SELECT FAST_3'));
+  assert.equal(c1.released, true);
+  assert.equal(c2.released, true);
+  assert.equal(c3.released, true);
+});

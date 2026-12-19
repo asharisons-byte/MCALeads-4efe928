@@ -9,7 +9,7 @@ import type { NextFunction, Request, Response } from 'express';
  * is the follow-up for hard cost caps.
  */
 
-export const CONTENT_SECURITY_POLICY = [
+const BASE_CSP_DIRECTIVES = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline' https://apis.google.com",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
@@ -20,15 +20,30 @@ export const CONTENT_SECURITY_POLICY = [
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
+];
+
+export const CONTENT_SECURITY_POLICY = [
+  ...BASE_CSP_DIRECTIVES,
   "frame-ancestors 'self'",
 ].join('; ');
 
+export const APP_CONTENT_SECURITY_POLICY = [
+  ...BASE_CSP_DIRECTIVES,
+  "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com",
+].join('; ');
+
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
+  const path = req.path || '';
+  const isApiOrWebhook = path.startsWith('/api/') || path === '/api' || path.startsWith('/webhooks/');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (isApiOrWebhook) {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  } else {
+    res.setHeader('Content-Security-Policy', APP_CONTENT_SECURITY_POLICY);
+  }
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=()');
-  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   res.removeHeader('X-Powered-By');
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
   if (proto === 'https' || process.env.NODE_ENV === 'production') {

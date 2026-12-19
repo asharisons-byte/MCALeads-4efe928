@@ -1800,7 +1800,7 @@ app.use('/api', createSprint2Router({
       dbUser: {
         id: actor.id ?? job.createdByUserId,
         email: actor.email || null,
-        role: actor.role || 'Admin',
+        role: actor.role || 'Sales',
         organizationId: job.organizationId,
       },
       headers: {},

@@ -167,7 +167,9 @@ export function __getMemoryOrganizationForTest(organizationId: number) {
 
 function isMissingTableError(err: any): boolean {
   // 42P01 undefined_table, 42703 undefined_column (pre-0011 schema).
-  return err?.code === '42P01' || err?.code === '42703';
+  // Drizzle wraps pg errors inside err.cause.
+  const code = err?.code ?? err?.cause?.code;
+  return code === '42P01' || code === '42703';
 }
 
 export async function getOnboardingState(
@@ -575,7 +577,7 @@ export async function provisionWorkspace(
             'Workspace signup is not available yet (database migration 0011 not applied). Nothing was created.'
           );
         }
-        if (err?.code === '23505') {
+        if ((err?.code ?? err?.cause?.code) === '23505') {
           // Unique violation (uid/email/slug race): re-resolve and
           // answer with the idempotent/conflict verdict, never a dup.
           const retry = await lookupOnboardingIdentity({ uid: params.uid, email });

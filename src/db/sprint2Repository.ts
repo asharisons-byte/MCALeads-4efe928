@@ -36,7 +36,8 @@ export class SenderStoreUnavailableError extends Error {
 }
 
 export function isMissingTableOrColumnError(err: any): boolean {
-  return err?.code === '42P01' || err?.code === '42703';
+  const code = err?.code ?? err?.cause?.code;
+  return code === '42P01' || code === '42703';
 }
 
 function mapSenderRow(r: any): SenderIdentity {

@@ -1772,7 +1772,9 @@ function shapeTeamUser(row: any): TeamUserRecord {
 }
 
 function isMissingDeactivatedAtColumn(err: any): boolean {
-  return err?.code === '42703' || /deactivated_at/.test(String(err?.message || ''));
+  const code = err?.code ?? err?.cause?.code;
+  const msg = String(err?.cause?.message || err?.message || '');
+  return code === '42703' || /deactivated_at/.test(msg);
 }
 
 const teamUserSelect = (withDeactivatedAt: boolean) => ({
@@ -1928,7 +1930,12 @@ export async function getOnboardingAutoDetectCounts(organizationId: number): Pro
         const row = (res.rows || res)[0];
         return row ? Number(row.n ?? row.count ?? 0) : 0;
       } catch (err: any) {
-        console.warn('[onboarding] auto-detect count failed:', err?.message);
+        const code = err?.code ?? err?.cause?.code;
+        const detail = err?.cause?.message || err?.message;
+        if (code === '42P01' || code === '42703') {
+          return null;
+        }
+        console.warn('[onboarding] auto-detect count failed:', code ? `[${code}] ` : '', detail);
         return null;
       }
     };
@@ -1941,11 +1948,12 @@ export async function getOnboardingAutoDetectCounts(organizationId: number): Pro
           sql`SELECT count(*)::int AS n FROM leads WHERE organization_id = ${organizationId} AND deleted_at IS NULL`
         )
       ),
-      countOrNull(() =>
-        db.execute(
+      countOrNull(async () => {
+        await ensureContactConsentsTable();
+        return db.execute(
           sql`SELECT count(*)::int AS n FROM contact_consents WHERE organization_id = ${organizationId}`
-        )
-      ),
+        );
+      }),
     ]);
     return { teamMembers, leads, consents };
   }
@@ -2043,6 +2051,7 @@ async function initDatabaseDefaultsInner() {
     await ensureSmsReadStatesInitialized();
     await ensureSmsSendAttemptsTable();
     await ensureSmsOptOutsTable();
+    await ensureContactConsentsTable();
     await reconcileDbContactedFromSms(true);
     runAutoArchiveNoReplySmsIfDue({ force: true }).catch((err: any) => {
       console.warn('[Auto-Archive SMS] Startup sweep warning:', err?.message);
@@ -4017,9 +4026,11 @@ export async function bulkUpdateDbLeadStage(params: {
           id: schema.leads.id,
           leadId: schema.leads.leadId,
           businessName: schema.leads.businessName,
+          organizationId: schema.leads.organizationId,
         });
 
       const changedHistoryRows: Array<{
+        organizationId: number;
         leadId: number;
         previousStatus: string;
         newStatus: string;
@@ -4028,6 +4039,7 @@ export async function bulkUpdateDbLeadStage(params: {
         reason: string;
       }> = [];
       const changedActivityRows: Array<{
+        organizationId: number;
         userId: number;
         leadId: number;
         activityType: string;
@@ -4040,8 +4052,13 @@ export async function bulkUpdateDbLeadStage(params: {
       for (const r of rows) {
         const prev = previousById.get(Number(r.id));
         const previousStatus = prev?.leadStatus || 'New Lead';
+        const rowOrgId =
+          Number.isInteger(Number(r.organizationId)) && Number(r.organizationId) > 0
+            ? Number(r.organizationId)
+            : Number(dbUser.organizationId);
         if (previousStatus !== normalizedStage) {
           changedHistoryRows.push({
+            organizationId: rowOrgId,
             leadId: Number(r.id),
             previousStatus,
             newStatus: normalizedStage,
@@ -4050,6 +4067,7 @@ export async function bulkUpdateDbLeadStage(params: {
             reason,
           });
           changedActivityRows.push({
+            organizationId: rowOrgId,
             userId: dbUser.id,
             leadId: Number(r.id),
             activityType: 'stage_changed',
@@ -4936,9 +4954,8 @@ async function ensureSmsOptOutsTable(): Promise<void> {
           `)
         );
       } catch (err: any) {
-        console.warn('[SMS Opt Outs] ensure table warning:', err?.message);
+        console.warn('[SMS Opt Outs] ensure table warning:', err?.cause?.message || err?.message);
         smsOptOutsInitPromise = null;
-  contactConsentsInitPromise = null;
       }
     })();
   }
@@ -5118,12 +5135,14 @@ async function ensureContactConsentsTable(): Promise<void> {
               "revoked_at" timestamp,
               "created_at" timestamp DEFAULT now() NOT NULL
             );
+            ALTER TABLE "contact_consents"
+              ADD COLUMN IF NOT EXISTS "organization_id" integer;
             CREATE UNIQUE INDEX IF NOT EXISTS "contact_consents_org_phone_channel_uniq"
               ON "contact_consents" ("organization_id", "phone_e164", "channel");
           `)
         );
       } catch (err: any) {
-        console.warn('[Contact Consents] ensure table warning:', err?.message);
+        console.warn('[Contact Consents] ensure table warning:', err?.cause?.message || err?.message);
         contactConsentsInitPromise = null;
       }
     })();
@@ -11949,6 +11968,7 @@ export async function restoreDbDuplicateCleanup(batchId: string, organizationId?
 
         for (const delLd of ldBackup?.deletedDuplicates || []) {
           await tx.insert(schema.leadDetails).values({
+            organizationId: Number(delLd.organizationId ?? orgId),
             leadId: Number(delLd.leadId),
             description: delLd.description,
             businessHours: delLd.businessHours,
@@ -12924,6 +12944,7 @@ export async function archiveNoReplySmsLeads(params: {
       `);
 
       const historyValues: Array<{
+        organizationId: number;
         leadId: number;
         previousStatus: string;
         newStatus: string;
@@ -12933,7 +12954,7 @@ export async function archiveNoReplySmsLeads(params: {
         createdAt: Date;
       }> = [];
       const activityValues: Array<{
-        organizationId: number | null;
+        organizationId: number;
         userId: number | null;
         leadId: number;
         activityType: string;
@@ -12950,8 +12971,16 @@ export async function archiveNoReplySmsLeads(params: {
         const prevStatus = String(r.leadStatus || 'New Lead');
         const firstDate = parseDateSafe(r.firstOutboundAt) || now;
         const ageDays = Math.max(0, Math.floor((nowMs - firstDate.getTime()) / 86400000));
+        const rowOrgId =
+          Number.isInteger(Number(r.organizationId)) && Number(r.organizationId) > 0
+            ? Number(r.organizationId)
+            : Number.isInteger(Number(params.dbUser?.organizationId)) &&
+              Number(params.dbUser?.organizationId) > 0
+            ? Number(params.dbUser?.organizationId)
+            : 1;
 
         historyValues.push({
+          organizationId: rowOrgId,
           leadId: numericId,
           previousStatus: prevStatus,
           newStatus: 'Archived',
@@ -12962,7 +12991,7 @@ export async function archiveNoReplySmsLeads(params: {
         });
 
         activityValues.push({
-          organizationId: r.organizationId ? Number(r.organizationId) : null,
+          organizationId: rowOrgId,
           userId: params.dbUser?.id ? Number(params.dbUser.id) : null,
           leadId: numericId,
           activityType: 'stage_changed',
