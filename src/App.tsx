@@ -30,6 +30,7 @@ const OnboardingChecklistView = lazyNamed(() => import('./components/OnboardingV
 const SampleModeBanner = lazyNamed(() => import('./components/OnboardingView'), 'SampleModeBanner');
 const TeamPage = lazyDefault(() => import('./components/TeamPage'));
 const LeadListsView = lazyNamed(() => import('./components/LeadListsView'), 'LeadListsView');
+const LeadManagementView = lazyNamed(() => import('./components/LeadManagementView'), 'LeadManagementView');
 const AnalyticsView = lazyNamed(() => import('./components/AnalyticsView'), 'AnalyticsView');
 const EmailOutreachView = lazyNamed(() => import('./components/EmailOutreachView'), 'EmailOutreachView');
 const SMSOutreachView = lazyNamed(() => import('./components/SMSOutreachView'), 'SMSOutreachView');
@@ -2162,6 +2163,8 @@ export function App() {
               }}
               onNavigateTab={(tab) => setCurrentTab(tab as NavigationItem)}
             />
+          ) : currentTab === 'lead_management' ? (
+            <LeadManagementView />
           ) : currentTab === 'lead_lists' ? (
             <LeadListsView
               leads={leads}

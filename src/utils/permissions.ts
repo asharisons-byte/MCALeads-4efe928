@@ -16,6 +16,15 @@
  *   removing an Agency Director.
  * - OPERATIONS_ANALYST: previous audit/integration/export visibility,
  *   no destructive or admin permissions.
+ * - recordings.access / campaigns.manage / email.send (Sprint 4 batch
+ *   C, MCA-035/039/046): campaigns are director + sales manager only;
+ *   recording playback/transcription and email sending also go to the
+ *   sales roles (lead-access checks still apply per lead); Client
+ *   Success can send email but cannot access recordings.
+ * - leads.manage (Sprint 4, MCA-031/032): director + sales manager
+ *   build fields/tags/segments/pipelines/assignment rules; day-to-day
+ *   tagging, values, segment evaluation and lead moves stay on
+ *   leads.read / leads.write for sales roles.
  * - Sales roles (SDR / ACCOUNT_EXECUTIVE / APPOINTMENT_SETTER /
  *   OUTREACH_SPECIALIST) and CLIENT_SUCCESS: day-to-day lead work, SMS
  *   and (except Client Success) AI calls; no export, delete, billing,
@@ -31,8 +40,12 @@ export const PERMISSIONS = [
   'leads.write',
   'leads.delete',
   'leads.export',
+  'leads.manage',
   'sms.send',
   'ai.call',
+  'recordings.access',
+  'campaigns.manage',
+  'email.send',
   'billing.manage',
   'team.manage',
   'sender.manage',
@@ -48,8 +61,12 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'leads.write': 'Create / edit leads',
   'leads.delete': 'Delete leads',
   'leads.export': 'Export leads / SMS',
+  'leads.manage': 'Manage fields, tags, segments, pipelines & assignment rules',
   'sms.send': 'Send SMS',
   'ai.call': 'Start AI calls',
+  'recordings.access': 'Play / transcribe call recordings (fetched from Telnyx on demand)',
+  'campaigns.manage': 'Build and run SMS/email campaigns',
+  'email.send': 'Send email and manage email consent/suppression',
   'billing.manage': 'Manage billing',
   'team.manage': 'Manage team & invites',
   'sender.manage': 'Manage senders & domains',
@@ -67,19 +84,23 @@ export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
     'leads.write',
     'leads.delete',
     'leads.export',
+    'leads.manage',
     'sms.send',
     'ai.call',
+    'recordings.access',
+    'campaigns.manage',
+    'email.send',
     'billing.manage',
     'team.manage',
     'sender.manage',
     'audit.read',
     'integrations.manage',
   ],
-  SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call'],
-  ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call'],
-  APPOINTMENT_SETTER: ['leads.read', 'leads.write', 'sms.send', 'ai.call'],
-  OUTREACH_SPECIALIST: ['leads.read', 'leads.write', 'sms.send', 'ai.call'],
-  CLIENT_SUCCESS: ['leads.read', 'leads.write', 'sms.send'],
+  SDR: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
+  ACCOUNT_EXECUTIVE: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
+  APPOINTMENT_SETTER: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
+  OUTREACH_SPECIALIST: ['leads.read', 'leads.write', 'sms.send', 'ai.call', 'recordings.access', 'email.send'],
+  CLIENT_SUCCESS: ['leads.read', 'leads.write', 'sms.send', 'email.send'],
   OPERATIONS_ANALYST: [
     'leads.read',
     'leads.write',

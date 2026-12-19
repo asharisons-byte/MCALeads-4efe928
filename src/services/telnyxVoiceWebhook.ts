@@ -10,6 +10,7 @@ import {
 } from '../db/repository.js';
 import { getAuthoritativeFromNumber } from '../config/telnyxConfig.js';
 import { runWithServiceContext } from '../db/rls.js';
+import { ingestRecordingWebhook } from '../server/recordingService.js';
 
 export interface VoiceCallRecordState {
   id: number;
@@ -340,6 +341,8 @@ const HANDLED_VOICE_EVENTS = new Set([
   'call.answered',
   'call.hangup',
   'call.recording.saved',
+  'call.recording.completed',
+  'call.recording.failed',
   'call.transcription.saved',
 ]);
 
@@ -517,7 +520,11 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       description: `Hangup cause: ${hangupCause}.`,
       metadata: { callControlId, durationSeconds, hangupCause, status },
     });
-  } else if (eventType === 'call.recording.saved') {
+  } else if (
+    eventType === 'call.recording.saved' ||
+    eventType === 'call.recording.completed' ||
+    eventType === 'call.recording.failed'
+  ) {
     const recordingUrl =
       callPayload.recording_urls?.mp3 ||
       callPayload.recording_urls?.wav ||
@@ -531,8 +538,41 @@ export async function processTelnyxVoiceWebhookPayload(payload: any): Promise<{
       phone: prospectPhone || 'Unknown',
       direction,
       recordingUrl: recordingUrl ? String(recordingUrl) : undefined,
-      recordingStatus: recordingUrl ? 'Available' : 'Not Available',
+      recordingStatus:
+        eventType === 'call.recording.failed'
+          ? 'Not Available'
+          : recordingUrl
+            ? 'Available'
+            : 'Not Available',
     });
+    // MCA-035 (user override): store recording METADATA/REFERENCES
+    // only in call_recordings — Telnyx holds the audio; the payload's
+    // recording_urls are deliberately not copied into the new table.
+    // Org comes from the matched lead; an unmatched recording is not
+    // assigned to a guessed tenant (the durable webhook event above
+    // remains the replayable record).
+    const recordingOrgId =
+      matchedLead?.organizationId != null && Number(matchedLead.organizationId) > 0
+        ? Number(matchedLead.organizationId)
+        : savedCall.organizationId != null && Number(savedCall.organizationId) > 0
+          ? Number(savedCall.organizationId)
+          : null;
+    if (recordingOrgId && numericLeadId) {
+      await ingestRecordingWebhook({
+        organizationId: recordingOrgId,
+        leadId: numericLeadId,
+        callId: isDbConfigured && savedCall.id ? savedCall.id : null,
+        eventType,
+        eventId: eventId || null,
+        payload: { ...callPayload, call_control_id: callControlId },
+        clientState,
+        direction,
+        fromNumber: fromPhone || null,
+        toNumber: toPhone || null,
+      }).catch((err: any) =>
+        console.warn('[Voice Webhook] recording metadata ingest warning:', err?.message || err)
+      );
+    }
   } else {
     // call.transcription.saved
     const transcript = String(

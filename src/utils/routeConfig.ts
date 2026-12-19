@@ -11,6 +11,7 @@ const TAB_TO_PATH: Record<NavigationItem, string> = {
   leads: '/leads',
   import_leads: '/import-leads',
   lead_lists: '/lead-lists',
+  lead_management: '/lead-management',
   lead_intelligence: '/lead-intelligence',
   ai_analysis: '/ai-analysis',
   call_intelligence: '/call-intelligence',

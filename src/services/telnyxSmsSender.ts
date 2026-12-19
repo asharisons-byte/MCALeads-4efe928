@@ -11,6 +11,12 @@ export function getAllowedSmsFromNumbers(): Set<string> {
 export const DEFAULT_TELNYX_TIMEOUT_MS = 15_000;
 
 export interface SendTelnyxSmsParams {
+  /**
+   * MCA-039 per-tenant numbers: additional From numbers the caller has
+   * already verified against the org's sender registry. Without this,
+   * only the env-configured sender is authorised (unchanged behaviour).
+   */
+  authorizedFromNumbers?: string[];
   apiKey: string;
   to: string;
   text: string;
@@ -170,10 +176,14 @@ export function sanitizeSmsBody(input: string): {
 export function resolveAndValidateSenderNumber(options?: {
   requestedFromNumber?: string;
   envFromNumber?: string;
+  authorizedFromNumbers?: string[];
 }): { ok: boolean; fromNumber: string; errorDetail?: string } {
   const authoritative = getAuthoritativeFromNumber();
+  const extraAuthorized = (options?.authorizedFromNumbers || [])
+    .map((n) => normalizeE164Phone(n))
+    .filter(Boolean) as string[];
 
-  if (!authoritative) {
+  if (!authoritative && extraAuthorized.length === 0) {
     return {
       ok: false,
       fromNumber: '',
@@ -181,7 +191,11 @@ export function resolveAndValidateSenderNumber(options?: {
         'SMS sender is not configured (TELNYX_FROM_NUMBER). Sending is unavailable in this environment.',
     };
   }
-  const allowed = new Set<string>([authoritative]);
+  const allowed = new Set<string>([
+    ...(authoritative ? [authoritative] : []),
+    ...extraAuthorized,
+  ]);
+  const fallbackFrom = authoritative || extraAuthorized[0];
 
   // An envFromNumber override is only honoured when it exactly matches the
   // configured sender; anything else (deprecated, placeholder, other number)
@@ -191,8 +205,8 @@ export function resolveAndValidateSenderNumber(options?: {
     if (!normalizedEnv || !allowed.has(normalizedEnv)) {
       return {
         ok: false,
-        fromNumber: authoritative,
-        errorDetail: `Configured sender override "${options.envFromNumber}" is not in the authorized SMS sender allowlist (${authoritative}).`,
+        fromNumber: fallbackFrom,
+        errorDetail: `Configured sender override "${options.envFromNumber}" is not in the authorized SMS sender allowlist (${[...allowed].join(', ')}).`,
       };
     }
   }
@@ -205,14 +219,14 @@ export function resolveAndValidateSenderNumber(options?: {
     if (!normalizedRequested || !allowed.has(normalizedRequested)) {
       return {
         ok: false,
-        fromNumber: authoritative,
-        errorDetail: `Sender number "${trimmedRequested}" is not in the authorized SMS sender allowlist (${authoritative}).`,
+        fromNumber: fallbackFrom,
+        errorDetail: `Sender number "${trimmedRequested}" is not in the authorized SMS sender allowlist (${[...allowed].join(', ')}).`,
       };
     }
     return { ok: true, fromNumber: normalizedRequested };
   }
 
-  return { ok: true, fromNumber: authoritative };
+  return { ok: true, fromNumber: fallbackFrom };
 }
 
 async function safeParseTelnyxJson(res: Response): Promise<{ json: any; text: string }> {
@@ -230,6 +244,7 @@ export async function sendTelnyxSms(params: SendTelnyxSmsParams): Promise<SendTe
   const senderCheck = resolveAndValidateSenderNumber({
     requestedFromNumber: params.preferredFromNumber,
     envFromNumber: params.envFromNumber,
+    authorizedFromNumbers: params.authorizedFromNumbers,
   });
 
   if (!senderCheck.ok) {

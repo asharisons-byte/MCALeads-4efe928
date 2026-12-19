@@ -15,6 +15,7 @@ const ALL_TABS: NavigationItem[] = [
   'leads',
   'import_leads',
   'lead_lists',
+  'lead_management',
   'lead_intelligence',
   'ai_analysis',
   'call_intelligence',
