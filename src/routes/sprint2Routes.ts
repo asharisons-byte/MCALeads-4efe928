@@ -8,7 +8,7 @@
  */
 import express, { Response } from 'express';
 import crypto from 'node:crypto';
-import { requireActiveUser, AuthRequest } from '../middleware/auth.js';
+import { requireActiveUser, requirePermission, AuthRequest } from '../middleware/auth.js';
 import { runWithServiceContext } from '../db/rls.js';
 import { getJobStore } from '../db/jobQueueRepository.js';
 import {
@@ -20,10 +20,11 @@ import {
 import {
   getAuditStore,
   listSenderIdentities,
-  upsertSenderIdentity,
 } from '../db/sprint2Repository.js';
+import { createSender, SenderSetupError } from '../server/senderSetupService.js';
 import { auditActorFromRequest, recordAudit } from '../server/auditLog.js';
-import { deriveSenderType, normalizeE164 } from '../server/senderRegistry.js';
+import { requirePlan } from '../server/planGate.js';
+import { PLAN_FEATURES } from '../server/planCatalogue.js';
 import { db, isDbConfigured } from '../db/index.js';
 import { finalizeDbSmsSendAttempt } from '../db/repository.js';
 import { lookupTelnyxMessageStatus } from '../services/telnyxSmsSender.js';
@@ -52,7 +53,10 @@ export function createSprint2Router(deps: Sprint2RouteDeps) {
   const store = () => getJobStore();
 
   // ---- Durable queue (MCA-018) ----
-  router.post('/jobs', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  // MCA-027 plan gate: the durable automation queue is a paid feature
+  // (Pro+ in the default catalogue; trial includes it as a taste).
+  // Grandfathered legacy orgs always pass; denials are audited.
+  router.post('/jobs', requireActiveUser, requirePlan({ feature: PLAN_FEATURES.AUTOMATION_QUEUE }), async (req: AuthRequest, res: Response) => {
     const dbUser = req.dbUser!;
     const body = req.body || {};
     const jobType = String(body.jobType || '') as JobType;
@@ -246,37 +250,32 @@ export function createSprint2Router(deps: Sprint2RouteDeps) {
     return res.json({ success: true, senders });
   });
 
-  router.post('/sender-identities', requireActiveUser, async (req: AuthRequest, res: Response) => {
-    const dbUser = req.dbUser!;
-    const body = req.body || {};
-    const phone = normalizeE164(body.phoneE164 || body.phone);
-    if (!phone) return res.status(400).json({ error: 'Valid phoneE164 required', code: 'SENDER_INVALID' });
-    const derived = deriveSenderType(phone);
-    const senderType = String(body.senderType || derived || '');
-    if (derived && senderType !== derived && senderType !== 'local') {
-      return res.status(400).json({
-        error: `Number ${phone} is ${derived}, not ${senderType}`,
-        code: 'SENDER_TYPE_MISMATCH',
-      });
+  // Legacy alias of POST /api/senders (MCA-030): same admin-only,
+  // attested registration — a sender can no longer be created directly
+  // as 'verified' through this route either.
+  router.post(
+    '/sender-identities',
+    requireActiveUser,
+    requirePermission('sender.manage'),
+    async (req: AuthRequest, res: Response) => {
+      const dbUser = req.dbUser!;
+      try {
+        const saved = await createSender({
+          organizationId: dbUser.organizationId,
+          actor: { userId: dbUser.id, email: dbUser.email, role: dbUser.canonicalRole },
+          input: req.body || {},
+          auditCtx: { ip: req.ip || null, userAgent: req.headers['user-agent'] || null },
+        });
+        return res.status(201).json({ success: true, sender: saved });
+      } catch (err: any) {
+        if (err instanceof SenderSetupError || (err?.code && err?.httpStatus)) {
+          return res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        }
+        console.error('[sender-identities]', err?.message || err);
+        return res.status(500).json({ error: 'Could not register sender', code: 'SENDER_SETUP_FAILED' });
+      }
     }
-    const saved = await upsertSenderIdentity({
-      organizationId: dbUser.organizationId,
-      phoneE164: phone,
-      senderType: senderType as any,
-      channel: (body.channel || 'sms') as any,
-      verificationStatus: (body.verificationStatus || 'unverified') as any,
-      provider: String(body.provider || 'Telnyx'),
-      messagingProfileId: body.messagingProfileId || null,
-      brandId: body.brandId || null,
-      campaignId: body.campaignId || null,
-    });
-    await recordAudit(getAuditStore(), {
-      organizationId: dbUser.organizationId, ...auditActorFromRequest(req),
-      action: 'sender.upsert', resourceType: 'sender', resourceId: phone,
-      newData: { senderType: saved.senderType, verificationStatus: saved.verificationStatus },
-    });
-    return res.status(201).json({ success: true, sender: saved });
-  });
+  );
 
   // ---- Webhook DLQ replay (MCA-020) ----
   router.post('/webhooks/:id/replay', requireActiveUser, async (req: AuthRequest, res: Response) => {

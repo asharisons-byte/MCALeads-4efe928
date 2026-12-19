@@ -3,6 +3,9 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { resolveDbUserByAuth } from '../db/repository.js';
 import { runWithOrganizationContext } from '../db/rls.js';
 import { normalizeAppRole } from '../utils/roleUtils.js';
+import { hasPermission, type Permission } from '../utils/permissions.js';
+import { getAuditStore } from '../db/sprint2Repository.js';
+import { auditActorFromRequest, recordAudit } from '../server/auditLog.js';
 
 export function getFirebaseProjectId(): string | null {
   const fromEnv =
@@ -188,6 +191,45 @@ export const requireRoles = (...allowedRoles: string[]) => {
     if (!allowedNormalized.has(role)) {
       return res.status(403).json({
         error: 'Forbidden: You do not have permission for this action.',
+      });
+    }
+    return next();
+  };
+};
+
+/**
+ * Permission gate (MCA-053): requirePermission('team.manage') etc.
+ * Must run after requireActiveUser. Denials are 403 with a stable code
+ * and an audited permission.denied row; legacy Admin/AGENCY_DIRECTOR
+ * hold every permission, so existing admins are never locked out.
+ * requireRoles remains for the few routes whose role set does not map
+ * onto a single permission (e.g. director-only lead wipe).
+ */
+export const requirePermission = (permission: Permission) => {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.dbUser) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    if (!hasPermission(req.dbUser.canonicalRole || req.dbUser.role, permission)) {
+      void recordAudit(getAuditStore(), {
+        organizationId: req.dbUser.organizationId,
+        ...auditActorFromRequest(req),
+        action: 'permission.denied',
+        resourceType: 'permission',
+        resourceId: permission,
+        outcome: 'denied',
+        reason: 'PERMISSION_DENIED',
+        newData: {
+          permission,
+          role: req.dbUser.canonicalRole,
+          path: req.originalUrl || req.url,
+          method: req.method,
+        },
+      });
+      return res.status(403).json({
+        error: 'Forbidden: You do not have permission for this action.',
+        code: 'PERMISSION_DENIED',
+        permission,
       });
     }
     return next();

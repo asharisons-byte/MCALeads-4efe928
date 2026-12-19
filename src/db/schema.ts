@@ -25,6 +25,13 @@ export const organizations = pgTable('organizations', {
   email: text('email').default('contact@marketingcharmagency.com'),
   phone: text('phone').default('+1-503-241-7998'),
   status: text('status').notNull().default('ACTIVE'),
+  // Sprint 3 billing (MCA-027): denormalised plan state; the
+  // subscriptions row is the source of truth. Pre-billing orgs stay
+  // on the grandfathered 'legacy' plan until they trial/check out.
+  planId: text('plan_id').notNull().default('legacy'),
+  subscriptionStatus: text('subscription_status').notNull().default('legacy'),
+  stripeCustomerId: text('stripe_customer_id'),
+  trialEndsAt: timestamp('trial_ends_at'),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
@@ -49,6 +56,12 @@ export const users = pgTable('users', {
   updatedAt: timestamp('updated_at').defaultNow(),
   inviteToken: text('invite_token').unique(),
   inviteExpiresAt: timestamp('invite_expires_at'),
+  // MCA-053: soft-deactivate stamp when a member is removed from the
+  // team (status flips to 'suspended' at the same time, which is what
+  // requireActiveUser enforces). Null = never removed. Added by the
+  // MCA-053 section appended to migration 0011; code tolerates the
+  // column being absent pre-migration.
+  deactivatedAt: timestamp('deactivated_at'),
 });
 
 export const roles = pgTable('roles', {
@@ -1135,6 +1148,12 @@ export const senderIdentities = pgTable(
     campaignId: text('campaign_id'),
     verifiedAt: timestamp('verified_at'),
     notes: text('notes'),
+    // MCA-030: admin-attested verification (no provider call is made by
+    // this app): proof reference + who attested, when, on what evidence.
+    proofReference: text('proof_reference'),
+    attestedBy: text('attested_by'),
+    attestedAt: timestamp('attested_at'),
+    evidenceNote: text('evidence_note'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
@@ -1177,6 +1196,202 @@ export const aiCallAttempts = pgTable(
       table.organizationId,
       table.phoneE164,
       table.status
+    ),
+  })
+);
+
+
+// ==========================================
+// 13c. SPRINT 3: STRIPE BILLING (MCA-027)
+// ==========================================
+
+// One current subscription row per organisation. No row = grandfathered
+// 'legacy' plan (full access); a row exists only after a local trial or
+// Stripe checkout/webhook sync. Dunning state (past_due_since,
+// dunning_attempts, last_payment_error) drives the plan-gate grace window.
+export const subscriptions = pgTable(
+  'subscriptions',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    planId: text('plan_id').notNull(),
+    status: text('status').notNull().default('incomplete'), // trialing|active|past_due|canceled|unpaid|incomplete|incomplete_expired|paused
+    stripeCustomerId: text('stripe_customer_id'),
+    stripeSubscriptionId: text('stripe_subscription_id'),
+    stripePriceId: text('stripe_price_id'),
+    currentPeriodStart: timestamp('current_period_start'),
+    currentPeriodEnd: timestamp('current_period_end'),
+    trialStart: timestamp('trial_start'),
+    trialEnd: timestamp('trial_end'),
+    cancelAtPeriodEnd: boolean('cancel_at_period_end').notNull().default(false),
+    canceledAt: timestamp('canceled_at'),
+    pastDueSince: timestamp('past_due_since'),
+    dunningAttempts: integer('dunning_attempts').notNull().default(0),
+    lastPaymentError: text('last_payment_error'),
+    lastStripeEventCreated: integer('last_stripe_event_created'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgUniqueIdx: uniqueIndex('subscriptions_organization_uniq').on(table.organizationId),
+    stripeSubscriptionUniqueIdx: uniqueIndex('subscriptions_stripe_subscription_uniq').on(
+      table.stripeSubscriptionId
+    ),
+    stripeCustomerIdx: index('subscriptions_stripe_customer_idx').on(table.stripeCustomerId),
+  })
+);
+
+// Durable Stripe webhook ledger: unique stripe_event_id makes webhook
+// handling idempotent across redeliveries; failed rows are re-claimed
+// when Stripe retries the same event id.
+export const billingEvents = pgTable(
+  'billing_events',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    stripeEventId: text('stripe_event_id').notNull(),
+    eventType: text('event_type').notNull(),
+    status: text('status').notNull().default('processing'), // processing|processed|ignored|failed
+    attempts: integer('attempts').notNull().default(1),
+    lastError: text('last_error'),
+    payload: jsonb('payload'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    processedAt: timestamp('processed_at'),
+  },
+  (table) => ({
+    stripeEventUniqueIdx: uniqueIndex('billing_events_stripe_event_uniq').on(table.stripeEventId),
+    orgCreatedIdx: index('billing_events_org_created_idx').on(
+      table.organizationId,
+      table.createdAt
+    ),
+  })
+);
+
+// ==========================================
+// 13d. SPRINT 3: USAGE METERING (MCA-028)
+// ==========================================
+
+// One row per metered event (sms_segment, ai_call_minute, ai_tokens,
+// email_sent, contact_created) in a UTC calendar-month period
+// (period_key 'YYYY-MM'). The partial unique index makes recording
+// idempotent per source id; repeats may only raise quantity.
+export const usageRecords = pgTable(
+  'usage_records',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    metric: text('metric').notNull(),
+    quantity: numeric('quantity', { precision: 14, scale: 3 }).notNull().default('0'),
+    periodKey: text('period_key').notNull(),
+    sourceType: text('source_type'),
+    sourceId: text('source_id'),
+    idempotencyKey: text('idempotency_key'),
+    metadata: jsonb('metadata'),
+    occurredAt: timestamp('occurred_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgMetricIdemUniqueIdx: uniqueIndex('usage_records_org_metric_idem_uniq')
+      .on(table.organizationId, table.metric, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+    orgPeriodMetricIdx: index('usage_records_org_period_metric_idx').on(
+      table.organizationId,
+      table.periodKey,
+      table.metric
+    ),
+  })
+);
+
+// First 80%/100% cap-threshold crossing per org/metric/period.
+export const usageAlerts = pgTable(
+  'usage_alerts',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    metric: text('metric').notNull(),
+    periodKey: text('period_key').notNull(),
+    thresholdPercent: integer('threshold_percent').notNull(),
+    used: numeric('used', { precision: 14, scale: 3 }).notNull(),
+    cap: numeric('cap', { precision: 14, scale: 3 }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgMetricPeriodThresholdUniqueIdx: uniqueIndex(
+      'usage_alerts_org_metric_period_threshold_uniq'
+    ).on(table.organizationId, table.metric, table.periodKey, table.thresholdPercent),
+  })
+);
+
+// ==========================================
+// 13e. SPRINT 3: SELF-SERVE ONBOARDING (MCA-029)
+// ==========================================
+
+// One row per self-serve-provisioned organisation. `steps` holds manual
+// checklist completions ({stepId: {completedAt, completedByUserId,
+// source}}); auto-detected steps are derived from live org data at read
+// time and never written here as if they were manual. Sample mode is a
+// flag + labelling only — no sample rows are seeded, so nothing fake can
+// mix into real metrics (sample_data_status stays 'none').
+export const onboardingState = pgTable(
+  'onboarding_state',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    steps: jsonb('steps').notNull().default({}),
+    sampleMode: boolean('sample_mode').notNull().default(false),
+    sampleDataStatus: text('sample_data_status').notNull().default('none'), // none | labelled_only
+    dismissedAt: timestamp('dismissed_at'),
+    completedAt: timestamp('completed_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgUniqueIdx: uniqueIndex('onboarding_state_organization_uniq').on(table.organizationId),
+    createdByIdx: index('onboarding_state_created_by_idx').on(table.createdByUserId),
+  })
+);
+
+
+// ==========================================
+// 13f. SPRINT 3: SENDER/DOMAIN SETUP WIZARD (MCA-030)
+// ==========================================
+
+// Email domain setup state: SPF/DKIM/DMARC checklist per organisation.
+// status='verified' only via a live DNS TXT check finding all three
+// records (verification_method='dns', records observed) or an admin
+// attestation with evidence (verification_method='attestation', record
+// statuses 'attested' — never presented as DNS-observed). No email
+// sending is wired to this table.
+export const domainIdentities = pgTable(
+  'domain_identities',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id').references(() => organizations.id).notNull(),
+    domain: text('domain').notNull(),
+    status: text('status').notNull().default('unverified'), // unverified|pending|verified|rejected
+    dkimSelector: text('dkim_selector'),
+    spfStatus: text('spf_status').notNull().default('unknown'), // unknown|present|missing|attested|error
+    dkimStatus: text('dkim_status').notNull().default('unknown'),
+    dmarcStatus: text('dmarc_status').notNull().default('unknown'),
+    spfRecord: text('spf_record'),
+    dkimRecord: text('dkim_record'),
+    dmarcRecord: text('dmarc_record'),
+    verificationMethod: text('verification_method'), // dns | attestation
+    evidenceNote: text('evidence_note'),
+    attestedBy: text('attested_by'),
+    attestedAt: timestamp('attested_at'),
+    lastCheckedAt: timestamp('last_checked_at'),
+    verifiedAt: timestamp('verified_at'),
+    notes: text('notes'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    orgDomainUniqueIdx: uniqueIndex('domain_identities_org_domain_uniq').on(
+      table.organizationId,
+      table.domain
     ),
   })
 );

@@ -24,6 +24,10 @@ const AddLeadModal = lazyNamed(() => import('./components/AddLeadModal'), 'AddLe
 const SophiaModal = lazyNamed(() => import('./components/SophiaModal'), 'SophiaModal');
 const AgencySettings = lazyNamed(() => import('./components/AgencySettings'), 'AgencySettings');
 const IntegrationsView = lazyNamed(() => import('./components/IntegrationsView'), 'IntegrationsView');
+const BillingUsageView = lazyNamed(() => import('./components/BillingUsageView'), 'BillingUsageView');
+const OnboardingSignup = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingSignup');
+const OnboardingChecklistView = lazyNamed(() => import('./components/OnboardingView'), 'OnboardingChecklistView');
+const SampleModeBanner = lazyNamed(() => import('./components/OnboardingView'), 'SampleModeBanner');
 const TeamPage = lazyDefault(() => import('./components/TeamPage'));
 const LeadListsView = lazyNamed(() => import('./components/LeadListsView'), 'LeadListsView');
 const AnalyticsView = lazyNamed(() => import('./components/AnalyticsView'), 'AnalyticsView');
@@ -155,7 +159,12 @@ export function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [currentUserRole, setCurrentUserRole] = useState<string>('');
-  const [accessDenied, setAccessDenied] = useState<{ denied: boolean; details?: string }>({ denied: false });
+  const [accessDenied, setAccessDenied] = useState<{
+    denied: boolean;
+    details?: string;
+    onboardingState?: string;
+  }>({ denied: false });
+  const [sampleMode, setSampleMode] = useState(false);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importInitialMode, setImportInitialMode] = useState<'upload' | 'sheets' | 'paste' | 'preset'>('upload');
@@ -465,10 +474,25 @@ export function App() {
           if (res.status === 403) {
             const data = await res.json().catch(() => ({}));
             if (data.code === 'NO_INVITE' || data.error === 'Access denied') {
-              setAccessDenied({
-                denied: true,
-                details: data.details || 'Your account has not been set up for this application. Contact your administrator at contact@marketingcharmagency.com for an invitation.',
-              });
+              // MCA-029: distinguish invited (claim the invite) from
+              // no-workspace (self-serve signup) from unverified email,
+              // instead of one dead-end Access Denied for everyone.
+              let onboardingState: string | undefined;
+              let details =
+                data.details || 'Your account has not been set up for this application. Contact your administrator at contact@marketingcharmagency.com for an invitation.';
+              try {
+                const statusRes = await fetch('/api/onboarding/status', {
+                  headers: { Authorization: `Bearer ${token}` },
+                });
+                const statusBody = await statusRes.json().catch(() => ({}));
+                if (statusRes.ok && statusBody.status?.state) {
+                  onboardingState = statusBody.status.state;
+                  if (statusBody.status.guidance) details = statusBody.status.guidance;
+                }
+              } catch {
+                // Status lookup is best-effort; fall back to Access Denied.
+              }
+              setAccessDenied({ denied: true, details, onboardingState });
               setCurrentUserRole('');
               setAuthLoading(false);
               return;
@@ -478,6 +502,14 @@ export function App() {
             const data = await res.json();
             setAccessDenied({ denied: false });
             setCurrentUserRole(normalizeAppRole(data.role) || '');
+            // Sample-mode banner state (flag only; failure = no banner).
+            // Fire-and-forget so checklist auto-detection never delays login.
+            fetch('/api/onboarding/checklist', {
+              headers: { Authorization: `Bearer ${token}` },
+            })
+              .then((r) => r.json().catch(() => ({})))
+              .then((body) => setSampleMode(Boolean(body.checklist?.sampleMode)))
+              .catch(() => setSampleMode(false));
           }
         } catch (e) {
           console.warn('Could not fetch user role', e);
@@ -489,6 +521,32 @@ export function App() {
       setAuthLoading(false);
     });
     return () => unsubscribe();
+  }, []);
+
+  const handleWorkspaceProvisioned = useCallback(async () => {
+    // Re-resolve the freshly provisioned admin, then land on Getting Started.
+    try {
+      const user = auth?.currentUser;
+      if (user) {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/users/me', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setCurrentUserRole(normalizeAppRole(data.role) || '');
+        }
+        const checklistRes = await fetch('/api/onboarding/checklist', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const checklistBody = await checklistRes.json().catch(() => ({}));
+        setSampleMode(Boolean(checklistBody.checklist?.sampleMode));
+      }
+    } catch (e) {
+      console.warn('Could not refresh role after workspace creation', e);
+    }
+    setAccessDenied({ denied: false });
+    setCurrentTab('onboarding');
   }, []);
 
   const mergeOptimisticContacted = useCallback((freshLeads: Lead[]): Lead[] => {
@@ -1012,6 +1070,26 @@ export function App() {
     );
   }
 
+  if (
+    accessDenied.denied &&
+    (accessDenied.onboardingState === 'no_workspace' ||
+      accessDenied.onboardingState === 'email_unverified')
+  ) {
+    return (
+      <Suspense fallback={<FullScreenLoadingFallback />}>
+        <OnboardingSignup
+          email={firebaseUser?.email || null}
+          emailVerified={accessDenied.onboardingState !== 'email_unverified'}
+          onProvisioned={handleWorkspaceProvisioned}
+          onSignOut={async () => {
+            await auth.signOut();
+            setAccessDenied({ denied: false });
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   if (accessDenied.denied) {
     return (
       <div className="flex h-screen items-center justify-center bg-[#050608] text-slate-100 p-4">
@@ -1022,14 +1100,8 @@ export function App() {
           <div className="space-y-3">
             <h1 className="text-2xl font-bold tracking-tight text-white">Access Denied</h1>
             <p className="font-mono text-xs text-slate-300 leading-relaxed">
-              Your account has not been set up for this application. Contact your administrator at{' '}
-              <a
-                href="mailto:contact@marketingcharmagency.com"
-                className="text-emerald-400 hover:text-emerald-300 underline font-medium"
-              >
-                contact@marketingcharmagency.com
-              </a>{' '}
-              for an invitation.
+              {accessDenied.details ||
+                'Your account has not been set up for this application. Contact your administrator for an invitation.'}
             </p>
           </div>
           <button
@@ -1775,6 +1847,11 @@ export function App() {
 
         {/* View Routing */}
         <main className="hud-main-content flex-1 flex flex-col overflow-y-auto min-h-0">
+          {sampleMode && (
+            <Suspense fallback={null}>
+              <SampleModeBanner />
+            </Suspense>
+          )}
           {syncNotice && (
             <div className="mx-5 mt-3 px-4 py-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
               <span>{syncNotice}</span>
@@ -2123,6 +2200,15 @@ export function App() {
             <AgencySettings />
           ) : currentTab === 'integrations' ? (
             <IntegrationsView />
+          ) : currentTab === 'billing' ? (
+            <BillingUsageView />
+          ) : currentTab === 'onboarding' ? (
+            <OnboardingChecklistView
+              onSampleModeChange={setSampleMode}
+              canEdit={['AGENCY_DIRECTOR', 'SALES_MANAGER'].includes(
+                normalizeAppRole(currentUserRole || '') || currentUserRole
+              )}
+            />
           ) : currentTab === 'team' ? (
             <TeamPage currentUserRole={currentUserRole as AppRole} />
           ) : (

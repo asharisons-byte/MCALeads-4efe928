@@ -30,6 +30,8 @@ const ALL_TABS: NavigationItem[] = [
   'revenue',
   'agency_settings',
   'integrations',
+  'billing',
+  'onboarding',
   'team',
   'ai_workforce',
   'ai_approvals',

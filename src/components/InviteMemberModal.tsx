@@ -59,7 +59,7 @@ const InviteMemberModal: React.FC<InviteMemberModalProps> = ({ open, onClose, on
       // Get fresh ID token from Firebase
       const token = await currentUser.getIdToken();
 
-      const response = await fetch('/api/users/invite', {
+      const response = await fetch('/api/team/invite', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

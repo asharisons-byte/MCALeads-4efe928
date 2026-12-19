@@ -26,6 +26,8 @@ const TAB_TO_PATH: Record<NavigationItem, string> = {
   revenue: '/revenue',
   agency_settings: '/agency-settings',
   integrations: '/integrations',
+  billing: '/billing',
+  onboarding: '/onboarding',
   team: '/team',
   ai_workforce: '/ai-workforce',
   ai_approvals: '/ai-approvals',
