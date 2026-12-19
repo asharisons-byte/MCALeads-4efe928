@@ -45,36 +45,40 @@ interface RunResult {
   warningCount?: number;
 }
 
-const MIGRATION_ID = '0013';
+const MIGRATION_IDS = ['0012', '0013'] as const;
 
 export function MigrationAdminView() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
-  const [status, setStatus] = useState<MigrationStatus | null>(null);
-  const [confirmText, setConfirmText] = useState('');
-  const [typed, setTyped] = useState('');
+  const [statuses, setStatuses] = useState<Record<string, MigrationStatus | null>>({});
+  const [confirmTexts, setConfirmTexts] = useState<Record<string, string>>({});
+  const [typed, setTyped] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
-  const [running, setRunning] = useState(false);
+  const [running, setRunning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [runResult, setRunResult] = useState<RunResult | null>(null);
-  const [runMessage, setRunMessage] = useState<string | null>(null);
+  const [runResults, setRunResults] = useState<Record<string, RunResult | null>>({});
+  const [runMessages, setRunMessages] = useState<Record<string, string | null>>({});
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await authFetch(
-        `/api/admin/migrations/status?migration=${MIGRATION_ID}`
-      );
-      const body = await res.json().catch(() => ({}));
-      if (body.environment) setEnvironment(body.environment);
-      if (!res.ok || !body.status) {
-        throw new Error(body.error || `Status request failed (${res.status})`);
+      const nextStatuses: Record<string, MigrationStatus | null> = {};
+      const nextConfirms: Record<string, string> = {};
+      for (const id of MIGRATION_IDS) {
+        const res = await authFetch(`/api/admin/migrations/status?migration=${id}`);
+        const body = await res.json().catch(() => ({}));
+        if (body.environment) setEnvironment(body.environment);
+        if (!res.ok || !body.status) {
+          throw new Error(body.error || `Status request failed (${res.status})`);
+        }
+        nextStatuses[id] = body.status as MigrationStatus;
+        nextConfirms[id] = body.confirmText || `APPLY ${id}`;
       }
-      setStatus(body.status as MigrationStatus);
-      setConfirmText(body.confirmText || `APPLY ${MIGRATION_ID}`);
+      setStatuses(nextStatuses);
+      setConfirmTexts(nextConfirms);
     } catch (err: any) {
       setError(err?.message || 'Could not load migration status');
-      setStatus(null);
+      setStatuses({});
     } finally {
       setLoading(false);
     }
@@ -84,42 +88,55 @@ export function MigrationAdminView() {
     load();
   }, [load]);
 
-  const run = useCallback(async () => {
-    setRunning(true);
-    setError(null);
-    setRunResult(null);
-    setRunMessage(null);
-    try {
-      const res = await authFetch('/api/admin/migrations/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ migration: MIGRATION_ID, confirm: typed }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (body.environment) setEnvironment(body.environment);
-      if (body.status) setStatus(body.status as MigrationStatus);
-      if (body.result) setRunResult(body.result as RunResult);
-      if (!res.ok || !body.success) {
-        setRunMessage(body.error || `Migration run failed (${res.status})`);
-      } else {
-        setRunMessage(
-          'Migration applied. Running it again is safe — already-applied parts are skipped.'
-        );
-        setTyped('');
+  const run = useCallback(
+    async (migrationId: string) => {
+      setRunning(migrationId);
+      setError(null);
+      setRunResults((prev) => ({ ...prev, [migrationId]: null }));
+      setRunMessages((prev) => ({ ...prev, [migrationId]: null }));
+      try {
+        const res = await authFetch('/api/admin/migrations/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ migration: migrationId, confirm: typed[migrationId] || '' }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (body.environment) setEnvironment(body.environment);
+        if (body.status) {
+          setStatuses((prev) => ({ ...prev, [migrationId]: body.status as MigrationStatus }));
+        }
+        if (body.result) {
+          setRunResults((prev) => ({ ...prev, [migrationId]: body.result as RunResult }));
+        }
+        if (!res.ok || !body.success) {
+          setRunMessages((prev) => ({
+            ...prev,
+            [migrationId]: body.error || `Migration run failed (${res.status})`,
+          }));
+        } else {
+          setRunMessages((prev) => ({
+            ...prev,
+            [migrationId]:
+              'Migration applied. Running it again is safe — already-applied parts are skipped.',
+          }));
+          setTyped((prev) => ({ ...prev, [migrationId]: '' }));
+        }
+      } catch (err: any) {
+        setRunMessages((prev) => ({
+          ...prev,
+          [migrationId]:
+            err?.message ||
+            'Migration run request failed. Check status before retrying — a run may still have applied.',
+        }));
+      } finally {
+        setRunning(null);
+        load();
       }
-    } catch (err: any) {
-      setRunMessage(
-        err?.message ||
-          'Migration run request failed. Check status before retrying — a run may still have applied.'
-      );
-    } finally {
-      setRunning(false);
-      load();
-    }
-  }, [typed, load]);
+    },
+    [typed, load]
+  );
 
   const isProduction = environment?.vercelEnv === 'production';
-  const canRun = !running && confirmText !== '' && typed === confirmText;
 
   return (
     <div className="p-5 space-y-5">
@@ -163,109 +180,129 @@ export function MigrationAdminView() {
         </div>
       )}
 
-      {!loading && status && (
-        <div className="rounded border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300 space-y-2">
-          <div>
-            Migration{' '}
-            <span className="font-medium text-slate-100">{status.migration}</span>{' '}
-            ({status.sourceFile})
-          </div>
-          <div>
-            Tables:{' '}
-            <span className="font-medium text-slate-100">
-              {status.presentCount} of {status.expectedTables} present
-            </span>
-            {status.complete ? (
-              <span className="text-emerald-300"> — complete</span>
-            ) : (
-              <span className="text-amber-300">
-                {' '}
-                — {status.missingTables.length} missing, run the migration to finish
-              </span>
-            )}
-          </div>
-          <div>
-            Leads in database:{' '}
-            {status.leadsTotal == null
-              ? 'unknown'
-              : status.leadsTotal.toLocaleString()}
-            {status.leadsInOrganization != null &&
-              ` (${status.leadsInOrganization.toLocaleString()} in your organisation)`}
-          </div>
-          {!status.complete && (
-            <div className="text-xs text-slate-400">
-              Missing: {status.missingTables.join(', ')}
-            </div>
-          )}
-        </div>
-      )}
+      <div className="rounded border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
+        <span className="font-medium text-slate-100">Recommended order:</span>{' '}
+        apply <span className="font-mono">0012</span> (Sprint 4 lead
+        management) first, then <span className="font-mono">0013</span>{' '}
+        (Sprint 5 calling + AI). If 0013 already ran with foreign-key
+        warnings naming <span className="font-mono">lead_segments</span> or{' '}
+        <span className="font-mono">campaigns</span>, apply 0012 and then
+        re-run 0013 to add those foreign keys.
+      </div>
 
-      {status && (
-        <div className="rounded border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300 space-y-3">
-          <div>
-            To apply migration {MIGRATION_ID} to the database above, type{' '}
-            <span className="font-mono font-medium text-slate-100">{confirmText}</span>{' '}
-            exactly, then run. The migration is additive and idempotent: parts
-            already applied are skipped, and a stopped run can simply be run
-            again to resume.
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <input
-              value={typed}
-              onChange={(e) => setTyped(e.target.value)}
-              placeholder={confirmText}
-              autoComplete="off"
-              className="rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-sm text-slate-100 placeholder:text-slate-600"
-            />
-            <button
-              onClick={run}
-              disabled={!canRun}
-              className={`rounded px-4 py-1.5 text-sm font-medium ${
-                canRun
-                  ? isProduction
-                    ? 'bg-red-700 text-white hover:bg-red-600'
-                    : 'bg-emerald-700 text-white hover:bg-emerald-600'
-                  : 'cursor-not-allowed bg-slate-800 text-slate-500'
-              }`}
-            >
-              {running ? 'Running migration…' : `Run migration ${MIGRATION_ID}`}
-            </button>
-          </div>
-          {runMessage && (
-            <div
-              className={
-                runResult?.success ? 'text-emerald-300' : 'text-amber-300'
-              }
-            >
-              {runMessage}
-            </div>
-          )}
-          {runResult && (
-            <div className="text-xs text-slate-400">
-              Statements executed: {runResult.statementsExecuted} of{' '}
-              {runResult.statementsTotal}
-              {runResult.failedStatementIndex != null &&
-                ` · stopped at statement ${runResult.failedStatementIndex}` +
-                  (runResult.errorCode ? ` (${runResult.errorCode})` : '')}
-            </div>
-          )}
-          {runResult && (runResult.warningCount ?? 0) > 0 && (
-            <div className="rounded border border-amber-900 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-1">
-              <div className="font-medium">
-                {runResult.warningCount} guarded step
-                {runResult.warningCount === 1 ? '' : 's'} skipped over
-                legacy data — fix the data named below, then run again to
-                complete them:
-              </div>
-              {(runResult.warnings || []).map((warning, i) => (
-                <div key={i} className="font-mono">
-                  {warning}
+      {!loading &&
+        MIGRATION_IDS.map((migrationId) => {
+          const status = statuses[migrationId];
+          if (!status) return null;
+          const confirmText = confirmTexts[migrationId] || `APPLY ${migrationId}`;
+          const typedValue = typed[migrationId] || '';
+          const runResult = runResults[migrationId] || null;
+          const runMessage = runMessages[migrationId] || null;
+          const canRun = running === null && typedValue === confirmText;
+          return (
+            <div key={migrationId} className="space-y-3">
+              <div className="rounded border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300 space-y-2">
+                <div>
+                  Migration{' '}
+                  <span className="font-medium text-slate-100">{status.migration}</span>{' '}
+                  ({status.sourceFile})
                 </div>
-              ))}
+                <div>
+                  Tables:{' '}
+                  <span className="font-medium text-slate-100">
+                    {status.presentCount} of {status.expectedTables} present
+                  </span>
+                  {status.complete ? (
+                    <span className="text-emerald-300"> — complete</span>
+                  ) : (
+                    <span className="text-amber-300">
+                      {' '}
+                      — {status.missingTables.length} missing, run the migration to finish
+                    </span>
+                  )}
+                </div>
+                <div>
+                  Leads in database:{' '}
+                  {status.leadsTotal == null
+                    ? 'unknown'
+                    : status.leadsTotal.toLocaleString()}
+                  {status.leadsInOrganization != null &&
+                    ` (${status.leadsInOrganization.toLocaleString()} in your organisation)`}
+                </div>
+                {!status.complete && (
+                  <div className="text-xs text-slate-400">
+                    Missing: {status.missingTables.join(', ')}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300 space-y-3">
+                <div>
+                  To apply migration {migrationId} to the database above, type{' '}
+                  <span className="font-mono font-medium text-slate-100">{confirmText}</span>{' '}
+                  exactly, then run. The migration is additive and idempotent: parts
+                  already applied are skipped, and a stopped run can simply be run
+                  again to resume.
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <input
+                    value={typedValue}
+                    onChange={(e) =>
+                      setTyped((prev) => ({ ...prev, [migrationId]: e.target.value }))
+                    }
+                    placeholder={confirmText}
+                    autoComplete="off"
+                    className="rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-sm text-slate-100 placeholder:text-slate-600"
+                  />
+                  <button
+                    onClick={() => run(migrationId)}
+                    disabled={!canRun}
+                    className={`rounded px-4 py-1.5 text-sm font-medium ${
+                      canRun
+                        ? isProduction
+                          ? 'bg-red-700 text-white hover:bg-red-600'
+                          : 'bg-emerald-700 text-white hover:bg-emerald-600'
+                        : 'cursor-not-allowed bg-slate-800 text-slate-500'
+                    }`}
+                  >
+                    {running === migrationId
+                      ? 'Running migration…'
+                      : `Run migration ${migrationId}`}
+                  </button>
+                </div>
+                {runMessage && (
+                  <div className={runResult?.success ? 'text-emerald-300' : 'text-amber-300'}>
+                    {runMessage}
+                  </div>
+                )}
+                {runResult && (
+                  <div className="text-xs text-slate-400">
+                    Statements executed: {runResult.statementsExecuted} of{' '}
+                    {runResult.statementsTotal}
+                    {runResult.failedStatementIndex != null &&
+                      ` · stopped at statement ${runResult.failedStatementIndex}` +
+                        (runResult.errorCode ? ` (${runResult.errorCode})` : '')}
+                  </div>
+                )}
+                {runResult && (runResult.warningCount ?? 0) > 0 && (
+                  <div className="rounded border border-amber-900 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-1">
+                    <div className="font-medium">
+                      {runResult.warningCount} guarded step
+                      {runResult.warningCount === 1 ? '' : 's'} skipped over
+                      legacy data — fix the data named below, then run again to
+                      complete them:
+                    </div>
+                    {(runResult.warnings || []).map((warning, i) => (
+                      <div key={i} className="font-mono">
+                        {warning}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-        </div>
-      )}
+          );
+        })}
     </div>
   );
 }
