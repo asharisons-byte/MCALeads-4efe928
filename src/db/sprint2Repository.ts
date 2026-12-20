@@ -36,8 +36,7 @@ export class SenderStoreUnavailableError extends Error {
 }
 
 export function isMissingTableOrColumnError(err: any): boolean {
-  const code = err?.code ?? err?.cause?.code;
-  return code === '42P01' || code === '42703';
+  return err?.code === '42P01' || err?.code === '42703';
 }
 
 function mapSenderRow(r: any): SenderIdentity {
@@ -539,7 +538,10 @@ export function __resetMemoryAttemptsForTest() {
 // ---------- Frequency counts (MCA-013) ----------
 
 /**
- * Outbound attempt counts for a contact/channel from durable records
+ * Outbound SENT counts for a contact/channel from durable records.
+ * Only successfully sent messages consume frequency caps: RESERVED
+ * (including the current attempt, reserved before the gate runs),
+ * FAILED/blocked and UNKNOWN attempts never count.
  * (sms_send_attempts for SMS). Fail-closed: on DB error counts are
  * reported as Infinity so the gate blocks rather than guessing zero.
  */
@@ -548,7 +550,7 @@ export async function getContactFrequencyCounts(params: {
   phoneE164: string;
   channel: 'sms' | 'voice' | 'email';
   now?: Date;
-}): Promise<{ sentLast24h: number; sentLast7d: number; totalAttempts: number }> {
+}): Promise<{ sentLast24h: number; sentLast7d: number; totalAttempts: number; oldestSent24h?: Date | null; oldestSent7d?: Date | null }> {
   const now = params.now ?? new Date();
   if (!isDbConfigured || !db) {
     // No durable record available in dev/test: counts come from the
@@ -562,16 +564,20 @@ export async function getContactFrequencyCounts(params: {
         SELECT
           count(*) FILTER (WHERE created_at >= ${new Date(now.getTime() - 24 * 3600 * 1000)})::int AS d1,
           count(*) FILTER (WHERE created_at >= ${new Date(now.getTime() - 7 * 24 * 3600 * 1000)})::int AS d7,
-          count(*)::int AS total
+          count(*)::int AS total,
+          min(created_at) FILTER (WHERE created_at >= ${new Date(now.getTime() - 24 * 3600 * 1000)}) AS oldest_24h,
+          min(created_at) FILTER (WHERE created_at >= ${new Date(now.getTime() - 7 * 24 * 3600 * 1000)}) AS oldest_7d
         FROM sms_send_attempts
         WHERE organization_id = ${params.organizationId}
           AND phone_e164 = ${params.phoneE164}
-          AND status IN ('RESERVED','SENT','UNKNOWN')`);
+          AND status = 'SENT'`);
       const row = (res.rows || res)[0] || {};
       return {
         sentLast24h: Number(row.d1 || 0),
         sentLast7d: Number(row.d7 || 0),
         totalAttempts: Number(row.total || 0),
+        oldestSent24h: row.oldest_24h ? new Date(row.oldest_24h) : null,
+        oldestSent7d: row.oldest_7d ? new Date(row.oldest_7d) : null,
       };
     }
     if (params.channel === 'voice') {
@@ -588,6 +594,8 @@ export async function getContactFrequencyCounts(params: {
         sentLast24h: Number(row.d1 || 0),
         sentLast7d: Number(row.d7 || 0),
         totalAttempts: Number(row.total || 0),
+        oldestSent24h: row.oldest_24h ? new Date(row.oldest_24h) : null,
+        oldestSent7d: row.oldest_7d ? new Date(row.oldest_7d) : null,
       };
     }
     return { sentLast24h: 0, sentLast7d: 0, totalAttempts: 0 };

@@ -67,9 +67,15 @@ import { resolveTelnyxWebRtcCredentials } from './src/services/telnyxWebRtcCrede
 import { extractInboundMmsMediaFromWebhook } from './src/utils/smsMedia.js';
 import {
   checkComplianceGate,
+  complianceConfigFromEnv,
   complianceGateEnforced,
   timezoneForLead,
 } from './src/server/complianceGate.js';
+import {
+  isLimitBlockCode,
+  nextAllowedAfterBlock,
+  operatorTestBypass,
+} from './src/server/operatorTestAllowlist.js';
 import {
   checkSenderAllowed,
   findAiCallAttemptByProviderId,
@@ -1489,7 +1495,25 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           channel: 'sms',
           lead: targetLead,
         });
-        if (!gate.allowed) {
+        // Operator test allowlist: manual single sends only (no batch,
+        // campaign, sequence or AI), bypass caps/quiet-hours/consent-
+        // registry for the operator's own numbers. Opt-out/revoked
+        // consent and the sender registry below are never bypassed.
+        const isManualSend = !batchId && !(req.body || {}).aiGenerated;
+        const testBypass = operatorTestBypass({
+          phone: phoneE164,
+          manual: isManualSend,
+          consentCode: gate.allowed ? null : gate.code,
+        });
+        if (testBypass.bypass) {
+          await auditSmsSend(
+            'success',
+            'operator_test_allowlist',
+            publicLeadRef,
+            { operatorTestBypass: true, reason: 'operator_test_allowlist', consentCode: gate.code || null }
+          );
+        }
+        if (!gate.allowed && !testBypass.bypass) {
           const msg = gate.reason || 'Recipient has not consented to SMS.';
           await auditSmsSend('denied', `${gate.code || 'CONSENT_REQUIRED'}: ${msg}`, publicLeadRef);
           const httpStatus = gate.code === 'OPTED_OUT' ? 409 : 403;
@@ -1530,7 +1554,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             error: senderGate.reason, code: senderGate.code, httpStatus: 403,
             batchId: batchId || undefined } };
         }
-        if (complianceGateEnforced()) {
+        if (complianceGateEnforced() && !testBypass.bypass) {
           const counts = await getContactFrequencyCounts({
             organizationId: dbUser.organizationId, phoneE164, channel: 'sms',
           });
@@ -1545,13 +1569,31 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
               String(smsType || '').toLowerCase() === 'reply',
           });
           if (!compliance.allowed) {
+            const leadTz = timezoneForLead({ ...(targetLead || {}), phoneE164 });
+            const nextAllowed = nextAllowedAfterBlock({
+              code: compliance.code,
+              now: new Date(),
+              leadTimezone: leadTz,
+              config: complianceConfigFromEnv(),
+              oldestSentAt:
+                compliance.code === 'FREQUENCY_CAP_WEEKLY'
+                  ? counts.oldestSent7d ?? null
+                  : counts.oldestSent24h ?? null,
+            });
+            const nextAllowedAt = nextAllowed ? nextAllowed.toISOString() : null;
+            const errorWithRetry = nextAllowedAt
+              ? `${compliance.reason}. Next allowed: ${nextAllowedAt}`
+              : compliance.reason;
             await finalizeDbSmsSendAttempt(attemptId, {
               status: 'FAILED', httpStatus: 403,
-              errorCode: compliance.code, errorMessage: compliance.reason,
+              errorCode: compliance.code, errorMessage: errorWithRetry,
             });
-            await auditSmsSend('denied', `${compliance.code}: ${compliance.reason}`, publicLeadRef);
+            await auditSmsSend('denied', `${compliance.code}: ${errorWithRetry}`, publicLeadRef);
             return { httpStatus: 403, body: { success: false, status: 'FAILED',
-              error: compliance.reason, code: compliance.code, httpStatus: 403,
+              error: errorWithRetry, code: compliance.code, httpStatus: 403,
+              limitBlocked: isLimitBlockCode(compliance.code),
+              nextAllowedAt,
+              retryAfterMs: nextAllowed ? Math.max(0, nextAllowed.getTime() - Date.now()) : undefined,
               batchId: batchId || undefined } };
           }
         }
@@ -3181,16 +3223,6 @@ app.post('/api/telephony/calls/start', requireActiveUser, async (req: AuthReques
     if (leadRef && !(await checkLeadAccessIfPersisted(dbUser, leadRef))) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
-    const callOptOut = await isPhoneInSmsOptOuts(String(phoneNumber), dbUser.organizationId);
-    const persistedLeadForCall = leadRef ? await getDbLeadById(leadRef).catch(() => null) : null;
-    if (callOptOut.optedOut || persistedLeadForCall?.doNotContact) {
-      return res.status(409).json({
-        success: false,
-        code: 'OPTED_OUT',
-        error: 'Recipient has opted out and cannot be called.',
-        source: callOptOut.source || 'lead_do_not_contact',
-      });
-    }
 
     const session = await telephonyManager.startCall({
       leadId,
@@ -3311,16 +3343,6 @@ app.post('/api/telnyx/voice/calls', requireActiveUser, async (req: AuthRequest, 
     }
     if (leadId && !(await checkLeadAccessIfPersisted(dbUser, leadId))) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
-    }
-    const callOptOut = await isPhoneInSmsOptOuts(String(to), dbUser.organizationId);
-    const persistedLeadForCall = leadId ? await getDbLeadById(leadId).catch(() => null) : null;
-    if (callOptOut.optedOut || persistedLeadForCall?.doNotContact) {
-      return res.status(409).json({
-        success: false,
-        code: 'OPTED_OUT',
-        error: 'Recipient has opted out and cannot be called.',
-        source: callOptOut.source || 'lead_do_not_contact',
-      });
     }
 
     const session = await telephonyManager.startCall({

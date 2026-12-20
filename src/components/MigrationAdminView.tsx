@@ -47,6 +47,16 @@ interface RunResult {
 
 const MIGRATION_IDS = ['0012', '0013', '0014', '0015', '0016'] as const;
 
+interface KeepOnlyPreview {
+  activeTotal: number;
+  keepCount: number;
+  archiveCount: number;
+  archivedCount: number;
+  remainingCount: number;
+  keepLeads: Array<{ id: string; business: string }>;
+  missingLeadIds: string[];
+}
+
 export function MigrationAdminView() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
   const [statuses, setStatuses] = useState<Record<string, MigrationStatus | null>>({});
@@ -57,6 +67,13 @@ export function MigrationAdminView() {
   const [error, setError] = useState<string | null>(null);
   const [runResults, setRunResults] = useState<Record<string, RunResult | null>>({});
   const [runMessages, setRunMessages] = useState<Record<string, string | null>>({});
+  const [keepIdsText, setKeepIdsText] = useState('');
+  const [keepPreview, setKeepPreview] = useState<KeepOnlyPreview | null>(null);
+  const [keepPreviewKey, setKeepPreviewKey] = useState('');
+  const [keepTyped, setKeepTyped] = useState('');
+  const [keepBusy, setKeepBusy] = useState<'preview' | 'execute' | null>(null);
+  const [keepMessage, setKeepMessage] = useState<string | null>(null);
+  const [keepMissing, setKeepMissing] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -136,6 +153,69 @@ export function MigrationAdminView() {
     [typed, load]
   );
 
+
+  const parseKeepIds = useCallback(
+    () =>
+      Array.from(
+        new Set(
+          keepIdsText
+            .split(/[\s,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ),
+    [keepIdsText]
+  );
+
+  const keepOnlyRequest = useCallback(
+    async (dryRun: boolean) => {
+      const keepLeadIds = parseKeepIds();
+      setKeepBusy(dryRun ? 'preview' : 'execute');
+      setKeepMessage(null);
+      setKeepMissing([]);
+      try {
+        const res = await authFetch('/api/leads/keep-only', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            keepLeadIds,
+            dryRun,
+            confirmText: dryRun ? undefined : keepTyped,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !body.success) {
+          setKeepMissing(Array.isArray(body.missingLeadIds) ? body.missingLeadIds : []);
+          throw new Error(body.error || `Keep-only request failed (${res.status})`);
+        }
+        setKeepPreview(body as KeepOnlyPreview);
+        setKeepPreviewKey(keepLeadIds.join(','));
+        setKeepMessage(
+          dryRun
+            ? `Preview only — nothing archived. ${body.archiveCount.toLocaleString()} of ${body.activeTotal.toLocaleString()} active leads would be archived; ${body.keepCount} kept.`
+            : `Done: ${body.archivedCount.toLocaleString()} leads archived (soft-deleted, reversible). ${body.remainingCount.toLocaleString()} active leads remain.`
+        );
+        if (!dryRun) {
+          setKeepTyped('');
+          load();
+        }
+      } catch (err: any) {
+        setKeepMessage(err?.message || 'Keep-only request failed; nothing was archived.');
+      } finally {
+        setKeepBusy(null);
+      }
+    },
+    [parseKeepIds, keepTyped, load]
+  );
+
+  const keepIdsNow = parseKeepIds();
+  const keepConfirmText = keepPreview ? `KEEP ${keepPreview.keepCount}` : '';
+  const canExecuteKeepOnly =
+    keepBusy === null &&
+    keepPreview !== null &&
+    keepPreviewKey === keepIdsNow.join(',') &&
+    keepTyped === keepConfirmText;
+
   const isProduction = environment?.vercelEnv === 'production';
 
   return (
@@ -197,6 +277,90 @@ export function MigrationAdminView() {
         applied, Security &amp; Compliance reads degrade and its
         mutations fail closed; applying 0015 never locks legacy users
         out (MFA/SSO policy defaults off + grandfathered-exempt).
+      </div>
+
+
+      <div className="rounded border border-red-900/60 bg-slate-900/60 p-4 text-sm text-slate-300 space-y-3">
+        <div className="font-medium text-slate-100">Keep only listed leads</div>
+        <p>
+          Paste the public lead IDs to keep (one per line or comma-separated,
+          max 100). Preview first: every listed ID must exist active in your
+          organisation or the run aborts with the missing IDs. Executing
+          soft-archives (reversible, never hard-deletes) every other active
+          lead in your organisation.
+        </p>
+        <textarea
+          value={keepIdsText}
+          onChange={(e) => setKeepIdsText(e.target.value)}
+          rows={6}
+          placeholder={'MCA-0000000\nMCA-0000001'}
+          autoComplete="off"
+          aria-label="Lead IDs to keep, one per line"
+          className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-base sm:text-sm text-slate-100 placeholder:text-slate-500"
+        />
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            onClick={() => keepOnlyRequest(true)}
+            disabled={keepBusy !== null || keepIdsNow.length === 0}
+            className="min-h-[44px] rounded border border-slate-600 px-4 py-1.5 text-sm font-medium text-slate-100 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {keepBusy === 'preview' ? 'Previewing…' : `Preview (${keepIdsNow.length} IDs)`}
+          </button>
+          {keepPreview && (
+            <span>
+              Active {keepPreview.activeTotal.toLocaleString()} · keep{' '}
+              {keepPreview.keepCount} · archive{' '}
+              {keepPreview.archiveCount.toLocaleString()}
+            </span>
+          )}
+        </div>
+        {keepPreview && keepPreview.keepLeads.length > 0 && (
+          <ul className="list-disc pl-5 text-slate-400">
+            {keepPreview.keepLeads.map((lead) => (
+              <li key={lead.id}>
+                <span className="font-mono">{lead.id}</span> — {lead.business}
+              </li>
+            ))}
+          </ul>
+        )}
+        {keepMissing.length > 0 && (
+          <div role="alert" className="rounded border border-amber-900 bg-amber-950/40 p-3 text-amber-200">
+            Missing / not active in your organisation (nothing archived):{' '}
+            <span className="font-mono">{keepMissing.join(', ')}</span>
+          </div>
+        )}
+        {keepPreview && (
+          <div className="flex flex-wrap items-center gap-3">
+            <span>
+              Type <span className="font-mono font-medium text-slate-100">{keepConfirmText}</span>{' '}
+              exactly to enable:
+            </span>
+            <input
+              value={keepTyped}
+              onChange={(e) => setKeepTyped(e.target.value)}
+              placeholder={keepConfirmText}
+              autoComplete="off"
+              aria-label={`Type ${keepConfirmText} to confirm archiving all other leads`}
+              className="min-h-[44px] rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-base sm:text-sm text-slate-100 placeholder:text-slate-500"
+            />
+            <button
+              onClick={() => keepOnlyRequest(false)}
+              disabled={!canExecuteKeepOnly}
+              className={`min-h-[44px] rounded px-4 py-1.5 text-sm font-medium ${
+                canExecuteKeepOnly
+                  ? 'bg-red-700 text-white hover:bg-red-600'
+                  : 'cursor-not-allowed bg-slate-800 text-slate-500'
+              }`}
+            >
+              {keepBusy === 'execute' ? 'Archiving…' : 'Archive all others'}
+            </button>
+          </div>
+        )}
+        {keepMessage && (
+          <div role="status" aria-live="polite" className="text-slate-200">
+            {keepMessage}
+          </div>
+        )}
       </div>
 
       {!loading &&

@@ -52,6 +52,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
     body: [
       'Every outbound SMS/AI call is checked server-side before anything is sent: a recorded consent for that contact and channel, opt-out lists, quiet hours in the lead\'s local timezone (21:00-08:00 by default), daily/weekly/lifetime frequency caps, and an approved sender identity.',
       'A blocked send is recorded with the exact reason (for example no consent record, opted out, quiet hours). Blocked is not queued-and-hoped: nothing is sent until the gate passes.',
+      'Limit blocks (daily/weekly cap, quiet hours, consent) show when the next send is allowed and do not mark the lead Fail SMS; only provider/delivery failures do. Only successfully sent messages count toward caps. To test your own numbers, set SMS_OPERATOR_TEST_NUMBERS (comma-separated) in the server environment: manual single sends to those numbers bypass caps, quiet hours and the consent registry (never opt-outs or sender checks), and every bypass is audit-logged.',
       'Consent must come from a real source (for example your website form with source and date recorded per contact). A spreadsheet asserting consent, or a verbal assurance, is not a consent record the gate can verify.',
       'Inbound replies land in the unified inbox; STOP-style opt-outs are honoured for future sends. Sending itself requires Telnyx to be configured by the operator — see Status.',
     ],
