@@ -45,7 +45,7 @@ interface RunResult {
   warningCount?: number;
 }
 
-const MIGRATION_IDS = ['0012', '0013', '0014', '0015'] as const;
+const MIGRATION_IDS = ['0012', '0013', '0014', '0015', '0016'] as const;
 
 export function MigrationAdminView() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
@@ -188,7 +188,7 @@ export function MigrationAdminView() {
         (Sprint 5 calling + AI), then <span className="font-mono">0014</span>{' '}
         (Sprint 6 API keys/OAuth/webhooks, connectors, client portal,
         support, AI cost ledger), then <span className="font-mono">0015</span>{' '}
-        (Sprint 7 SSO/MFA/security policy + SOC 2 readiness). If 0013 already ran with foreign-key
+        (Sprint 7 SSO/MFA/security policy + SOC 2 readiness), then <span className="font-mono">0016</span> (inbound SMS backfill data repair). If 0013 already ran with foreign-key
         warnings naming <span className="font-mono">lead_segments</span> or{' '}
         <span className="font-mono">campaigns</span>, apply 0012 and then
         re-run 0013 to add those foreign keys. Until 0014 is applied, the
