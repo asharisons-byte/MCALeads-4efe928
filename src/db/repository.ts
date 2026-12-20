@@ -3742,6 +3742,11 @@ export function normalizePhoneToE164(phone?: string | null): string | null {
   const digits = raw.replace(/\D/g, '');
   if (digits.length === 10) return `+1${digits}`;
   if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  // Pakistan local mobile format 03xxxxxxxxx -> +923xxxxxxxxx.
+  // Previously this fell through to +03xxxxxxxxx, an undeliverable
+  // number that Telnyx rejects and that never matches inbound +92.
+  if (/^03\d{9}$/.test(digits)) return `+92${digits.slice(1)}`;
+  if (/^0092\d{10}$/.test(digits)) return `+${digits.slice(2)}`;
   if (raw.startsWith('+') && digits.length >= 8 && digits.length <= 15) return `+${digits}`;
   if (digits.length >= 8 && digits.length <= 15) return `+${digits}`;
   return null;
@@ -6738,6 +6743,8 @@ function isInboundOptOutText(text: string): boolean {
 
 export async function recordDbInboundSmsFast(params: {
   phone: string;
+  /** Number the SMS was sent TO (our Telnyx number); resolves owning org. */
+  destinationPhone?: string;
   message: string;
   mediaUrls?: SmsMediaAttachment[];
   externalMessageId?: string;
@@ -6790,6 +6797,39 @@ export async function recordDbInboundSmsFast(params: {
       lead = await findLeadByPhone(params.phone);
     }
     const leadId = lead ? lead.id : null;
+    // Org resolution for unmatched senders: the destination number is
+    // ours, so its registered sender identity names the owning org.
+    // Previously destinationPhone was extracted by the webhook and
+    // discarded, leaving unknown-number inbound with organization_id
+    // NULL (visible only via the org-1 orphan fallback, invisible to
+    // every other org and to org-scoped inbox queries).
+    let destinationOrgId: number | null = null;
+    const destinationE164 = params.destinationPhone
+      ? normalizePhoneToE164(params.destinationPhone)
+      : null;
+    if (!lead && destinationE164) {
+      if (isDbConfigured && db) {
+        try {
+          const senderRows = await db
+            .select()
+            .from(schema.senderIdentities)
+            .where(eq(schema.senderIdentities.phoneE164, destinationE164))
+            .limit(1);
+          if (senderRows[0]?.organizationId != null) {
+            destinationOrgId = Number(senderRows[0].organizationId);
+          }
+        } catch (err: any) {
+          console.warn('[Inbound SMS] sender org lookup warning:', err?.message);
+        }
+      }
+      if (
+        destinationOrgId === null &&
+        normalizePhoneToE164(process.env.TELNYX_FROM_NUMBER || '') === destinationE164
+      ) {
+        // Env bootstrap sender belongs to org 1 (senderRegistry rule).
+        destinationOrgId = 1;
+      }
+    }
     const isOptOut = isInboundOptOutText(params.message);
     const memId = repoState.nextInMemorySmsId++;
     const parsedReceived = params.receivedAt ? new Date(params.receivedAt) : null;
@@ -6797,7 +6837,7 @@ export async function recordDbInboundSmsFast(params: {
 
     const smsMsg = {
       id: memId,
-      organizationId: lead?.organizationId != null ? Number(lead.organizationId) : null,
+      organizationId: lead?.organizationId != null ? Number(lead.organizationId) : destinationOrgId,
       leadId,
       phone: params.phone,
       message: params.message || '',
@@ -6878,7 +6918,7 @@ export async function recordDbInboundSmsFast(params: {
     }
 
     if (isOptOut) {
-      await addPhoneToSmsOptOuts(params.phone, 'inbound_stop', lead?.organizationId ?? null).catch(() => {});
+      await addPhoneToSmsOptOuts(params.phone, 'inbound_stop', lead?.organizationId ?? destinationOrgId).catch(() => {});
     }
 
     if (lead) {
@@ -6924,7 +6964,7 @@ export async function recordDbInboundSmsFast(params: {
     // Record synchronous in-memory activity immediately for idempotent concurrent webhook consistency
     inMemoryActivities.unshift({
       id: inMemoryActivities.length + 1,
-      organizationId: Number(lead?.organizationId ?? 1),
+      organizationId: Number(lead?.organizationId ?? destinationOrgId ?? 1),
       leadId,
       activityType,
       title: activityTitle,
@@ -6941,7 +6981,7 @@ export async function recordDbInboundSmsFast(params: {
         try {
           await db.execute(sql`
             INSERT INTO sms_read_states (organization_id, sms_message_id, lead_id, user_id, is_read, read_at, created_at)
-            SELECT COALESCE(u.organization_id, ${lead?.organizationId ?? null}, 1), ${persistedSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
+            SELECT COALESCE(u.organization_id, ${lead?.organizationId ?? destinationOrgId}, 1), ${persistedSms.id}, ${leadId ?? null}, u.id, FALSE, NULL, NOW()
             FROM users u
             WHERE COALESCE(LOWER(u.status), 'active') != 'suspended'
             ON CONFLICT (sms_message_id, user_id) DO NOTHING
@@ -6956,7 +6996,7 @@ export async function recordDbInboundSmsFast(params: {
           await db.execute(sql`
             INSERT INTO activities (organization_id, lead_id, activity_type, title, description, metadata, created_at)
             SELECT
-              ${lead?.organizationId || null},
+              ${lead?.organizationId || destinationOrgId},
               ${leadId ?? null},
               ${activityType},
               ${activityTitle},
@@ -7020,7 +7060,7 @@ export async function recordDbInboundSmsFast(params: {
         status: smsMsg.status,
         messageAt: persistedSms?.sentAt || persistedSms?.createdAt || now,
         isOptOut,
-        organizationId: lead?.organizationId ?? null,
+        organizationId: lead?.organizationId ?? destinationOrgId,
       }).catch((err: any) => {
         console.warn('[Inbound SMS] markSmsConversationNeedsAnalysis warning:', err?.message);
       });

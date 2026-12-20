@@ -77,10 +77,44 @@ export const US_STATE_TIMEZONES: Record<string, string> = {
   WI: 'America/Chicago', WY: 'America/Denver', DC: 'America/New_York',
 };
 
+/**
+ * Single-timezone countries by E.164 country code. Multi-zone countries
+ * (US/CA/AU/BR/RU/MX/ID) are deliberately absent: guessing would either
+ * block legitimate sends or violate quiet hours. A lead with no state
+ * and a +92 number previously failed closed as TIMEZONE_UNKNOWN even
+ * though Pakistan has exactly one timezone.
+ */
+export const COUNTRY_CODE_TIMEZONES: Record<string, string> = {
+  '92': 'Asia/Karachi', '91': 'Asia/Kolkata', '880': 'Asia/Dhaka',
+  '94': 'Asia/Colombo', '977': 'Asia/Kathmandu', '971': 'Asia/Dubai',
+  '966': 'Asia/Riyadh', '974': 'Asia/Qatar', '965': 'Asia/Kuwait',
+  '968': 'Asia/Muscat', '973': 'Asia/Bahrain', '65': 'Asia/Singapore',
+  '60': 'Asia/Kuala_Lumpur', '63': 'Asia/Manila', '66': 'Asia/Bangkok',
+  '84': 'Asia/Ho_Chi_Minh', '86': 'Asia/Shanghai', '81': 'Asia/Tokyo',
+  '82': 'Asia/Seoul', '64': 'Pacific/Auckland', '44': 'Europe/London',
+  '353': 'Europe/Dublin', '49': 'Europe/Berlin', '33': 'Europe/Paris',
+  '34': 'Europe/Madrid', '39': 'Europe/Rome', '31': 'Europe/Amsterdam',
+  '27': 'Africa/Johannesburg', '234': 'Africa/Lagos', '254': 'Africa/Nairobi',
+  '20': 'Africa/Cairo',
+};
+
+export function timezoneForPhone(phone?: string | null): string | null {
+  const raw = String(phone || '').trim();
+  if (!raw.startsWith('+') && !raw.startsWith('00')) return null;
+  const digits = raw.replace(/\D/g, '').replace(/^00/, '');
+  for (const len of [3, 2, 1]) {
+    const tz = COUNTRY_CODE_TIMEZONES[digits.slice(0, len)];
+    if (tz) return tz;
+  }
+  return null;
+}
+
 export function timezoneForLead(lead: {
   timezone?: string | null;
   stateRegion?: string | null;
   state?: string | null;
+  phone?: string | null;
+  phoneE164?: string | null;
 }): string | null {
   if (lead.timezone) {
     try {
@@ -91,7 +125,8 @@ export function timezoneForLead(lead: {
     }
   }
   const state = String(lead.stateRegion || lead.state || '').trim().toUpperCase();
-  return US_STATE_TIMEZONES[state] || null;
+  if (US_STATE_TIMEZONES[state]) return US_STATE_TIMEZONES[state];
+  return timezoneForPhone(lead.phoneE164 || lead.phone);
 }
 
 export function localHourInTimezone(date: Date, timeZone: string): number {
