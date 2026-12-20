@@ -129,6 +129,7 @@ import {
   USAGE_METRICS,
 } from './src/server/usageMetering.js';
 import { drainJobQueue, UnknownOutcomeError } from './src/server/jobQueue.js';
+import { persistSentSmsWithRetry } from './src/server/smsPersist.js';
 
 dotenv.config({ override: true });
 
@@ -1655,7 +1656,6 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
 
         if (telnyxResult.ok) {
           const providerMessageId = telnyxResult.providerMessageId;
-          let dbSynced = false;
           let contactedResult: {
             changed: boolean;
             status?: string;
@@ -1666,8 +1666,14 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             lastContactMethod?: string;
           } | null = null;
 
-          try {
-            const persistedSms = await addDbLeadSms(resolvedLeadIdentifier, {
+          // Provider accepted the message. It may only be reported as
+          // Sent once the sms_messages row is in the database (with a
+          // retry for transient failures). Previously an insert error
+          // was logged as a warning and HTTP 200 success returned with
+          // dbSynced=false, which the client ignored — the SMS was
+          // delivered but history/lead state never updated in the DB.
+          const persistResult = await persistSentSmsWithRetry<{ id?: unknown }>(() =>
+            addDbLeadSms(resolvedLeadIdentifier, {
               phone: phoneE164,
               message: sanitized.text,
               direction: 'Outbound',
@@ -1677,25 +1683,12 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
               sentAt: timestamp,
               organizationId: dbUser.organizationId,
               user: dbUser,
-            });
-            dbSynced = Boolean(persistedSms);
-          } catch (e: any) {
-            console.warn('[SMS Send] DB SMS persist warning:', e?.message);
-          }
+            })
+          );
 
-          await finalizeDbSmsSendAttempt(attemptId, {
-            status: 'SENT',
-            httpStatus: telnyxResult.httpStatus,
-            externalMessageId: providerMessageId || null,
-            leadId: targetLead?.id ?? null,
-          });
-
-          await auditSmsSend('success', '', publicLeadRef, {
-            providerMessageId: providerMessageId || null, from: usedFromNumber,
-          });
           // MCA-028 metering: idempotent per provider message id (send
-          // idempotency key as fallback). Failure is logged + audited
-          // inside meterSmsSegments; the sent message stands.
+          // idempotency key as fallback). The message was sent either
+          // way, so it is metered even if persistence failed.
           await meterSmsSegments({
             organizationId: dbUser.organizationId,
             segments: smsSegments,
@@ -1710,11 +1703,68 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             }).catch(() => null);
           }
 
+          const persistError = persistResult.ok ? null : persistResult.error;
+          const persistedDbId = persistResult.ok ? persistResult.dbId : null;
+          if (persistError) {
+            console.error(
+              '[SMS Send] Provider accepted SMS but DB persistence failed:',
+              persistError.message
+            );
+            await finalizeDbSmsSendAttempt(attemptId, {
+              status: 'UNKNOWN',
+              httpStatus: 502,
+              errorCode: 'SMS_DB_PERSIST_FAILED',
+              errorMessage: `Provider accepted message ${providerMessageId || '(no id)'} but database persistence failed: ${persistError.message}`,
+              externalMessageId: providerMessageId || null,
+              leadId: targetLead?.id ?? null,
+            });
+            await auditSmsSend(
+              'failed',
+              `SMS_DB_PERSIST_FAILED: ${persistError.message}`,
+              publicLeadRef,
+              { providerMessageId: providerMessageId || null, from: usedFromNumber }
+            );
+            return {
+              httpStatus: 502,
+              body: {
+                success: false,
+                dbSynced: false,
+                status: 'UNKNOWN',
+                error:
+                  'SMS was accepted by the provider but could not be saved to the database. Do not resend until history is checked.',
+                code: 'SMS_DB_PERSIST_FAILED',
+                httpStatus: 502,
+                provider_message_id: providerMessageId || null,
+                messageId: providerMessageId || null,
+                sent_at: timestamp,
+                from: telnyxResult.fromNumber,
+                recipient: phoneE164,
+                lead_id: publicLeadRef,
+                contacted: contactedResult,
+                batchId: batchId || undefined,
+              },
+            };
+          }
+
+          await finalizeDbSmsSendAttempt(attemptId, {
+            status: 'SENT',
+            httpStatus: telnyxResult.httpStatus,
+            externalMessageId: providerMessageId || null,
+            leadId: targetLead?.id ?? null,
+          });
+
+          await auditSmsSend('success', '', publicLeadRef, {
+            providerMessageId: providerMessageId || null,
+            from: usedFromNumber,
+            dbId: persistedDbId,
+          });
+
           return {
             httpStatus: 200,
             body: {
               success: true,
-              dbSynced,
+              dbSynced: true,
+              db_id: persistedDbId,
               provider_message_id: providerMessageId || null,
               messageId: providerMessageId || null,
               status: 'SENT',

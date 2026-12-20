@@ -2171,6 +2171,17 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         failErr.errorCode = data.code;
         throw failErr;
       }
+      // Never report Sent for a message the server could not persist:
+      // it would exist only in this client's memory and history/lead
+      // state would never update in the database.
+      if (data.dbSynced === false) {
+        const persistErr: any = new Error(
+          'SMS was accepted by the provider but could not be saved to the database. Do not resend until history is checked.'
+        );
+        persistErr.httpStatus = 502;
+        persistErr.errorCode = 'SMS_DB_PERSIST_FAILED';
+        throw persistErr;
+      }
       providerMessageId = data.provider_message_id || '';
       serverContacted = data.contacted || null;
       isDuplicate = Boolean(data.duplicate);
@@ -2209,10 +2220,13 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     // Failures are not messages: record Fail SMS stage/activity only — never write a failed row to sms_messages
     const errReason = e?.message || 'SMS send failed';
     const isGuardRejection =
-      e?.httpStatus === 409 &&
-      (e?.errorCode === 'ALREADY_CONTACTED' ||
-        e?.errorCode === 'RECENT_SEND_BLOCKED' ||
-        e?.errorCode === 'OPTED_OUT');
+      (e?.httpStatus === 409 &&
+        (e?.errorCode === 'ALREADY_CONTACTED' ||
+          e?.errorCode === 'RECENT_SEND_BLOCKED' ||
+          e?.errorCode === 'OPTED_OUT')) ||
+      // Provider accepted the message; only DB persistence failed.
+      // Marking the lead Fail SMS would misstate what happened.
+      e?.errorCode === 'SMS_DB_PERSIST_FAILED';
 
     if (!isUnlinked && !isGuardRejection) {
       await markLeadFailSmsAfterAttempt(

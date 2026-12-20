@@ -5228,9 +5228,13 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
     if (isDbConfigured && db) {
       const dbLeadId =
         resolvedLeadDbId !== null && Number.isFinite(resolvedLeadDbId) ? resolvedLeadDbId : null;
-      const txResult = await db.transaction(async (tx: any) => {
-        const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
-        const insertRes: any = await tx.execute(sql`
+      const runInsertTx = (withConflictClause: boolean) =>
+        db.transaction(async (tx: any) => {
+          const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
+          const conflictClause = withConflictClause
+            ? sql`ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING`
+            : sql``;
+          const insertRes: any = await tx.execute(sql`
           INSERT INTO sms_messages (
             organization_id, lead_id, phone, message, media_urls, direction, status, error_code, provider, external_message_id, sent_at, delivered_at, created_at
           )
@@ -5249,25 +5253,45 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
             ${smsMsg.deliveredAt},
             ${smsMsg.createdAt}
           )
-          ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
+          ${conflictClause}
           RETURNING *
         `);
-        const insertedRow = insertRes?.rows?.[0];
-        if (insertedRow) {
-          return { inserted: true, row: insertedRow };
-        }
-        if (smsMsg.externalMessageId) {
-          const existingRows = await tx
-            .select()
-            .from(schema.smsMessages)
-            .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
-            .limit(1);
-          if (existingRows[0]) {
-            return { inserted: false, row: existingRows[0] };
+          const insertedRow = insertRes?.rows?.[0];
+          if (insertedRow) {
+            return { inserted: true, row: insertedRow };
           }
-        }
-        throw new Error('Failed to persist SMS to database');
-      });
+          if (smsMsg.externalMessageId) {
+            const existingRows = await tx
+              .select()
+              .from(schema.smsMessages)
+              .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
+              .limit(1);
+            if (existingRows[0]) {
+              return { inserted: false, row: existingRows[0] };
+            }
+          }
+          throw new Error('Failed to persist SMS to database');
+        });
+      let txResult: { inserted: boolean; row: any };
+      try {
+        txResult = await runInsertTx(true);
+      } catch (err: any) {
+        // 42P10: no unique index matching the ON CONFLICT specification
+        // (partial index missing/replaced in this database). The insert
+        // must not be lost over an idempotency-index shape difference:
+        // retry as a plain insert; the pre-insert external-id check
+        // above already guards duplicates in the common path.
+        const isConflictSpecError =
+          err?.code === '42P10' ||
+          /no unique or exclusion constraint matching the ON CONFLICT/i.test(
+            String(err?.message || '')
+          );
+        if (!isConflictSpecError) throw err;
+        console.warn(
+          'addDbLeadSms: partial unique index missing (42P10), retrying plain insert'
+        );
+        txResult = await runInsertTx(false);
+      }
 
       if (!txResult.inserted) {
         wasConflictExisting = true;
