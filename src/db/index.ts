@@ -154,13 +154,24 @@ export function wrapRlsClient(client: any): any {
           const store = getRlsContextStore();
           const result = await target.query(...args);
           if (/^begin\b/.test(text) && store) {
+            store.clientStack = store.clientStack || [];
+            if (!store.clientStack.includes(wrapped)) {
+              store.clientStack.push(wrapped);
+            }
             store.client = wrapped;
             await target.query(
               `SELECT set_config('app.current_organization_id', $1, true)`,
               [organizationContextSetting(store.context)]
             );
-          } else if (/^(commit|rollback)\b/.test(text)) {
-            if (store && store.client === wrapped) store.client = undefined;
+          } else if (/^(commit|rollback)\b/.test(text) && store) {
+            // Restore the outer transaction client (if any) instead of
+            // clearing: pooled queries after a nested COMMIT must rejoin
+            // the outer transaction, not commit independently of it.
+            store.clientStack = (store.clientStack || []).filter(
+              (c) => c !== wrapped
+            );
+            store.client =
+              store.clientStack[store.clientStack.length - 1] ?? undefined;
           }
           return result;
         };
@@ -190,13 +201,9 @@ export async function queryWithRlsContext(
   // set_config, sees uncommitted writes, no second checkout).
   if (store.client) return store.client.query(...args);
 
-  const client = await deps.connectRaw();
+  const client = wrapRlsClient(await deps.connectRaw());
   try {
-    await client.query('BEGIN');
-    await client.query(
-      `SELECT set_config('app.current_organization_id', $1, true)`,
-      [organizationContextSetting(store.context)]
-    );
+    await client.query('BEGIN'); // wrapper applies set_config
     const result = await client.query(...args);
     await client.query('COMMIT');
     return result;

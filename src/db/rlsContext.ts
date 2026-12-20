@@ -26,6 +26,14 @@ export interface RlsContextStore {
   context: OrganizationContext;
   /** Wrapped pg client while an explicit transaction is open. */
   client?: any;
+  /**
+   * Stack of open transaction clients, outermost first. A nested
+   * transaction (e.g. the sms_messages insert inside the recipient-lock
+   * transaction) must restore the outer client on COMMIT/ROLLBACK —
+   * clearing it made later pooled queries commit independently of the
+   * outer transaction they belonged to.
+   */
+  clientStack?: any[];
 }
 
 const storage = new AsyncLocalStorage<RlsContextStore>();
