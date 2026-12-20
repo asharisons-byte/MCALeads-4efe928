@@ -110,6 +110,8 @@ import {
 } from '../server/usageMetering.js';
 
 import { smsDatabaseRouter } from './smsDatabaseRoutes.js';
+import { keepOnlyDbLeads } from '../db/keepOnlyLeadsRepository.js';
+import { KeepOnlyLeadsError } from '../server/keepOnlyLeads.js';
 
 const router = express.Router();
 
@@ -572,13 +574,11 @@ router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, r
       mergedCount: result.mergedCount,
       duplicatesCount: result.duplicatesCount,
       skippedConfirmedCount: result.skippedConfirmedCount,
-      skippedOptOutsCount: result.skippedOptOutsCount || 0,
       possibleDuplicatesCount: result.possibleDuplicatesCount,
       failedCount: result.failedCount || 0,
       leads: result.leads || [],
       mergedLeads: result.mergedLeads || [],
       skippedDuplicates: result.skippedDuplicates || [],
-      skippedOptOuts: result.skippedOptOuts || [],
       possibleDuplicates: result.possibleDuplicates || [],
       failures: result.failures || [],
     });
@@ -640,16 +640,6 @@ router.post('/leads', requireActiveUser, async (req: AuthRequest, res: Response)
       allowPossibleDuplicate,
       organizationId: dbUser.organizationId,
     });
-
-    if (lead?._suppressed) {
-      return res.status(409).json({
-        success: false,
-        suppressed: true,
-        code: 'OPTED_OUT',
-        source: lead.source,
-        error: 'This phone number is suppressed in sms_opt_outs and cannot be added as a lead.',
-      });
-    }
 
     if (lead?._duplicate) {
       return res.status(409).json({
@@ -913,6 +903,43 @@ router.put('/leads/:id', requireActiveUser, async (req: AuthRequest, res: Respon
     }
     console.error('PUT /leads/:id error:', err);
     return res.status(500).json({ error: 'Failed to update lead' });
+  }
+});
+
+// 8a0. Leads: Keep only listed leads (soft-archive all other active
+// leads in the caller's organisation). Dry-run preview first; execute
+// requires confirmText exactly `KEEP <n>`. Reversible soft-delete only.
+router.post('/leads/keep-only', requireActiveUser, requirePermission('leads.delete'), async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const { keepLeadIds, dryRun, confirmText } = req.body || {};
+    const result = await keepOnlyDbLeads({
+      organizationId: dbUser.organizationId,
+      keepLeadIds,
+      dryRun: dryRun === true,
+      confirmText,
+      audit: async (entry) => {
+        await recordAudit(getAuditStore(), {
+          organizationId: dbUser.organizationId,
+          ...auditActorFromRequest(req),
+          action: entry.action,
+          resourceType: entry.resourceType,
+          resourceId: entry.resourceId,
+          newData: entry.newData,
+        });
+      },
+    });
+    return res.json(result);
+  } catch (err: any) {
+    if (err instanceof KeepOnlyLeadsError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        error: err.message,
+        missingLeadIds: err.missingLeadIds,
+      });
+    }
+    console.error('POST /leads/keep-only error:', err);
+    return res.status(500).json({ success: false, error: 'Keep-only cleanup failed; nothing was archived.' });
   }
 });
 
