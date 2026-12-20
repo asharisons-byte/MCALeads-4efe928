@@ -23,12 +23,28 @@ export const CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'self'",
 ].join('; ');
 
+export const APP_CONTENT_SECURITY_POLICY = CONTENT_SECURITY_POLICY.replace(
+  "frame-ancestors 'self'",
+  "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com"
+);
+
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
+  const path = req.path || req.originalUrl || '';
+  const isApiOrWebhook =
+    path === '/api' ||
+    path.startsWith('/api/') ||
+    path === '/webhooks' ||
+    path.startsWith('/webhooks/');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (isApiOrWebhook) {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  }
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=()');
-  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  res.setHeader(
+    'Content-Security-Policy',
+    isApiOrWebhook ? CONTENT_SECURITY_POLICY : APP_CONTENT_SECURITY_POLICY
+  );
   res.removeHeader('X-Powered-By');
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
   if (proto === 'https' || process.env.NODE_ENV === 'production') {

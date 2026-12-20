@@ -3181,6 +3181,16 @@ app.post('/api/telephony/calls/start', requireActiveUser, async (req: AuthReques
     if (leadRef && !(await checkLeadAccessIfPersisted(dbUser, leadRef))) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
     }
+    const callOptOut = await isPhoneInSmsOptOuts(String(phoneNumber), dbUser.organizationId);
+    const persistedLeadForCall = leadRef ? await getDbLeadById(leadRef).catch(() => null) : null;
+    if (callOptOut.optedOut || persistedLeadForCall?.doNotContact) {
+      return res.status(409).json({
+        success: false,
+        code: 'OPTED_OUT',
+        error: 'Recipient has opted out and cannot be called.',
+        source: callOptOut.source || 'lead_do_not_contact',
+      });
+    }
 
     const session = await telephonyManager.startCall({
       leadId,
@@ -3301,6 +3311,16 @@ app.post('/api/telnyx/voice/calls', requireActiveUser, async (req: AuthRequest, 
     }
     if (leadId && !(await checkLeadAccessIfPersisted(dbUser, leadId))) {
       return res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+    }
+    const callOptOut = await isPhoneInSmsOptOuts(String(to), dbUser.organizationId);
+    const persistedLeadForCall = leadId ? await getDbLeadById(leadId).catch(() => null) : null;
+    if (callOptOut.optedOut || persistedLeadForCall?.doNotContact) {
+      return res.status(409).json({
+        success: false,
+        code: 'OPTED_OUT',
+        error: 'Recipient has opted out and cannot be called.',
+        source: callOptOut.source || 'lead_do_not_contact',
+      });
     }
 
     const session = await telephonyManager.startCall({

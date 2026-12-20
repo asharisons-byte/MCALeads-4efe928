@@ -23,8 +23,14 @@ export function checkInboundSmsAction(text: string): SmsInboundAction {
     'QUIT',
     'END',
     'REMOVE ME',
+    'PLEASE REMOVE',
+    'DELETE MY NUMBER',
+    'TAKE ME OFF',
     'DO NOT TEXT',
+    'DO NOT CONTACT',
     'STOP TEXTING',
+    'GO AWAY',
+    'NO THANKS AND STOP',
   ]);
 
   const resubscribeSet = new Set(['START', 'UNSTOP', 'YES']);

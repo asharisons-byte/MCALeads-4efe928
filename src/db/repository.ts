@@ -1639,6 +1639,19 @@ export async function createDbLead(
     options?.organizationId != null
       ? Number(options.organizationId)
       : 1;
+  const candidatePhone = prepared.phoneE164 || prepared.phone;
+  if (candidatePhone) {
+    const optOut = await isPhoneInSmsOptOuts(candidatePhone, targetOrgId);
+    if (optOut.optedOut) {
+      return {
+        _dbSource: 'suppressed' as const,
+        _suppressed: true,
+        optedOut: true,
+        source: optOut.source || 'sms_opt_outs',
+        phone: candidatePhone,
+      };
+    }
+  }
   const nextMemId =
     inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
 
@@ -3954,13 +3967,19 @@ export async function isPhoneInSmsOptOuts(
 
   if (isDbConfigured && db) {
     try {
-      if (phoneE164) {
+      if (phoneE164 || last10) {
+        const phoneMatch =
+          phoneE164 && last10 && last10.length === 10
+            ? sql`(${schema.smsOptOuts.phoneE164} = ${phoneE164} OR right(regexp_replace(coalesce(${schema.smsOptOuts.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`
+            : phoneE164
+            ? sql`${schema.smsOptOuts.phoneE164} = ${phoneE164}`
+            : sql`right(regexp_replace(coalesce(${schema.smsOptOuts.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10}`;
         const optRows = await db
           .select({ source: schema.smsOptOuts.source })
           .from(schema.smsOptOuts)
           .where(
             and(
-              eq(schema.smsOptOuts.phoneE164, phoneE164),
+              phoneMatch,
               organizationId != null
                 ? sql`(${schema.smsOptOuts.organizationId} IS NULL OR ${schema.smsOptOuts.organizationId} = ${Number(organizationId)})`
                 : sql`1=1`
@@ -5633,11 +5652,13 @@ export async function batchImportDbLeads(
   let skippedCount = 0;
   let mergedCount = 0;
   let skippedConfirmedCount = 0;
+  let skippedOptOutsCount = 0;
   let possibleDuplicatesCount = 0;
   const insertedIds: (number | string)[] = [];
   const insertedLeads: any[] = [];
   const mergedLeads: any[] = [];
   const skippedDuplicates: any[] = [];
+  const skippedOptOuts: any[] = [];
   const possibleDuplicates: any[] = [];
   const failedInserts: any[] = [];
 
@@ -5736,12 +5757,46 @@ export async function batchImportDbLeads(
           )
         );
 
+      const optedOutLast10Set = new Set<string>();
+      try {
+        const optOutRows: any = await tx.execute(sql`
+          SELECT right(regexp_replace(coalesce(phone_e164, ''), '[^0-9]', '', 'g'), 10) AS last10
+          FROM sms_opt_outs
+          WHERE organization_id IS NULL OR organization_id = ${targetOrgId}
+        `);
+        for (const r of optOutRows?.rows || []) {
+          if (r?.last10 && String(r.last10).length === 10) {
+            optedOutLast10Set.add(String(r.last10));
+          }
+        }
+      } catch (err: any) {
+        console.warn('[Batch Import] sms_opt_outs preload warning:', err?.message);
+      }
+      for (const rowOpt of inMemorySmsOptOuts) {
+        if (rowOpt.organizationId == null || Number(rowOpt.organizationId) === targetOrgId) {
+          const l10 = getPhoneLast10(rowOpt.phoneE164);
+          if (l10) optedOutLast10Set.add(l10);
+        }
+      }
+
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         const bizName = resolveBizName(row);
         if (!bizName) continue;
 
         const payload = buildRowPayload(row, bizName);
+        const rowLast10 = getPhoneLast10(payload.phone_e164 || payload.phone);
+        if (rowLast10 && optedOutLast10Set.has(rowLast10)) {
+          skippedCount++;
+          skippedOptOutsCount++;
+          skippedOptOuts.push({
+            rowIndex: idx,
+            businessName: bizName,
+            phone: payload.phone_e164 || payload.phone,
+            reason: 'Phone number is suppressed in sms_opt_outs',
+          });
+          continue;
+        }
         const dupSummary = findDuplicateMatches(payload, sessionActiveLeads);
 
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
@@ -5924,6 +5979,26 @@ export async function batchImportDbLeads(
         if (!bizName) continue;
 
         const payload = buildRowPayload(row, bizName);
+        const rowPhone = payload.phone_e164 || payload.phone;
+        const rowLast10 = getPhoneLast10(rowPhone);
+        const memOptedOut =
+          Boolean(rowLast10) &&
+          inMemorySmsOptOuts.some(
+            (opt) =>
+              getPhoneLast10(opt.phoneE164) === rowLast10 &&
+              (opt.organizationId == null || Number(opt.organizationId) === targetOrgId)
+          );
+        if (memOptedOut) {
+          skippedCount++;
+          skippedOptOutsCount++;
+          skippedOptOuts.push({
+            rowIndex: idx,
+            businessName: bizName,
+            phone: rowPhone,
+            reason: 'Phone number is suppressed in sms_opt_outs',
+          });
+          continue;
+        }
         const activeMemoryLeads = inMemoryLeads.filter(
           (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
         );
@@ -6099,11 +6174,13 @@ export async function batchImportDbLeads(
     mergedCount,
     duplicatesCount,
     skippedConfirmedCount,
+    skippedOptOutsCount,
     possibleDuplicatesCount,
     failedCount: failedInserts.length,
     leads: insertedLeads,
     mergedLeads,
     skippedDuplicates,
+    skippedOptOuts,
     possibleDuplicates,
     failures: failedInserts,
   };
@@ -6727,19 +6804,7 @@ export async function findLeadByEmail(email: string) {
 }
 
 function isInboundOptOutText(text: string): boolean {
-  const trimmed = String(text || '').trim().toUpperCase();
-  if (!trimmed) return false;
-  if (trimmed.includes('STOP TEXTING')) return true;
-  const keywords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT'];
-  return keywords.some(
-    (kw) =>
-      trimmed === kw ||
-      trimmed.startsWith(kw + ' ') ||
-      trimmed.startsWith(kw + '.') ||
-      trimmed.startsWith(kw + '!') ||
-      trimmed.endsWith(' ' + kw) ||
-      trimmed.includes(` ${kw} `)
-  );
+  return checkInboundSmsAction(text).isOptOut;
 }
 
 export async function recordDbInboundSmsFast(params: {

@@ -179,6 +179,16 @@ export class TelnyxVoiceProvider implements VoiceProvider {
     from?: string;
   }): Promise<{ success: boolean; messageId: string; status: string; error?: string }> {
     const fromNumber = params.from || this.defaultFromNumber;
+    const { isPhoneInSmsOptOuts } = await import('./src/db/repository.js');
+    const optOut = await isPhoneInSmsOptOuts(params.to);
+    if (optOut.optedOut) {
+      return {
+        success: false,
+        messageId: `suppressed_${Date.now()}`,
+        status: 'OPTED_OUT',
+        error: 'Recipient has opted out and cannot receive SMS.',
+      };
+    }
     if (this.apiKey) {
       try {
         const { sendTelnyxSms } = await import('./src/services/telnyxSmsSender.js');

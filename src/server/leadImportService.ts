@@ -504,6 +504,9 @@ export async function processLeadImportRun(
       const skippedByLocal = new Map<number, any>(
         (result.skippedDuplicates ?? []).map((m: any) => [m.rowIndex, m])
       );
+      const skippedOptOutByLocal = new Map<number, any>(
+        (result.skippedOptOuts ?? []).map((m: any) => [m.rowIndex, m])
+      );
       const possibleByLocal = new Map<number, any>(
         (result.possibleDuplicates ?? []).map((m: any) => [m.rowIndex, m])
       );
@@ -556,6 +559,12 @@ export async function processLeadImportRun(
             rowIndex, status: 'possible_duplicate', businessName,
             existingLeadId: m.serialNo ?? null, reason: m.reason ?? null,
             matchedFields: m.matchedFields ?? [],
+          });
+        } else if (skippedOptOutByLocal.has(localIdx)) {
+          const m = skippedOptOutByLocal.get(localIdx);
+          rowResults.push({
+            rowIndex, status: 'skipped_opt_out', businessName,
+            reason: m.reason ?? 'Phone number is suppressed in sms_opt_outs',
           });
         } else if (skippedByLocal.has(localIdx)) {
           const m = skippedByLocal.get(localIdx);

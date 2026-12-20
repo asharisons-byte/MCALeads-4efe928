@@ -572,11 +572,13 @@ router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, r
       mergedCount: result.mergedCount,
       duplicatesCount: result.duplicatesCount,
       skippedConfirmedCount: result.skippedConfirmedCount,
+      skippedOptOutsCount: result.skippedOptOutsCount || 0,
       possibleDuplicatesCount: result.possibleDuplicatesCount,
       failedCount: result.failedCount || 0,
       leads: result.leads || [],
       mergedLeads: result.mergedLeads || [],
       skippedDuplicates: result.skippedDuplicates || [],
+      skippedOptOuts: result.skippedOptOuts || [],
       possibleDuplicates: result.possibleDuplicates || [],
       failures: result.failures || [],
     });
@@ -638,6 +640,16 @@ router.post('/leads', requireActiveUser, async (req: AuthRequest, res: Response)
       allowPossibleDuplicate,
       organizationId: dbUser.organizationId,
     });
+
+    if (lead?._suppressed) {
+      return res.status(409).json({
+        success: false,
+        suppressed: true,
+        code: 'OPTED_OUT',
+        source: lead.source,
+        error: 'This phone number is suppressed in sms_opt_outs and cannot be added as a lead.',
+      });
+    }
 
     if (lead?._duplicate) {
       return res.status(409).json({

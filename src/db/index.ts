@@ -201,9 +201,13 @@ export async function queryWithRlsContext(
   // set_config, sees uncommitted writes, no second checkout).
   if (store.client) return store.client.query(...args);
 
-  const client = wrapRlsClient(await deps.connectRaw());
+  const client = await deps.connectRaw();
   try {
-    await client.query('BEGIN'); // wrapper applies set_config
+    await client.query('BEGIN');
+    await client.query(
+      `SELECT set_config('app.current_organization_id', $1, true)`,
+      [organizationContextSetting(store.context)]
+    );
     const result = await client.query(...args);
     await client.query('COMMIT');
     return result;

@@ -1,1 +1,32 @@
-{"background_color": "#0c0e15", "description": "Lead CRM, inbox, dialer and approvals for Marketing Charm Agency. Requires sign-in and a network connection; queued work is shown honestly as queued, never as sent.", "display": "standalone", "icons": [{"purpose": "any", "sizes": "any", "src": "/icons/icon.svg", "type": "image/svg+xml"}], "id": "/", "name": "MCA Lead Agency Suite", "orientation": "any", "scope": "/", "short_name": "MCA Leads", "start_url": "/", "theme_color": "#0c0e15"}
+{
+  "id": "/",
+  "name": "MCA Lead Agency Suite",
+  "short_name": "MCA Leads",
+  "description": "Lead CRM, inbox, dialer and approvals for Marketing Charm Agency. Requires sign-in and a network connection; queued work is shown honestly as queued, never as sent.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0c0e15",
+  "background_color": "#0c0e15",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
