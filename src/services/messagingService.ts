@@ -2219,7 +2219,16 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   } catch (e: any) {
     // Failures are not messages: record Fail SMS stage/activity only — never write a failed row to sms_messages
     const errReason = e?.message || 'SMS send failed';
+    // Limit/gate blocks (caps, quiet hours, consent) never reached the
+    // provider: do not mark the lead Fail SMS. Keep in sync with
+    // LIMIT_BLOCK_CODES in src/server/operatorTestAllowlist.ts.
+    const LIMIT_BLOCK_CODES = new Set([
+      'FREQUENCY_CAP_DAILY', 'FREQUENCY_CAP_WEEKLY', 'ATTEMPT_CAP',
+      'QUIET_HOURS', 'TIMEZONE_UNKNOWN', 'CONSENT_REQUIRED',
+      'CONSENT_REVOKED', 'CONSENT_EXPIRED',
+    ]);
     const isGuardRejection =
+      LIMIT_BLOCK_CODES.has(e?.errorCode) ||
       (e?.httpStatus === 409 &&
         (e?.errorCode === 'ALREADY_CONTACTED' ||
           e?.errorCode === 'RECENT_SEND_BLOCKED' ||
