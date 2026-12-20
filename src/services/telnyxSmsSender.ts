@@ -310,6 +310,18 @@ export async function sendTelnyxSms(params: SendTelnyxSmsParams): Promise<SendTe
         to: normalizedTo,
         text: sanitized.text,
         ...(messagingProfileId ? { messaging_profile_id: messagingProfileId } : {}),
+        // Per-message delivery-receipt webhook (Telnyx messages API
+        // webhook_url): without it receipts depend entirely on the
+        // messaging profile webhook, and a profile with no webhook
+        // leaves every message stuck at SENT with no delivery truth.
+        ...(() => {
+          const explicit = String(process.env.TELNYX_SMS_WEBHOOK_URL || '').trim();
+          const base = String(process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
+          const webhookUrl = explicit || (base ? `${base}/webhooks/telnyx/sms` : '');
+          return webhookUrl
+            ? { webhook_url: webhookUrl, use_profile_webhooks: true }
+            : {};
+        })(),
       }),
       signal: controller.signal,
     });

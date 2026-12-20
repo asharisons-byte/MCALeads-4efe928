@@ -127,6 +127,21 @@ export function validateAndNormalizePhone(phone?: string): PhoneValidationResult
       display: `(${area}) ${prefix}-${line}`,
       original,
     };
+  } else if (/^03\d{9}$/.test(digitsOnly)) {
+    // Pakistan local mobile 03xxxxxxxxx -> +923xxxxxxxxx
+    return {
+      valid: true,
+      e164: `+92${digitsOnly.slice(1)}`,
+      display: `+92${digitsOnly.slice(1)}`,
+      original,
+    };
+  } else if (/^0092\d{10}$/.test(digitsOnly)) {
+    return {
+      valid: true,
+      e164: `+${digitsOnly.slice(2)}`,
+      display: `+${digitsOnly.slice(2)}`,
+      original,
+    };
   } else if (original.startsWith('+') && digitsOnly.length >= 8 && digitsOnly.length <= 15) {
     // Valid international E.164 format
     return {

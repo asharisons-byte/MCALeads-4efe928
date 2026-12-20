@@ -403,6 +403,12 @@ app.get('/api/health', (req, res) => {
     database: dbDetails.configured,
     firebase: Boolean(getFirebaseProjectId()),
     telnyx: Boolean(process.env.TELNYX_API_KEY?.trim()),
+    // Inbound SMS/voice webhooks are rejected 503 without this key;
+    // surface it separately so "telnyx: true" cannot mask dead inbound.
+    telnyxWebhook: Boolean(
+      process.env.TELNYX_PUBLIC_KEY?.trim() ||
+        process.env.TELNYX_WEBHOOK_PUBLIC_KEY?.trim()
+    ),
     gemini: Boolean(
       process.env.GEMINI_API_KEY?.trim() ||
         process.env.GEMINI_API?.trim() ||
@@ -640,6 +646,7 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
 
       const { persistedSms, runFollowUp } = await recordDbInboundSmsFast({
         phone: senderPhone,
+        destinationPhone: destinationPhone || undefined,
         message: text,
         mediaUrls,
         externalMessageId: messageId,
@@ -1530,7 +1537,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           const compliance = checkComplianceGate({
             channel: 'sms',
             now: new Date(),
-            leadTimezone: timezoneForLead(targetLead || {}),
+            leadTimezone: timezoneForLead({ ...(targetLead || {}), phoneE164 }),
             ...counts,
             isAiGenerated: Boolean((req.body || {}).aiGenerated),
             aiDisclosureIncluded: Boolean((req.body || {}).aiDisclosureIncluded),
@@ -4331,7 +4338,7 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     });
     const compliance = checkComplianceGate({
       channel: 'voice', now: new Date(),
-      leadTimezone: timezoneForLead(leadForTz || {}), ...counts,
+      leadTimezone: timezoneForLead({ ...(leadForTz || {}), phoneE164 }), ...counts,
       isAiGenerated: true,
       aiDisclosureIncluded: body.aiDisclosureIncluded !== false,
       recordingPlanned: Boolean(body.recordingPlanned),

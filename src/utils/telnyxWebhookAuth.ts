@@ -183,6 +183,11 @@ export function requireTelnyxWebhookSignature(
   });
 
   if (!result.valid) {
+    // Inbound SMS/voice silently vanishing is undiagnosable without
+    // this: Telnyx retries then drops, user sees nothing in system.
+    console.warn(
+      `[Telnyx Webhook] rejected ${req.method} ${req.path} status=${result.statusCode || 401} reason=${result.reason}`
+    );
     res.status(result.statusCode || 401).json({
       error: result.statusCode === 503 ? 'Webhook verification not configured' : 'Unauthorized webhook signature',
       details: result.reason,
