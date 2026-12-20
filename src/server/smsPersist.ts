@@ -14,6 +14,40 @@
  * Anything else is a failure the caller must surface as an error —
  * never as Sent.
  */
+/**
+ * Insert an sms_messages row, tolerating a missing/replaced partial
+ * unique index (42P10) by retrying as a plain insert, and one
+ * transient failure by retrying once. Throws when no row lands —
+ * callers must never report success on a swallowed insert failure
+ * (inbound webhook returned 200 with an in-memory id, Telnyx never
+ * retried, and the message was invisible in the inbox).
+ */
+export async function insertSmsRowWithConflictFallback<T>(
+  runInsert: (withConflictClause: boolean) => Promise<T | null | undefined>
+): Promise<T> {
+  let lastError: Error = new Error('SMS insert returned no row');
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const row = await runInsert(true);
+      if (row) return row;
+      lastError = new Error('SMS insert returned no row');
+    } catch (err: any) {
+      const isConflictSpecError =
+        err?.code === '42P10' ||
+        /no unique or exclusion constraint matching the ON CONFLICT/i.test(
+          String(err?.message || '')
+        );
+      if (isConflictSpecError) {
+        const row = await runInsert(false);
+        if (row) return row;
+        throw new Error('SMS insert returned no row');
+      }
+      lastError = err instanceof Error ? err : new Error(String(err?.message || err));
+    }
+  }
+  throw lastError;
+}
+
 export interface PersistSentSmsResult<T> {
   ok: boolean;
   record: T | null;

@@ -53,6 +53,12 @@ import {
   MIGRATION_0015_SQL,
   MIGRATION_0015_TABLES,
 } from './migrations/sql0015.generated.js';
+import {
+  MIGRATION_0016_SHA256,
+  MIGRATION_0016_SOURCE_FILE,
+  MIGRATION_0016_SQL,
+  MIGRATION_0016_TABLES,
+} from './migrations/sql0016.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -107,6 +113,16 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0015_SHA256,
     tables: MIGRATION_0015_TABLES,
     sql: MIGRATION_0015_SQL,
+  },
+  // 0016: data repair only (no tables) — backfill inbound SMS
+  // whose sms_messages insert failed silently before the fix,
+  // from durable webhook_events payloads. Idempotent.
+  '0016': {
+    id: '0016',
+    sourceFile: MIGRATION_0016_SOURCE_FILE,
+    sha256: MIGRATION_0016_SHA256,
+    tables: MIGRATION_0016_TABLES,
+    sql: MIGRATION_0016_SQL,
   },
 };
 

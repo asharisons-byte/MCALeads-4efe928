@@ -7,6 +7,7 @@ import { TeamMemberPerformance } from '../types.js';
 import { AppRole, ROLE_DISPLAY_TITLES } from '../constants.js';
 import { normalizeAppRole, formatOwnerDisplay, getDefaultLeadOwner } from '../utils/roleUtils.js';
 import { checkInboundSmsAction } from '../utils/smsOptOut.js';
+import { insertSmsRowWithConflictFallback } from '../server/smsPersist.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
 import {
@@ -6854,9 +6855,16 @@ export async function recordDbInboundSmsFast(params: {
     let wasConflictExisting = false;
 
     if (isDbConfigured && db) {
-      try {
-        const txResult = await db.transaction(async (tx: any) => {
+      // Never swallow: a failed insert must throw so the webhook
+      // returns 500 and Telnyx retries. Previously the error was
+      // logged, the in-memory smsMsg (id 100001+) was returned as
+      // success, and the inbound message never reached the inbox.
+      const runInsertTx = (withConflictClause: boolean) =>
+        db.transaction(async (tx: any) => {
           const mediaJson = mediaUrlsValue ? JSON.stringify(mediaUrlsValue) : null;
+          const conflictClause = withConflictClause
+            ? sql`ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING`
+            : sql``;
           const insertRes: any = await tx.execute(sql`
             INSERT INTO sms_messages (
               organization_id, lead_id, phone, message, media_urls, direction, status, provider, external_message_id, sent_at, created_at
@@ -6874,7 +6882,7 @@ export async function recordDbInboundSmsFast(params: {
               ${now},
               ${now}
             )
-            ON CONFLICT (external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
+            ${conflictClause}
             RETURNING *
           `);
           const insertedRow = insertRes?.rows?.[0];
@@ -6891,26 +6899,21 @@ export async function recordDbInboundSmsFast(params: {
               return { inserted: false, row: existingRows[0] };
             }
           }
-          return { inserted: false, row: null };
+          return null;
         });
-
-        if (!txResult.inserted && txResult.row) {
-          wasConflictExisting = true;
-        }
-        if (txResult.row) {
-          persistedSms = {
-            ...txResult.row,
-            leadId: txResult.row.leadId ?? txResult.row.lead_id ?? leadId,
-            externalMessageId:
-              txResult.row.externalMessageId ?? txResult.row.external_message_id ?? smsMsg.externalMessageId,
-            sentAt: txResult.row.sentAt ?? txResult.row.sent_at ?? now,
-            createdAt: txResult.row.createdAt ?? txResult.row.created_at ?? now,
-            mediaUrls: txResult.row.mediaUrls ?? txResult.row.media_urls ?? mediaUrlsValue,
-          };
-        }
-      } catch (error: any) {
-        console.error('[Inbound SMS] DB insert failed:', error?.message);
+      const txResult = await insertSmsRowWithConflictFallback(runInsertTx);
+      if (!txResult.inserted && txResult.row) {
+        wasConflictExisting = true;
       }
+      persistedSms = {
+        ...txResult.row,
+        leadId: txResult.row.leadId ?? txResult.row.lead_id ?? leadId,
+        externalMessageId:
+          txResult.row.externalMessageId ?? txResult.row.external_message_id ?? smsMsg.externalMessageId,
+        sentAt: txResult.row.sentAt ?? txResult.row.sent_at ?? now,
+        createdAt: txResult.row.createdAt ?? txResult.row.created_at ?? now,
+        mediaUrls: txResult.row.mediaUrls ?? txResult.row.media_urls ?? mediaUrlsValue,
+      };
     }
 
     if (wasConflictExisting) {
