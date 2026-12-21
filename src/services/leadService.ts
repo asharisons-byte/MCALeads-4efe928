@@ -147,7 +147,7 @@ function writeLocalStorageArrayCapped(key: string, items: any[], maxItems: numbe
 let isDbSyncing = false;
 let lastDbSyncTime: string | null = null;
 let dbSyncStatus: 'connected' | 'syncing' | 'offline' = 'connected';
-let inFlightGetLeadsPromise: Promise<Lead[]> | null = null;
+const inFlightGetLeadsByKey = new Map<string, Promise<Lead[]>>();
 let lastLeadsFetchError: string | null = null;
 let lastLeadUpdateError: string | null = null;
 
@@ -232,13 +232,12 @@ export async function syncWithDatabase(): Promise<Lead[]> {
 }
 
 // Get all leads from Neon database (deduplicated across concurrent callers)
-export let lastLeadsMeta: { total: number; stageCounts: Record<string, number>; page: number; pageSize: number; totalPages: number } = { total: 0, stageCounts: {}, page: 1, pageSize: 100, totalPages: 1 };
+export let lastLeadsMeta: { total: number; totalAll: number; stageCounts: Record<string, number>; page: number; pageSize: number; totalPages: number } = { total: 0, totalAll: 0, stageCounts: {}, page: 1, pageSize: 100, totalPages: 1 };
 export async function getLeads(options: { page?: number; pageSize?: number; status?: string; search?: string } = {}): Promise<Lead[]> {
-  if (inFlightGetLeadsPromise) {
-    return await inFlightGetLeadsPromise;
-  }
-
-  inFlightGetLeadsPromise = (async () => {
+  const flightKey = JSON.stringify(options);
+  const existing = inFlightGetLeadsByKey.get(flightKey);
+  if (existing) return await existing;
+  const flight = (async () => {
     try {
       const token = await getAuthToken();
       const headers: Record<string, string> = {};
@@ -253,7 +252,7 @@ export async function getLeads(options: { page?: number; pageSize?: number; stat
           lastLeadsFetchError = null;
           dbSyncStatus = 'connected';
           lastDbSyncTime = new Date().toISOString();
-          lastLeadsMeta = { total: Number(data.total||0), stageCounts: data.stageCounts||{}, page: Number(data.page||1), pageSize: Number(data.pageSize||100), totalPages: Number(data.totalPages||1) };
+          lastLeadsMeta = { total: Number(data.total||0), totalAll: Number(data.totalAll ?? Object.values(data.stageCounts||{}).reduce((a:number,b:any)=>a+Number(b||0),0)), stageCounts: data.stageCounts||{}, page: Number(data.page||1), pageSize: Number(data.pageSize||100), totalPages: Number(data.totalPages||1) };
           return data.leads.map((l: any) => mapDbLeadToModel(l));
         }
         lastLeadsFetchError = 'Unexpected /api/leads response format';
@@ -272,11 +271,8 @@ export async function getLeads(options: { page?: number; pageSize?: number; stat
     return [];
   })();
 
-  try {
-    return await inFlightGetLeadsPromise;
-  } finally {
-    inFlightGetLeadsPromise = null;
-  }
+  inFlightGetLeadsByKey.set(flightKey, flight);
+  try { return await flight; } finally { inFlightGetLeadsByKey.delete(flightKey); }
 }
 
 // MCA-026: server-side paginated/filtered leads fetch.

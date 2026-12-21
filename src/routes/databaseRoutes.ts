@@ -326,6 +326,7 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
       leads,
       total,
       stageCounts,
+      totalAll: Object.values(stageCounts).reduce((a:number,b:any)=>a+Number(b||0),0),
       page: page ?? (pageSize ? Math.floor((effectiveOffset || 0) / pageSize) + 1 : 1),
       pageSize: pageSize ?? leads.length,
       totalPages: pageSize ? Math.max(1, Math.ceil(total / pageSize)) : 1,
