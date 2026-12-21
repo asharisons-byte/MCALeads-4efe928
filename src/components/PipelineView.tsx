@@ -1,9 +1,11 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Lead, PipelineStage } from '../types';
 import { Flame, GripVertical } from 'lucide-react';
+import { getLeadsPage } from '../services/leadService';
 
 interface PipelineViewProps {
   leads: Lead[];
+  stageCounts?: Record<string, number>;
   onSelectLead: (lead: Lead, listContext?: Lead[]) => void;
   onUpdateStage: (leadId: string, stage: PipelineStage) => void;
 }
@@ -19,6 +21,7 @@ const STAGES: PipelineStage[] = [
 
 export const PipelineView: React.FC<PipelineViewProps> = ({
   leads,
+  stageCounts,
   onSelectLead,
   onUpdateStage,
 }) => {
@@ -26,6 +29,22 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const [dragSourceStage, setDragSourceStage] = useState<PipelineStage | null>(null);
   const [dragOverStage, setDragOverStage] = useState<PipelineStage | null>(null);
   const [recentlyMovedLeadId, setRecentlyMovedLeadId] = useState<string | null>(null);
+  const [serverStageLeads, setServerStageLeads] = useState<Record<string, Lead[]>>({});
+  const [serverStageCounts, setServerStageCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const entries = await Promise.all(STAGES.map(async (stage) => {
+        try { const r = await getLeadsPage({ page: 1, pageSize: 100, status: stage }); return [stage, r] as const; }
+        catch { return [stage, null] as const; }
+      }));
+      if (cancelled) return;
+      const byStage: Record<string, Lead[]> = {}; let counts: Record<string, number> = {};
+      for (const [stage, r] of entries) { if (r) { byStage[stage] = r.leads; if (Object.keys(r.stageCounts||{}).length) counts = r.stageCounts; } }
+      setServerStageLeads(byStage); if (Object.keys(counts).length) setServerStageCounts(counts);
+    })();
+    return () => { cancelled = true; };
+  }, []);
   const settleTimerRef = useRef<number | null>(null);
   const dragFrameRef = useRef<number | null>(null);
 
@@ -114,7 +133,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       resetDragState();
 
       if (!leadId) return;
-      const leadRecord = leads.find((l) => l.lead_id === leadId);
+      const leadRecord = leads.find((l) => l.lead_id === leadId) || Object.values(serverStageLeads).flat().find((l) => l.lead_id === leadId);
       const effectiveSource = sourceStage || leadRecord?.pipeline_stage;
       if (effectiveSource === targetStage) return;
 
@@ -147,7 +166,8 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       {/* Kanban Columns Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-4 overflow-x-auto pb-4">
         {STAGES.map((stage) => {
-          const stageLeads = leads.filter((l) => l.pipeline_stage === stage);
+          const stageLeads = serverStageLeads[stage] ?? leads.filter((l) => l.pipeline_stage === stage);
+          const stageTotal = stageCounts?.[stage] ?? serverStageCounts[stage] ?? stageLeads.length;
           const stageMRR = stageLeads.reduce((acc, l) => acc + (l.estimated_retainer || 0), 0);
           const isDropTarget =
             Boolean(draggedLeadId) &&
@@ -179,7 +199,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-white truncate">{stage}</span>
                   <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold">
-                    {stageLeads.length}
+                    {stageTotal}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">

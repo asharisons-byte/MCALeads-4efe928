@@ -172,16 +172,17 @@ export function App() {
   const [targetSmsThread, setTargetSmsThread] = useState<{ lead: Lead; nonce: number } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [leadsTotal, setLeadsTotal] = useState(0);
+  const [leadsTotalAll, setLeadsTotalAll] = useState(0);
   const [leadStageCounts, setLeadStageCounts] = useState<Record<string, number>>({});
   const loadLeadsPage = async (page: number, stages: string[] = filters.stages, search: string = searchQuery) => {
     const fresh = await getLeads({ page, pageSize: 100, status: stages.length ? stages.join(',') : undefined, search: search.trim() || undefined });
-    setLeads(fresh); setLeadsTotal(lastLeadsMeta.total); setLeadStageCounts(lastLeadsMeta.stageCounts);
+    setLeads(fresh); setLeadsTotal(lastLeadsMeta.total); if (lastLeadsMeta.totalAll>0) setLeadsTotalAll(lastLeadsMeta.totalAll); setLeadStageCounts(lastLeadsMeta.stageCounts);
     return fresh;
   };
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
-  useEffect(() => { if (lastLeadsMeta.total > 0) { setLeadsTotal(lastLeadsMeta.total); setLeadStageCounts(lastLeadsMeta.stageCounts); } }, [leads]);
+  useEffect(() => { if (lastLeadsMeta.total > 0 || lastLeadsMeta.totalAll > 0) { setLeadsTotal(lastLeadsMeta.total); if (lastLeadsMeta.totalAll>0) setLeadsTotalAll(lastLeadsMeta.totalAll); setLeadStageCounts(lastLeadsMeta.stageCounts); } }, [leads]);
   const leadsRef = useRef<Lead[]>(leads);
   leadsRef.current = leads;
   const optimisticContactedRef = useRef<
@@ -1768,7 +1769,7 @@ export function App() {
           setCurrentTab(tab);
         }}
         onOpenImport={() => setImportModalOpen(true)}
-        leadsCount={leads.length}
+        leadsCount={leadsTotalAll || leadsTotal || leads.length}
         hotCount={sidebarCounts.hotCount}
         draftsCount={sidebarCounts.draftsCount}
         smsCount={smsCount}
@@ -2085,6 +2086,7 @@ export function App() {
           ) : currentTab === 'pipeline' ? (
             <PipelineView
               leads={leads}
+              stageCounts={leadStageCounts}
               onSelectLead={(lead, stageLeads) => handleOpenLeadDetail(lead, stageLeads)}
               onUpdateStage={(leadId, stage) => handleUpdateLead(leadId, { pipeline_stage: stage })}
             />

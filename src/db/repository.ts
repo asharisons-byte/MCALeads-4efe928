@@ -1144,6 +1144,10 @@ export const LEAD_LIST_COLUMNS = {
   firstConnectionAttempt: schema.leads.firstConnectionAttempt,
 };
 
+export function normalizeStageFilter(status?: string): string[] {
+  if (!status || status === 'All') return [];
+  return status.split(',').map((x) => normalizePipelineStageInput(x.trim()) || x.trim()).filter(Boolean);
+}
 export async function getDbLeads(params: {
   search?: string;
   status?: string;
@@ -1192,7 +1196,7 @@ export async function getDbLeads(params: {
       }
 
       if (params.status && params.status !== 'All') {
-        const stages = params.status.split(',').map((x) => x.trim()).filter(Boolean);
+        const stages = normalizeStageFilter(params.status);
         conditions.push(stages.length > 1 ? inArray(schema.leads.leadStatus, stages) : eq(schema.leads.leadStatus, stages[0]));
       }
 
@@ -1260,7 +1264,7 @@ export async function getDbLeads(params: {
   }
 
   if (params.status && params.status !== 'All') {
-    filtered = filtered.filter((l) => l.leadStatus === params.status);
+    const _stages = normalizeStageFilter(params.status); filtered = filtered.filter((l) => _stages.includes(String(l.leadStatus)));
   }
 
   if (params.niche && params.niche !== 'All') {
@@ -1339,7 +1343,7 @@ async function getDbLeadsCountUncached(params: {
         ilike(schema.leads.leadId, q), ilike(schema.leads.yelpUrl, q)
       ));
     }
-    if (params.status && params.status !== 'All') { const st=params.status.split(',').map((x)=>x.trim()).filter(Boolean); conditions.push(st.length>1?inArray(schema.leads.leadStatus,st):eq(schema.leads.leadStatus,st[0])); }
+    if (params.status && params.status !== 'All') { const st=normalizeStageFilter(params.status); conditions.push(st.length>1?inArray(schema.leads.leadStatus,st):eq(schema.leads.leadStatus,st[0])); }
     if (params.niche && params.niche !== 'All') conditions.push(ilike(schema.leads.niche, `%${params.niche}%`));
     if (params.city && params.city !== 'All') conditions.push(ilike(schema.leads.city, `%${params.city}%`));
     if (params.isHotTarget) conditions.push(eq(schema.leads.isHotTarget, true));

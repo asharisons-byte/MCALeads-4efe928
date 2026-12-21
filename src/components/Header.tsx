@@ -232,7 +232,8 @@ export const Header: React.FC<HeaderProps> = ({
     [onOpenSmsConversation]
   );
 
-  const allStages = useMemo(() => Array.from(new Set(leads.map(l => l.pipeline_stage || 'Unknown'))).sort(), [leads]);
+  const CANONICAL_STAGES = ['New Lead','Contacted','Audit Sent','Proposal Sent','Won','Retainer','Fail SMS','Archived'];
+  const allStages = useMemo(() => Array.from(new Set([...CANONICAL_STAGES, ...leads.map(l => l.pipeline_stage || 'Unknown')])), [leads]);
   const allLocations = useMemo(() => Array.from(new Set(leads.map(l => l.city || 'Unknown'))).sort(), [leads]);
 
   return (
