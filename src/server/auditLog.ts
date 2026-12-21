@@ -7,6 +7,7 @@
  * Audit writes must never break the primary action: failures are logged
  * to console and swallowed, except they are never silently faked.
  */
+import { formatSmsPersistErrorForLog } from './smsPersist.js';
 
 export type AuditOutcome = 'success' | 'denied' | 'failed' | 'error';
 
@@ -63,7 +64,7 @@ export async function recordAudit(store: AuditStore, entry: AuditEntry): Promise
   try {
     await store.record(entry);
   } catch (err: any) {
-    console.error('[audit] failed to record', entry.action, err?.message || err);
+    console.error('[audit] failed to record', entry.action, formatSmsPersistErrorForLog(err));
   }
 }
 

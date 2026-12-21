@@ -14,6 +14,7 @@ import { getAgencyConfig } from './agencyConfig.js';
 import { addActivity, getActivities, updateLead, getLeads, markLeadContacted } from './leadService.js';
 import { getCommunications, saveCommunication } from './communicationService.js';
 import { normalizeSmsMediaList } from '../utils/smsMedia.js';
+import { normalizeSmsTextForDedupe } from '../utils/smsTextNormalize.js';
 import { auth } from '../lib/firebase.js';
 import {
   SendSMSOptions,
@@ -695,7 +696,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
     const byDbId = new Map<number, number>();
     const byContentBucket = new Map<string, number>();
     const makeSyncBucket = (m: SMSMessage): string | null => {
-      const trimmed = String(m.content || '').trim();
+      const trimmed = normalizeSmsTextForDedupe(m.content);
       if (!trimmed) return null;
       const ts = new Date(m.received_at || m.sent_at || m.created_at).getTime();
       if (!Number.isFinite(ts) || ts <= 0) return null;
@@ -727,6 +728,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
           seenDbIds.add(mapped.db_id);
         }
         if (mapped.provider_message_id) {
+          if (seenPids.has(mapped.provider_message_id)) continue;
           seenPids.add(mapped.provider_message_id);
         }
         const bucket = makeSyncBucket(mapped);
@@ -1443,11 +1445,11 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
     if (typeof m.db_id === 'number') return `db:${m.db_id}`;
     if (m.provider_message_id) return `pid:${m.provider_message_id}`;
     const twoMinBucket = Math.floor(new Date(m.sent_at || m.received_at || m.created_at).getTime() / 120000);
-    return `txt:${m.direction}:${twoMinBucket}:${String(m.content || '').trim()}`;
+    return `txt:${m.direction}:${twoMinBucket}:${normalizeSmsTextForDedupe(m.content)}`;
   };
 
   const makeContentBucketKey = (m: SMSMessage): string | null => {
-    const trimmed = String(m.content || '').trim();
+    const trimmed = normalizeSmsTextForDedupe(m.content);
     if (!trimmed) return null;
     const ts = new Date(m.sent_at || m.received_at || m.created_at).getTime();
     if (!Number.isFinite(ts) || ts <= 0) return null;
@@ -1455,14 +1457,32 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
     return `${m.direction}:${twoMinBucket}:${trimmed}`;
   };
 
+  // Cross-index every identity alias: server row keyed db:, local row
+  // db:+pid:, legacy comm row pid:/sms_id only — without aliasing the
+  // comm copy never matched and one send displayed twice (21 Dec).
+  const aliasToPrimaryKey = new Map<string, string>();
+  const aliasesOf = (m: SMSMessage): string[] => [
+    ...(typeof m.db_id === 'number' ? [`db:${m.db_id}`] : []),
+    ...(m.provider_message_id ? [`pid:${m.provider_message_id}`] : []),
+    ...(m.sms_id ? [`id:${m.sms_id}`] : []),
+    ...((m.metadata as any)?.client_message_id
+      ? [`cid:${(m.metadata as any).client_message_id}`]
+      : []),
+  ];
   const addRecord = (m: SMSMessage) => {
     const primaryKey = makeDedupKey(m);
     const contentKey = makeContentBucketKey(m);
+    const aliasHit = aliasesOf(m)
+      .map((a) => aliasToPrimaryKey.get(a))
+      .find((k) => k && byKey.has(k));
     const matchedKey = byKey.has(primaryKey)
       ? primaryKey
+      : aliasHit
+      ? aliasHit
       : contentKey && contentKeyToPrimaryKey.has(contentKey)
       ? contentKeyToPrimaryKey.get(contentKey)!
       : primaryKey;
+    for (const a of aliasesOf(m)) aliasToPrimaryKey.set(a, matchedKey);
 
     const existing = byKey.get(matchedKey);
     if (!existing) {
@@ -1490,6 +1510,7 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
       is_read: typeof m.is_read === 'boolean' ? m.is_read : existing.is_read,
     };
     byKey.set(matchedKey, merged);
+    for (const a of aliasesOf(merged)) aliasToPrimaryKey.set(a, matchedKey);
     if (contentKey) contentKeyToPrimaryKey.set(contentKey, matchedKey);
   };
 
@@ -1596,7 +1617,14 @@ export async function getLeadSMSHistory(lead: Lead, forceSync = true): Promise<S
 
 export async function saveSMSMessage(msg: SMSMessage): Promise<SMSMessage> {
   const all = await getSMSMessages();
-  const idx = all.findIndex((m) => m.sms_id === msg.sms_id);
+  const idx = all.findIndex(
+    (m) =>
+      m.sms_id === msg.sms_id ||
+      (typeof msg.db_id === 'number' && m.db_id === msg.db_id) ||
+      (msg.provider_message_id && m.provider_message_id === msg.provider_message_id) ||
+      ((msg.metadata as any)?.client_message_id &&
+        (m.metadata as any)?.client_message_id === (msg.metadata as any).client_message_id)
+  );
   const updatedMsg: SMSMessage = {
     ...msg,
     updated_at: new Date().toISOString(),
@@ -1685,7 +1713,7 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
     const tsMs = new Date(tsIso).getTime();
     const bucket = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 120000) : 0;
     const dirKey = direction.toLowerCase();
-    const localKey = `${lead.lead_id}:${dirKey}:${bucket}:${msg}`;
+    const localKey = `${lead.lead_id}:${dirKey}:${bucket}:${normalizeSmsTextForDedupe(msg)}`;
     if (seenLocalKeys.has(localKey)) return;
     seenLocalKeys.add(localKey);
 
@@ -2210,6 +2238,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
   } | null = null;
   let serverMarkedFailSms = false;
   let resolvedServerLeadId = lead.lead_id;
+  let serverContent = '';
 
   try {
     const token = await getAuthToken();
@@ -2261,6 +2290,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         throw persistErr;
       }
       providerMessageId = data.provider_message_id || '';
+      if (data.content) serverContent = String(data.content);
       serverContacted = data.contacted || null;
       isDuplicate = Boolean(data.duplicate);
       if (typeof data.db_id === 'number') {
@@ -2342,7 +2372,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
     phone_e164: phoneVal.e164,
     raw_phone: phoneVal.original,
     direction: 'OUTBOUND',
-    content,
+    content: serverContent || content,
     status,
     provider_message_id: providerMessageId,
     sms_type: smsType,
@@ -2360,6 +2390,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
       provider: 'Telnyx Messaging Network',
       sender_name: 'Sophia (AI Sales Rep)',
       agency_name: agencyConfig.agency_name,
+      client_message_id: effectiveIdempotencyKey,
     },
   };
 
@@ -2411,6 +2442,7 @@ export async function sendOutboundSMS(options: SendSMSOptions): Promise<{
         phone_e164: phoneVal.e164,
         sms_type: smsType,
         provider_message_id: providerMessageId,
+        client_message_id: effectiveIdempotencyKey,
       },
     });
   } catch (e) {

@@ -30,6 +30,7 @@ import {
   isSmsFailureStatus,
 } from '../services/messagingService';
 import { lazyNamed } from '../utils/lazyRetry';
+import { normalizeSmsTextForDedupe } from '../utils/smsTextNormalize';
 const SMSComposerModal = lazyNamed(() => import('./SMSComposerModal'), 'SMSComposerModal');
 const SMSExportModal = lazyNamed(() => import('./SMSExportModal'), 'SMSExportModal');
 import { SMSConversationView } from './SMSConversationView';
@@ -431,14 +432,19 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     const seen = new Set<string>();
     const out: SMSMessage[] = [];
     for (const m of messages) {
-      const key =
-        typeof m.db_id === 'number'
-          ? `db:${m.db_id}`
-          : m.provider_message_id
-          ? `pid:${m.provider_message_id}`
-          : `id:${m.sms_id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const ts = new Date(m.sent_at || m.received_at || m.created_at).getTime();
+      const keys = [
+        ...(typeof m.db_id === 'number' ? [`db:${m.db_id}`] : []),
+        ...(m.provider_message_id ? [`pid:${m.provider_message_id}`] : []),
+        ...((m.metadata as any)?.client_message_id
+          ? [`cid:${(m.metadata as any).client_message_id}`]
+          : []),
+        ...(normalizeSmsTextForDedupe(m.content) && Number.isFinite(ts)
+          ? [`txt:${m.direction}:${normalizePhoneLast10(m.phone_e164 || m.phone_number || m.raw_phone)}:${Math.floor(ts / 120000)}:${normalizeSmsTextForDedupe(m.content)}`]
+          : [`id:${m.sms_id}`]),
+      ];
+      if (keys.some((k) => seen.has(k))) continue;
+      keys.forEach((k) => seen.add(k));
       out.push(m);
     }
     return out;

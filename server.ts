@@ -1838,6 +1838,8 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
               db_id: persistedDbId,
               provider_message_id: providerMessageId || null,
               messageId: providerMessageId || null,
+              content: sanitized.text,
+              client_message_id: cleanIdempotencyKey,
               status: 'SENT',
               delivered_status: 'SENT',
               sent_at: timestamp,
