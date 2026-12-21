@@ -111,7 +111,8 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
   onUseSuggestedReply,
 }) => {
   const [overview, setOverview] = useState<SophiaSmsAnalyzerOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false); // lazy: no fetch on SMS page load
   const [runningMode, setRunningMode] = useState<'new' | 'historical' | 'selected' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastRunReport, setLastRunReport] = useState<SophiaSmsAnalyzerRunReport | null>(null);
@@ -119,7 +120,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
   const [activeFilter, setActiveFilter] = useState<SophiaSmsAnalyzerFilter>('POTENTIAL_LEADS');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(true); // collapsed until user opens (low-usage)
   const [showLimit, setShowLimit] = useState(8);
 
   // Detail modal state
@@ -140,16 +141,13 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    loadSummary();
-    const onMessagesChanged = () => {
-      // Read-only summary sync when new SMS arrives or is sent (zero Gemini calls)
-      loadSummary();
-    };
+    if (!hasLoaded) return; // manual/lazy only
+    const onMessagesChanged = () => { loadSummary(); };
     window.addEventListener('sms-messages-updated', onMessagesChanged);
     return () => {
       window.removeEventListener('sms-messages-updated', onMessagesChanged);
     };
-  }, [loadSummary]);
+  }, [loadSummary, hasLoaded]);
 
   const leadMaps = useMemo(() => {
     const byPublicId = new Map<string, Lead>();
@@ -427,7 +425,7 @@ export const SophiaSmsAnalyzerPanel: React.FC<SophiaSmsAnalyzerPanelProps> = ({
             </h2>
             <button
               type="button"
-              onClick={() => setIsCollapsed((v) => !v)}
+              onClick={() => { const next = !isCollapsed; setIsCollapsed(next); if (!next && !hasLoaded) { setHasLoaded(true); setLoading(true); void loadSummary(); } }}
               className="ml-1 p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
               title={isCollapsed ? 'Expand analyzer panel' : 'Collapse analyzer panel'}
              aria-label={isCollapsed ? 'Expand analyzer panel' : 'Collapse analyzer panel'}>

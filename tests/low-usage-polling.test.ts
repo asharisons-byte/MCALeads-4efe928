@@ -14,9 +14,9 @@ import { SHARED_SMS_POLL_INTERVAL_MS, SMS_PAGE_SIZE } from '../src/services/mess
 const root = process.cwd();
 const read = (p: string) => fs.readFileSync(path.join(root, p), 'utf8');
 
-test('Hobby-safe polling: unread every 120s, SMS page 50, no messages fetch on unchanged poll', () => {
+test('Hobby-safe polling: unread every 120s, SMS page 100, no messages fetch on unchanged poll', () => {
   assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 120_000);
-  assert.equal(SMS_PAGE_SIZE, 50);
+  assert.equal(SMS_PAGE_SIZE, 100);
   const svc = read('src/services/messagingService.ts');
   assert.ok(!svc.includes('const syncLimit = 200'), 'sync must not fetch 200');
   assert.ok(!svc.includes("fetch('/api/sms/messages?limit=200'"), 'backfill check must not fetch 200');
@@ -24,8 +24,15 @@ test('Hobby-safe polling: unread every 120s, SMS page 50, no messages fetch on u
   assert.match(svc, /document\.hidden/);
   const view = read('src/components/SMSOutreachView.tsx');
   assert.match(view, /fetchSmsCounts/);
-  assert.match(view, /Load older messages/);
-  assert.match(view, /Showing \{uniqueMessages\.length\} of \{metrics\.total\}/);
+  assert.match(view, /Load older/);
+  assert.match(view, /Showing last \$\{uniqueMessages\.length\} of \$\{metrics\.total\} messages/);
+  assert.match(view, /searchSMSMessagesServer/);
+  assert.ok(!view.includes('    loadArchiveSummary();'), 'archive summary must be lazy');
+  const analyzer = read('src/components/SophiaSmsAnalyzerPanel.tsx');
+  assert.match(analyzer, /useState\(true\); \/\/ collapsed until user opens/);
+  assert.match(analyzer, /if \(!hasLoaded\) return/);
+  const routes = read('src/routes/smsDatabaseRoutes.ts');
+  assert.match(routes, /Math\.min\(parsedLimit, 100\)/);
 });
 
 test('getDbSmsCounts returns true totals beyond loaded page (in-memory parity)', async () => {

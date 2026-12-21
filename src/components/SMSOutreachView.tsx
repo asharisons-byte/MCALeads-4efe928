@@ -22,6 +22,8 @@ import {
   fetchNoReplySmsArchiveSummary,
   fetchSmsCounts,
   loadMoreSMSMessages,
+  searchSMSMessagesServer,
+  SMS_PAGE_SIZE,
   refreshSMSMessages,
   SmsCounts,
   runNoReplySmsArchive,
@@ -200,7 +202,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     window.addEventListener('mca-new-sms', onMcaNewSmsNoop);
     window.addEventListener('sms-messages-updated', onCacheUpdated);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
-    loadArchiveSummary();
+    // Low-usage: archive summary loads only on button click, not page load.
     void fetchSmsCounts().then((c) => { if (c && !cancelled) setServerCounts(c); });
     return () => {
       cancelled = true;
@@ -209,11 +211,30 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       window.removeEventListener('sms-messages-updated', onCacheUpdated);
       window.removeEventListener('sms-unread-changed', onUnreadChanged);
     };
-  }, [loadArchiveSummary]);
+  }, []);
   const [optOuts, setOptOuts] = useState(() => getOptOutRegistry());
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'ALL' | 'OUTBOUND' | 'INBOUND' | 'UNLINKED' | 'OPTED_OUT'>('ALL');
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [serverSearchResults, setServerSearchResults] = useState<SMSMessage[] | null>(null);
+  const [searchingServer, setSearchingServer] = useState(false);
+  const isServerFilterActive = searchQuery.trim().length > 0 || filterTab !== 'ALL' || unreadOnly;
+  useEffect(() => {
+    if (!isServerFilterActive) { setServerSearchResults(null); return; }
+    let cancelled = false;
+    setSearchingServer(true);
+    const timer = setTimeout(() => {
+      void searchSMSMessagesServer({
+        q: searchQuery,
+        direction: filterTab === 'INBOUND' ? 'inbound' : filterTab === 'OUTBOUND' ? 'outbound' : undefined,
+        unreadOnly,
+        unlinkedOnly: filterTab === 'UNLINKED',
+        optedOutOnly: filterTab === 'OPTED_OUT',
+      }).then((rows) => { if (!cancelled) setServerSearchResults(rows); })
+        .finally(() => { if (!cancelled) setSearchingServer(false); });
+    }, 350);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [searchQuery, filterTab, unreadOnly, isServerFilterActive]);
   const [activeThreadLead, setActiveThreadLead] = useState<Lead | null>(null);
   const [composerLead, setComposerLead] = useState<Lead | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
@@ -499,7 +520,8 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const digitsQuery = searchQuery.replace(/\D/g, '');
-    const filtered = uniqueMessages.filter((m) => {
+    const sourceMessages = serverSearchResults ?? uniqueMessages;
+    const filtered = sourceMessages.filter((m) => {
       const resolvedLead = resolveLeadForMessage(m);
       const isUnlinked = isUnlinkedSmsRecord(m, resolvedLead);
 
@@ -542,7 +564,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
       unreadSmsByLead,
       prioritizeUnread: filterTab === 'INBOUND' || filterTab === 'ALL' || filterTab === 'UNLINKED',
     });
-  }, [uniqueMessages, filterTab, unreadOnly, isMessageUnread, searchQuery, unreadSmsByLead, resolveLeadForMessage]);
+  }, [uniqueMessages, serverSearchResults, filterTab, unreadOnly, isMessageUnread, searchQuery, unreadSmsByLead, resolveLeadForMessage]);
 
   function handleOpenComposer(lead: Lead, prefill?: string, stepType?: SMSType) {
     setComposerLead(lead);
@@ -663,6 +685,12 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {!archiveSummary && (
+            <button type="button" onClick={() => void loadArchiveSummary()} disabled={loadingArchiveSummary}
+              className="min-h-[44px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold disabled:opacity-50">
+              {loadingArchiveSummary ? 'Loading…' : 'Load archive status'}
+            </button>
+          )}
           {canManageAutoArchive && archiveSummary && (
             <button
               type="button"
@@ -1185,9 +1213,13 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
           </div>
           <div className="flex items-center justify-between gap-3 pt-1">
             <span className="text-[11px] text-slate-400">
-              Showing {uniqueMessages.length} of {metrics.total} messages
+              {isServerFilterActive
+                ? `Showing ${filteredMessages.length} matching messages (server search, max ${SMS_PAGE_SIZE}) of ${metrics.total} total${searchingServer ? ' · searching…' : ''}`
+                : uniqueMessages.length <= SMS_PAGE_SIZE
+                  ? `Showing last ${uniqueMessages.length} of ${metrics.total} messages`
+                  : `Showing last ${SMS_PAGE_SIZE} + ${uniqueMessages.length - SMS_PAGE_SIZE} older loaded (${uniqueMessages.length} loaded) of ${metrics.total} messages`}
             </span>
-            {uniqueMessages.length < metrics.total && (
+            {!isServerFilterActive && uniqueMessages.length < metrics.total && (
               <button
                 type="button"
                 disabled={loadingMore}
@@ -1198,7 +1230,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                 }}
                 className="min-h-[44px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold disabled:opacity-50"
               >
-                {loadingMore ? 'Loading…' : 'Load older messages'}
+                {loadingMore ? 'Loading…' : `Load older ${SMS_PAGE_SIZE}`}
               </button>
             )}
           </div>

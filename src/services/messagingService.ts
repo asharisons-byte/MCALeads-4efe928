@@ -134,7 +134,7 @@ const optimisticReadLeadKeys = new Map<string, number>();
 let optimisticReadAllUntil = 0;
 
 export const SHARED_SMS_POLL_INTERVAL_MS = 120_000; // Hobby-safe: unread badge max every 120s
-export const SMS_PAGE_SIZE = 50;
+export const SMS_PAGE_SIZE = 100; // table shows last 100 only; totals from /api/sms/counts
 export const SMS_FOCUS_REFRESH_MIN_MS = 300_000;
 const CLIENT_MIN_SEND_INTERVAL_MS = 1000;
 
@@ -196,7 +196,7 @@ export async function runSharedSmsPoll(options?: {
 
       let messagesSynced = false;
       // Low-usage: a routine poll fetches ONLY the unread summary. The
-      // 50-message page is fetched only when unread actually changed or
+      // 100-message page is fetched only when unread actually changed or
       // the caller explicitly forced a message sync (manual Refresh).
       if (unreadChanged || (force && options?.syncMessages)) {
         await syncSMSMessagesFromServer(true);
@@ -1092,14 +1092,14 @@ export async function fetchSmsCounts(force = false): Promise<SmsCounts | null> {
   return smsCountsInFlight;
 }
 
-/** Manual Refresh: one forced 50-message sync + fresh counts. */
+/** Manual Refresh: one forced 100-message sync + fresh counts. */
 export async function refreshSMSMessages(): Promise<void> {
   smsCountsCache = null;
   await runSharedSmsPoll({ force: true, syncMessages: true });
   await fetchSmsCounts(true);
 }
 
-/** Load the next older 50 messages; returns how many were added. */
+/** Load the next older 100 messages (click only); returns how many were added. */
 export async function loadMoreSMSMessages(): Promise<number> {
   const token = await getAuthToken();
   if (!token || inMemorySmsMessages.length === 0) return 0;
@@ -1123,6 +1123,27 @@ export async function loadMoreSMSMessages(): Promise<number> {
     }
   }
   return fresh.length;
+}
+
+/** Server-side search/filter, capped at last 100 matches — never loads all SMS. */
+export async function searchSMSMessagesServer(params: {
+  q?: string; direction?: string; unreadOnly?: boolean; unlinkedOnly?: boolean; optedOutOnly?: boolean;
+}): Promise<SMSMessage[]> {
+  const token = await getAuthToken();
+  if (!token) return [];
+  const qs = new URLSearchParams({ limit: String(SMS_PAGE_SIZE) });
+  if (params.q?.trim()) qs.set('q', params.q.trim().slice(0, 120));
+  if (params.direction) qs.set('direction', params.direction);
+  if (params.unreadOnly) qs.set('unreadOnly', 'true');
+  if (params.unlinkedOnly) qs.set('unlinkedOnly', 'true');
+  if (params.optedOutOnly) qs.set('optedOutOnly', 'true');
+  const res = await fetch(`/api/sms/messages?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return [];
+  const parsed = await parseJsonResponseSafe<any>(res, 'SMS search');
+  const rows: any[] = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
+  return rows.slice(0, SMS_PAGE_SIZE).map((r) => applyOptimisticReadOverride(mapServerSmsRecord(r)));
 }
 
 export function getCachedSMSMessages(leadId?: string): SMSMessage[] {

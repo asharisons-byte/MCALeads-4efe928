@@ -462,14 +462,20 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
     const since = req.query.since ? String(req.query.since) : undefined;
     const before = req.query.before ? String(req.query.before) : undefined;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
-    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
-    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : 50;
+    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+    // Low-usage: table loads last 100 only; totals come from /sms/counts.
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 100;
     const messages = await getDbAllSmsMessages({
       user: dbUser,
       leadIdentifier: leadId,
       since,
       before,
       limit,
+      search: req.query.q ? String(req.query.q).slice(0, 120) : undefined,
+      direction: req.query.direction ? String(req.query.direction) : undefined,
+      unreadOnly: String(req.query.unreadOnly || '') === 'true',
+      unlinkedOnly: String(req.query.unlinkedOnly || '') === 'true',
+      optedOutOnly: String(req.query.optedOutOnly || '') === 'true',
     });
     return res.json({ messages });
   } catch (err: any) {
