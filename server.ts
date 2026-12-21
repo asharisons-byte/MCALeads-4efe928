@@ -135,7 +135,10 @@ import {
   USAGE_METRICS,
 } from './src/server/usageMetering.js';
 import { drainJobQueue, UnknownOutcomeError } from './src/server/jobQueue.js';
-import { persistSentSmsWithRetry } from './src/server/smsPersist.js';
+import {
+  formatSmsPersistErrorForLog,
+  persistSentSmsWithRetry,
+} from './src/server/smsPersist.js';
 
 dotenv.config({ override: true });
 
@@ -723,6 +726,7 @@ async function handleTelnyxSmsWebhookInner(req: express.Request, res: express.Re
           externalMessageId: messageId,
           providerStatus: providerStatus || (eventType === 'message.failed' ? 'delivery_failed' : ''),
           phone: recipientPhone,
+          message: typeof message.text === 'string' ? message.text : undefined,
           errorCode: errorCode || null,
           eventType,
         });
@@ -1755,21 +1759,24 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           const persistError = persistResult.ok ? null : persistResult.error;
           const persistedDbId = persistResult.ok ? persistResult.dbId : null;
           if (persistError) {
+            // Sanitized pg details only: Drizzle's wrapper message
+            // embeds query params (phone + message body).
+            const persistErrorLog = formatSmsPersistErrorForLog(persistError);
             console.error(
               '[SMS Send] Provider accepted SMS but DB persistence failed:',
-              persistError.message
+              persistErrorLog
             );
             await finalizeDbSmsSendAttempt(attemptId, {
               status: 'UNKNOWN',
               httpStatus: 502,
               errorCode: 'SMS_DB_PERSIST_FAILED',
-              errorMessage: `Provider accepted message ${providerMessageId || '(no id)'} but database persistence failed: ${persistError.message}`,
+              errorMessage: `Provider accepted message ${providerMessageId || '(no id)'} but database persistence failed: ${persistErrorLog}`,
               externalMessageId: providerMessageId || null,
               leadId: targetLead?.id ?? null,
             });
             await auditSmsSend(
               'failed',
-              `SMS_DB_PERSIST_FAILED: ${persistError.message}`,
+              `SMS_DB_PERSIST_FAILED: ${persistErrorLog}`,
               publicLeadRef,
               { providerMessageId: providerMessageId || null, from: usedFromNumber }
             );

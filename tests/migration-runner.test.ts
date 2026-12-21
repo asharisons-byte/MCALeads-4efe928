@@ -980,7 +980,7 @@ test('0012 via API: status 21 tables, wrong confirm denied, APPLY 0012 completes
     assert.equal(statusBody.confirmText, 'APPLY 0012');
     assert.deepEqual(
       statusBody.available.map((m: any) => m.id),
-      ['0012', '0013', '0014', '0015', '0016'],
+      ['0012', '0013', '0014', '0015', '0016', '0017'],
       'all migrations listed in apply order'
     );
 
@@ -1054,7 +1054,7 @@ test('0014 registry: 23 tables, bundled SQL identical to drizzle file, listed af
   assert.equal(migrationConfirmText('0014'), 'APPLY 0014');
   assert.deepEqual(
     listRegisteredMigrations().map((m) => m.id),
-    ['0012', '0013', '0014', '0015', '0016'],
+    ['0012', '0013', '0014', '0015', '0016', '0017'],
     'recommended apply order'
   );
 });
@@ -1234,7 +1234,7 @@ test('0014 via API: status 23 tables, wrong confirm denied, APPLY 0014 completes
     assert.equal(statusBody.confirmText, 'APPLY 0014');
     assert.deepEqual(
       statusBody.available.map((m: any) => m.id),
-      ['0012', '0013', '0014', '0015', '0016'],
+      ['0012', '0013', '0014', '0015', '0016', '0017'],
       'all migrations listed in apply order'
     );
 
