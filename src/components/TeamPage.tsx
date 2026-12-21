@@ -208,7 +208,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
     setLeadsLoading(true);
     try {
       const token = await getCurrentToken();
-      const res = await fetch('/api/leads?limit=2000', {
+      const res = await fetch('/api/leads?limit=500', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {

@@ -317,7 +317,7 @@ export const SophiaAICallModal: React.FC<SophiaAICallModalProps> = ({
       } catch (e) {
         // ignore transient polling errors
       }
-    }, 2000);
+    }, 4000); // active-call transcript poll
   };
 
   // Save completed call data to Neon via server callback endpoint

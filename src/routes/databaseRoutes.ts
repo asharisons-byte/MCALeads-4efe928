@@ -298,9 +298,11 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
 
     // MCA-026: server-side pagination/filtering with a true total.
     // page/pageSize are preferred; limit/offset remain supported.
-    const pageSizeRaw = Number(req.query.pageSize || limit || 0);
+    // Low-usage default: never dump every lead (was up to 25,000 rows).
+    const DEFAULT_LEADS_PAGE_SIZE = 500;
+    const pageSizeRaw = Number(req.query.pageSize || limit || DEFAULT_LEADS_PAGE_SIZE);
     const pageRaw = Number(req.query.page || 0);
-    const pageSize = pageSizeRaw > 0 ? Math.min(Math.floor(pageSizeRaw), 1000) : undefined;
+    const pageSize = pageSizeRaw > 0 ? Math.min(Math.floor(pageSizeRaw), 500) : DEFAULT_LEADS_PAGE_SIZE;
     const page = pageRaw > 0 ? Math.floor(pageRaw) : undefined;
     const effectiveOffset =
       offset !== undefined ? Number(offset) : page && pageSize ? (page - 1) * pageSize : undefined;

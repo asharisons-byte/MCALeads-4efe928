@@ -218,7 +218,7 @@ export async function syncWithDatabase(): Promise<Lead[]> {
     }
 
     // Fetch ALL leads from Neon database - single source of truth
-    const res = await bgApiCall('/api/leads');
+    const res = await bgApiCall('/api/leads?pageSize=500');
     if (res && Array.isArray(res.leads)) {
       const dbLeads = res.leads.map((l: any) => mapDbLeadToModel(l));
       return dbLeads;
@@ -242,7 +242,7 @@ export async function getLeads(): Promise<Lead[]> {
       const token = await getAuthToken();
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      const res = await fetch('/api/leads', { headers });
+      const res = await fetch('/api/leads?pageSize=500', { headers });
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.leads)) {

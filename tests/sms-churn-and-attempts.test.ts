@@ -160,7 +160,7 @@ test('HTTP endpoints: /api/events removed (404), single /api/* log line, cron se
     assert.equal(msgJson.messages[0].message, 'Second newer message');
     assert.equal('provider' in msgJson.messages[0], false, 'Unused provider column should be omitted');
 
-    // Verify default limit=200 caps >200 messages when ?limit= is omitted
+    // Verify default limit=50 caps messages when ?limit= is omitted (low-usage)
     for (let i = 0; i < 205; i += 1) {
       await addDbLeadSms(lead.leadId, {
         phone: '+15035554001',
@@ -174,7 +174,7 @@ test('HTTP endpoints: /api/events removed (404), single /api/* log line, cron se
     const defaultCapRes = await fetch(`${baseUrl}/api/sms/messages`, { headers: auth.authHeaders });
     assert.equal(defaultCapRes.status, 200);
     const defaultCapJson = await defaultCapRes.json();
-    assert.equal(defaultCapJson.messages.length, 200);
+    assert.equal(defaultCapJson.messages.length, 50);
   } finally {
     console.log = originalConsoleLog;
     if (prevCronSecret === undefined) delete process.env.CRON_SECRET;
@@ -440,8 +440,8 @@ test('/api/sms/webhook returns 200 immediately before slow follow-up completes',
   }
 });
 
-test('Shared SMS poller runs every 15s, skips when document.hidden, and refreshes on visibilitychange', async () => {
-  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 15_000);
+test('Shared SMS poller runs every 120s, skips when document.hidden, and refreshes on visibilitychange', async () => {
+  assert.equal(SHARED_SMS_POLL_INTERVAL_MS, 120_000);
   resetSharedSmsPollerForTest();
 
   const origDoc = (globalThis as any).document;

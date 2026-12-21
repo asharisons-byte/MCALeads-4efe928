@@ -389,7 +389,7 @@ export const DialerModal: React.FC<DialerModalProps> = ({
             setCallDuration(res.duration);
           }
         }
-      }, 1200);
+      }, 3000); // active-call only status poll
     } else {
       if (statusPollingRef.current) {
         clearInterval(statusPollingRef.current);

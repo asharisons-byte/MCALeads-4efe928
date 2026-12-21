@@ -132,7 +132,9 @@ const optimisticReadMsgIds = new Map<number, number>();
 const optimisticReadLeadKeys = new Map<string, number>();
 let optimisticReadAllUntil = 0;
 
-export const SHARED_SMS_POLL_INTERVAL_MS = 15_000;
+export const SHARED_SMS_POLL_INTERVAL_MS = 120_000; // Hobby-safe: unread badge max every 120s
+export const SMS_PAGE_SIZE = 50;
+export const SMS_FOCUS_REFRESH_MIN_MS = 300_000;
 const CLIENT_MIN_SEND_INTERVAL_MS = 1000;
 
 export interface SharedSmsPollSnapshot {
@@ -175,13 +177,10 @@ export async function runSharedSmsPoll(options?: {
     return await sharedPollInFlight;
   }
   const now = Date.now();
-  if (!force && lastSharedSnapshot && now - lastSharedPollAt < 5000) {
+  if (!force && lastSharedSnapshot && now - lastSharedPollAt < 60_000) {
     return lastSharedSnapshot;
   }
 
-  const wantsMessages =
-    Boolean(options?.syncMessages) ||
-    Array.from(sharedPollSubscribers).some((s) => s.syncMessages);
 
   sharedPollInFlight = (async () => {
     try {
@@ -195,7 +194,10 @@ export async function runSharedSmsPoll(options?: {
       lastSharedUnreadSig = nextSig;
 
       let messagesSynced = false;
-      if (wantsMessages || unreadChanged) {
+      // Low-usage: a routine poll fetches ONLY the unread summary. The
+      // 50-message page is fetched only when unread actually changed or
+      // the caller explicitly forced a message sync (manual Refresh).
+      if (unreadChanged || (force && options?.syncMessages)) {
         await syncSMSMessagesFromServer(true);
         messagesSynced = true;
       }
@@ -248,8 +250,9 @@ function startSharedSmsPoller(): void {
   }
   if (!sharedVisibilityHandler && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     sharedVisibilityHandler = () => {
-      if (!document.hidden) {
-        void runSharedSmsPoll({ force: true });
+      // Resume once on visible, throttled: tab-flipping must not spam.
+      if (!document.hidden && Date.now() - lastSharedPollAt >= 60_000) {
+        void runSharedSmsPoll({ force: false });
       }
     };
     document.addEventListener('visibilitychange', sharedVisibilityHandler);
@@ -286,7 +289,11 @@ export function subscribeSharedSmsPoller(
       } catch {}
     }
     if (typeof document === 'undefined' || !document.hidden) {
-      void runSharedSmsPoll({ force: Boolean(options?.syncMessages), syncMessages: options?.syncMessages });
+      const stale = Date.now() - lastSharedPollAt >= SHARED_SMS_POLL_INTERVAL_MS;
+      const needsFirstSync = Boolean(options?.syncMessages) && lastSmsSync === 0;
+      if (stale || needsFirstSync || !lastSharedSnapshot) {
+        void runSharedSmsPoll({ force: needsFirstSync, syncMessages: options?.syncMessages });
+      }
     }
   }
 
@@ -640,7 +647,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   }
 
   const now = Date.now();
-  if (!force && now - lastSmsSync < 2000) return;
+  if (!force && now - lastSmsSync < 60_000) return; // low-usage throttle
 
   const token = await getAuthToken();
   if (!token) return;
@@ -650,7 +657,7 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
   inFlightSmsSyncPromise = (async () => {
     try {
       const sinceParam = '';
-      const syncLimit = 200;
+      const syncLimit = SMS_PAGE_SIZE;
       let res = await fetch(`/api/sms/messages?limit=${syncLimit}${sinceParam}`, {
         cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` },
@@ -761,9 +768,13 @@ async function syncSMSMessagesFromServer(force = false): Promise<void> {
         }
       }
 
-      // Preserve only client-only unsynced messages (e.g., locally recorded failed attempts with no db_id)
+      // Preserve client-only unsynced messages plus older pages loaded via
+      // Load-more (db rows older than this 50-row page must not vanish).
+      const oldestPageTs = Math.min(...authoritative.map((m) => new Date(m.created_at).getTime() || Infinity));
       const unsyncedLocal = existing.filter((e) => {
-        if (typeof e.db_id === 'number') return false;
+        if (typeof e.db_id === 'number') {
+          return !seenDbIds.has(e.db_id) && (new Date(e.created_at).getTime() || 0) < oldestPageTs;
+        }
         if (e.provider_message_id && seenPids.has(e.provider_message_id)) return false;
         const b = makeSyncBucket(e);
         if (b && seenBuckets.has(b)) return false;
@@ -1043,6 +1054,73 @@ export async function fetchUnreadSMSMessages(): Promise<SMSMessage[]> {
   return (res.unreadMessages || []).filter(
     (m) => String(m.direction || '').toUpperCase() === 'INBOUND' && !m.read_at && !m.is_read
   );
+}
+
+export interface SmsCounts {
+  total: number; uniqueContractors: number; outbound: number; inbound: number;
+  unreadInbound: number; unlinked: number; optOutCount: number;
+}
+let smsCountsCache: { at: number; data: SmsCounts } | null = null;
+let smsCountsInFlight: Promise<SmsCounts | null> | null = null;
+
+/** True server totals (one aggregate query), client-cached 45s. */
+export async function fetchSmsCounts(force = false): Promise<SmsCounts | null> {
+  if (!force && smsCountsCache && Date.now() - smsCountsCache.at < 45_000) return smsCountsCache.data;
+  if (smsCountsInFlight) return smsCountsInFlight;
+  smsCountsInFlight = (async () => {
+    try {
+      const token = await getAuthToken();
+      if (!token) return smsCountsCache?.data ?? null;
+      const res = await fetch('/api/sms/counts', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) return smsCountsCache?.data ?? null;
+      const parsed = await parseJsonResponseSafe<any>(res, 'SMS counts');
+      const c = parsed.data?.counts;
+      if (!c) return smsCountsCache?.data ?? null;
+      const data: SmsCounts = {
+        total: Number(c.total || 0), uniqueContractors: Number(c.uniqueContractors || 0),
+        outbound: Number(c.outbound || 0), inbound: Number(c.inbound || 0),
+        unreadInbound: Number(c.unreadInbound || 0), unlinked: Number(c.unlinked || 0),
+        optOutCount: Number(c.optOutCount || 0),
+      };
+      smsCountsCache = { at: Date.now(), data };
+      return data;
+    } catch { return smsCountsCache?.data ?? null; }
+    finally { smsCountsInFlight = null; }
+  })();
+  return smsCountsInFlight;
+}
+
+/** Manual Refresh: one forced 50-message sync + fresh counts. */
+export async function refreshSMSMessages(): Promise<void> {
+  smsCountsCache = null;
+  await runSharedSmsPoll({ force: true, syncMessages: true });
+  await fetchSmsCounts(true);
+}
+
+/** Load the next older 50 messages; returns how many were added. */
+export async function loadMoreSMSMessages(): Promise<number> {
+  const token = await getAuthToken();
+  if (!token || inMemorySmsMessages.length === 0) return 0;
+  const oldest = [...inMemorySmsMessages].sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+  )[0];
+  const before = encodeURIComponent(oldest.created_at);
+  const res = await fetch(`/api/sms/messages?limit=${SMS_PAGE_SIZE}&before=${before}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return 0;
+  const parsed = await parseJsonResponseSafe<any>(res, 'SMS load more');
+  const rows: any[] = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
+  const seen = new Set(inMemorySmsMessages.map((m) => m.db_id).filter((v) => typeof v === 'number'));
+  const fresh = rows.map((r) => applyOptimisticReadOverride(mapServerSmsRecord(r)))
+    .filter((m) => typeof m.db_id !== 'number' || !seen.has(m.db_id));
+  if (fresh.length > 0) {
+    saveAllSMSMessages(sortSMSMessages([...inMemorySmsMessages, ...fresh]));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sms-messages-updated', { detail: { added: fresh.length } }));
+    }
+  }
+  return fresh.length;
 }
 
 export function getCachedSMSMessages(leadId?: string): SMSMessage[] {
@@ -1697,7 +1775,7 @@ export async function backfillLocalSmsToServer(leads: Lead[]): Promise<{
   const serverExtIds = new Set<string>();
   const serverBuckets = new Set<string>();
   try {
-    const res = await fetch('/api/sms/messages?limit=200', {
+    const res = await fetch(`/api/sms/messages?limit=${SMS_PAGE_SIZE}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.ok) {

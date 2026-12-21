@@ -3,7 +3,6 @@ import { Lead, SMSMessage } from '../types';
 import { SearchSuggestions } from './SearchSuggestions';
 import { ChevronDown, MessageSquare } from 'lucide-react';
 import {
-  fetchUnreadSMSMessages,
   getCachedSMSMessages,
   markSingleSMSMessageAsRead,
   sortSMSMessages,
@@ -122,16 +121,8 @@ export const Header: React.FC<HeaderProps> = ({
   useEffect(() => {
     let cancelled = false;
 
-    async function loadUnreadOnDemand() {
-      try {
-        const unread = await fetchUnreadSMSMessages();
-        if (!cancelled) {
-          setUnreadSms(filterUnreadInboundSms(unread));
-        }
-      } catch {
-        // Ignore transient fetch errors
-      }
-    }
+    // Low-usage: no separate unread fetch here; the single shared poller
+    // (120s) + cache events below drive this badge.
 
     const handleNewSmsNoop = () => {
       // Kept as a compatibility no-op event hook after SSE removal
@@ -187,8 +178,6 @@ export const Header: React.FC<HeaderProps> = ({
     const cachedInitial = getCachedSMSMessages();
     if (cachedInitial.length > 0) {
       setUnreadSms(filterUnreadInboundSms(cachedInitial));
-    } else if (showSmsDropdown) {
-      void loadUnreadOnDemand();
     }
 
     window.addEventListener('mca-new-sms', handleNewSmsNoop);
