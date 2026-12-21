@@ -71,6 +71,9 @@ import {
 } from './leadManagementService.js';
 import { evaluateSender, normalizeE164 } from './senderRegistry.js';
 import {
+  consentExemptionApplies, exemptionsFor, resolveActorCompliance,
+} from './userComplianceOverrides.js';
+import {
   checkUsageCap,
   countSmsSegments,
   USAGE_METRICS,
@@ -622,6 +625,8 @@ async function evaluateAudience(
     throw new CampaignError(capDecision.code, 402, capDecision.reason);
   }
   let remainingCap = capDecision.remaining; // null = unlimited
+  const userCompliance = campaign.channel === 'sms'
+    ? await resolveActorCompliance(organizationId, actor.userId) : null;
 
   const evaluated: EvaluatedRecipient[] = [];
   for (const lead of leads) {
@@ -671,7 +676,8 @@ async function evaluateAudience(
         channel: 'sms',
         lead: raw,
       });
-      if (!consent.allowed) {
+      if (!consent.allowed && !(userCompliance &&
+          consentExemptionApplies(userCompliance.enforced, 'sms', consent.code))) {
         block(consent.code || 'CONSENT_REQUIRED', consent.reason || 'No SMS consent');
         continue;
       }
@@ -684,6 +690,7 @@ async function evaluateAudience(
           now: sendAt,
           leadTimezone: timezoneForLead(raw),
           ...counts,
+          exemptions: userCompliance ? exemptionsFor(userCompliance.enforced, 'sms') : undefined,
         });
         if (!compliance.allowed) {
           if (compliance.code === 'QUIET_HOURS') {

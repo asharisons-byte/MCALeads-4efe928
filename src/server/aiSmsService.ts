@@ -665,6 +665,7 @@ export async function decideAiSmsDraft(
     organizationId, lead, channel: 'sms',
     now: opts.now, env: opts.env,
     isAiGenerated: true, aiDisclosureIncluded: disclosureIncluded,
+  actorUserId: actor.userId,
   });
   if (!gate.allowed) {
     await updateAiSmsDraft(organizationId, draftId, {

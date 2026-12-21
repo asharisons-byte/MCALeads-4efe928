@@ -65,6 +65,12 @@ import {
   MIGRATION_0017_SQL,
   MIGRATION_0017_TABLES,
 } from './migrations/sql0017.generated.js';
+import {
+  MIGRATION_0018_SHA256,
+  MIGRATION_0018_SOURCE_FILE,
+  MIGRATION_0018_SQL,
+  MIGRATION_0018_TABLES,
+} from './migrations/sql0018.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -140,6 +146,15 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0017_SHA256,
     tables: MIGRATION_0017_TABLES,
     sql: MIGRATION_0017_SQL,
+  },
+  // 0018: per-team-user compliance controls (director Give/Remove
+  // toggles). No row = all enforced; hard blocks never bypass.
+  '0018': {
+    id: '0018',
+    sourceFile: MIGRATION_0018_SOURCE_FILE,
+    sha256: MIGRATION_0018_SHA256,
+    tables: MIGRATION_0018_TABLES,
+    sql: MIGRATION_0018_SQL,
   },
 };
 

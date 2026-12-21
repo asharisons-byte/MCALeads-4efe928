@@ -766,7 +766,7 @@ async function executeExternalAction(params: {
   if (action.type === 'send_sms') {
     const content = renderTemplate(String(action.config.template || ''), lead);
     const gate = await checkSmsVoiceGates({
-      organizationId, lead, channel: 'sms', now: params.now, env: params.env,
+      organizationId, lead, channel: 'sms', now: params.now, env: params.env, actorUserId: actor.userId,
     });
     if (!gate.allowed) throw callingForbidden(gate.reason, gate.code);
     const queued = await queueGatedSms({
@@ -791,7 +791,7 @@ async function executeExternalAction(params: {
   }
   if (action.type === 'place_ai_call') {
     const gate = await checkSmsVoiceGates({
-      organizationId, lead, channel: 'voice', now: params.now, env: params.env,
+      organizationId, lead, channel: 'voice', now: params.now, env: params.env, actorUserId: actor.userId,
     });
     if (!gate.allowed) throw callingForbidden(gate.reason, gate.code);
     const queued = await queueGatedAiCall({
