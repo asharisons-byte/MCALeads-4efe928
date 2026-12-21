@@ -8909,6 +8909,11 @@ export async function getDbAllSmsMessages(options?: {
   since?: string;
   before?: string;
   limit?: number;
+  search?: string;
+  direction?: string;
+  unreadOnly?: boolean;
+  unlinkedOnly?: boolean;
+  optedOutOnly?: boolean;
 }) {
   const trackingStartedAt = await ensureSmsReadStatesInitialized();
   const sinceDate = options?.since ? new Date(options.since) : null;
@@ -8921,7 +8926,7 @@ export async function getDbAllSmsMessages(options?: {
   if (user && (userOrgId === undefined || !Number.isInteger(userOrgId) || userOrgId <= 0)) {
     return [];
   }
-  const limit = Math.min(Math.max(Number(options?.limit || 200), 1), 2000);
+  const limit = Math.min(Math.max(Number(options?.limit || 100), 1), 100); // last-100 window only
 
   let targetLead: any = null;
   let targetUnlinkedLast10: string | null = null;
@@ -8949,6 +8954,27 @@ export async function getDbAllSmsMessages(options?: {
       }
       if (validBefore) {
         conditions.push(sql`${schema.smsMessages.createdAt} < ${validBefore}`);
+      }
+      const dirFilter = String(options?.direction || '').trim().toLowerCase();
+      if (dirFilter === 'inbound' || dirFilter === 'outbound') {
+        conditions.push(sql`LOWER(COALESCE(${schema.smsMessages.direction}, '')) = ${dirFilter}`);
+        if (dirFilter === 'outbound') {
+          conditions.push(sql`UPPER(COALESCE(${schema.smsMessages.status}, '')) NOT IN ('FAILED', 'SENDING_FAILED', 'OPTED_OUT')`);
+        }
+      }
+      if (options?.unlinkedOnly) conditions.push(sql`${schema.smsMessages.leadId} IS NULL`);
+      if (options?.optedOutOnly) {
+        conditions.push(sql`(UPPER(COALESCE(${schema.smsMessages.status}, '')) = 'OPTED_OUT' OR LOWER(COALESCE(${schema.smsMessages.message}, '')) LIKE '%stop%')`);
+      }
+      if (options?.unreadOnly && user) {
+        conditions.push(sql`LOWER(COALESCE(${schema.smsMessages.direction}, '')) = 'inbound'`);
+        conditions.push(sql`COALESCE(${schema.smsReadStates.isRead}, false) = false`);
+      }
+      const q = String(options?.search || '').trim().toLowerCase().slice(0, 120);
+      if (q) {
+        const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+        const digits = q.replace(/\D/g, '');
+        conditions.push(sql`(LOWER(COALESCE(${schema.smsMessages.message}, '')) LIKE ${like} OR LOWER(COALESCE(${schema.leads.businessName}, '')) LIKE ${like} OR LOWER(COALESCE(${schema.smsMessages.phone}, '')) LIKE ${like}${digits.length >= 3 ? sql` OR regexp_replace(COALESCE(${schema.smsMessages.phone}, ''), '[^0-9]', '', 'g') LIKE ${'%' + digits + '%'}` : sql``})`);
       }
       if (restricted && user) {
         conditions.push(sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL`);
@@ -9170,8 +9196,28 @@ sql`(${schema.smsMessages.organizationId} = ${userOrgId} OR (${userOrgId} = 1 AN
     }
   }
 
-  out.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  return out.slice(0, limit);
+  const qMem = String(options?.search || '').trim().toLowerCase();
+  const dirMem = String(options?.direction || '').trim().toLowerCase();
+  const filteredOut = out.filter((m: any) => {
+    const dir = String(m.direction || '').toLowerCase();
+    if ((dirMem === 'inbound' || dirMem === 'outbound') && dir !== dirMem) return false;
+    if (dirMem === 'outbound' && ['FAILED', 'SENDING_FAILED', 'OPTED_OUT'].includes(String(m.status || '').toUpperCase())) return false;
+    if (options?.unlinkedOnly && !m.isUnlinked) return false;
+    if (options?.optedOutOnly && !(String(m.status || '').toUpperCase() === 'OPTED_OUT' || /stop/i.test(String(m.message || '')))) return false;
+    if (options?.unreadOnly && !(dir === 'inbound' && !m.isRead)) return false;
+    if (qMem) {
+      const digits = qMem.replace(/\D/g, '');
+      const phoneDigits = String(m.phone || '').replace(/\D/g, '');
+      const hit = String(m.message || '').toLowerCase().includes(qMem)
+        || String(m.businessName || '').toLowerCase().includes(qMem)
+        || String(m.phone || '').toLowerCase().includes(qMem)
+        || (digits.length >= 3 && phoneDigits.includes(digits));
+      if (!hit) return false;
+    }
+    return true;
+  });
+  filteredOut.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return filteredOut.slice(0, limit);
 }
 
 export async function getDbLeadSmsHistory(options: {
