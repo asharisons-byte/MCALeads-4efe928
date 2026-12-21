@@ -103,6 +103,8 @@ interface LeadsTableProps {
   onImportComplete?: (leads: Lead[], source: string, count: number) => void;
   onRefreshData?: () => Promise<void> | void;
   currentPage?: number;
+  serverTotal?: number;
+  stageCounts?: Record<string, number>;
   onPageChange?: (page: number) => void;
   globalSearchQuery?: string;
   globalFilters?: { stages: string[]; locations: string[] };
@@ -139,6 +141,8 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   onImportComplete,
   onRefreshData,
   currentPage: propCurrentPage,
+  serverTotal,
+  stageCounts,
   onPageChange,
   globalSearchQuery,
   globalFilters,
@@ -323,8 +327,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
     () => getPaginatedPageLeads(sortedLeads, currentPage, pageSize, { clampPage: true }),
     [sortedLeads, currentPage, pageSize]
   );
-  const totalPages = pageResult.totalPages;
-  const paginatedLeads = pageResult.pageLeads;
+  const usingServerTotal = typeof serverTotal === 'number' && serverTotal > sortedLeads.length;
+  const displayTotal = usingServerTotal ? serverTotal! : sortedLeads.length;
+  const totalPages = usingServerTotal ? Math.max(1, Math.ceil(displayTotal / pageSize)) : pageResult.totalPages;
+  const paginatedLeads = usingServerTotal ? sortedLeads.slice(0, pageSize) : pageResult.pageLeads;
 
   const pageContext = useMemo<LeadPageQueryContext>(
     () => ({
@@ -352,7 +358,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
 
   // Clamp page if out of bounds without clearing selections from other pages
   useEffect(() => {
-    if (leads.length > 0 && currentPage > totalPages) {
+    if (!usingServerTotal && leads.length > 0 && currentPage > totalPages) {
       setCurrentPage(totalPages);
     }
   }, [leads.length, totalPages, currentPage]);
@@ -610,9 +616,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           Showing{' '}
           <span className="font-semibold text-white font-mono">
             {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
-            {Math.min(currentPage * pageSize, sortedLeads.length)}
+            {Math.min(currentPage * pageSize, displayTotal)}
           </span>{' '}
-          of <span className="font-semibold text-white font-mono">{sortedLeads.length}</span> leads
+          of <span className="font-semibold text-white font-mono">{displayTotal}</span> leads
         </div>
         <div className="flex items-center gap-1.5 text-slate-400">
           <span>Rows:</span>
@@ -667,7 +673,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-extrabold text-white tracking-tight">Leads</h1>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] font-semibold">
-              {sortedLeads.length} of {leads.length} shown
+              {paginatedLeads.length} of {displayTotal} shown
             </span>
           </div>
         </div>
@@ -1407,9 +1413,9 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
               Showing{' '}
               <span className="font-semibold text-white font-mono">
                 {sortedLeads.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
-                {Math.min(currentPage * pageSize, sortedLeads.length)}
+                {Math.min(currentPage * pageSize, displayTotal)}
               </span>{' '}
-              of <span className="font-semibold text-white font-mono">{sortedLeads.length}</span> leads
+              of <span className="font-semibold text-white font-mono">{displayTotal}</span> leads
             </div>
             <div className="flex items-center gap-1.5 text-slate-400">
               <span>Rows:</span>

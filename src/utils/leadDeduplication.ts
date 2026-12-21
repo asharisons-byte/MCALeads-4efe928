@@ -2019,3 +2019,38 @@ export function computeNonDestructiveEnrichment(
   return updates;
 }
 
+
+/** Hash index so preview/import dedupe is O(n+m), never O(n*m) fuzzy scans. */
+export interface DedupIndex { byKey: Map<string, any[]>; }
+export function dedupKeysForLead(input: any): string[] {
+  const s = extractLeadDedupSnapshot(input); const keys: string[] = [];
+  const phone = normalizePhoneForDedup(s.phone || s.phoneE164); if (phone.valid && phone.key) keys.push(`phone:${phone.key}`);
+  const email = normalizeEmailForDedup(s.email); if (email) keys.push(`email:${email}`);
+  const web = normalizeWebsiteForDedup(s.website); if (web.valid && web.identityKey) keys.push(`web:${web.identityKey}`);
+  const maps = extractGoogleMapsIdentity(s.googleMapsUrl, s.googlePlaceId); if (maps.profileKey) keys.push(`maps:${maps.profileKey}`);
+  const yelp = normalizeYelpUrlForDedup(s.yelpUrl); if (yelp.valid && yelp.slugKey) keys.push(`yelp:${yelp.slugKey}`);
+  if (s.leadId) keys.push(`leadid:${s.leadId.toLowerCase()}`);
+  const lic = s.ccbLicenseNumber.replace(/[^a-z0-9]/gi,'').toUpperCase(); if (lic.length>=4) keys.push(`lic:${lic}`);
+  const name = normalizeBusinessNameCore(s.businessName);
+  const loc = normalizeLocationForDedup({address:s.address,city:s.city,state:s.state,postalCode:s.postalCode});
+  if (name && loc.city) keys.push(`namecity:${name}|${loc.city}`);
+  if (name && loc.hasStreetAddress) keys.push(`namestreet:${name}|${loc.street}`);
+  if (name && email) keys.push(`nameemail:${name}|${email}`);
+  return keys;
+}
+export function buildDedupIndex(leads: any[]): DedupIndex {
+  const idx: DedupIndex = { byKey: new Map() };
+  for (const l of leads || []) addToDedupIndex(idx, l);
+  return idx;
+}
+export function addToDedupIndex(idx: DedupIndex, lead: any): void {
+  if (!lead || lead.deletedAt) return;
+  for (const k of dedupKeysForLead(lead)) {
+    const arr = idx.byKey.get(k); if (arr) { if (!arr.includes(lead)) arr.push(lead); } else idx.byKey.set(k,[lead]);
+  }
+}
+export function findDuplicateMatchesIndexed(candidateInput: any, idx: DedupIndex): DuplicateCheckSummary {
+  const seen = new Set<any>(); const candidates: any[] = [];
+  for (const k of dedupKeysForLead(candidateInput)) for (const l of idx.byKey.get(k) || []) if (!seen.has(l)) { seen.add(l); candidates.push(l); }
+  return findDuplicateMatches(candidateInput, candidates);
+}

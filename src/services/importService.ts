@@ -1,7 +1,7 @@
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from './scoringService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
-import { findDuplicateMatches, DuplicateClassification } from '../utils/leadDeduplication.js';
+import { buildDedupIndex, addToDedupIndex, findDuplicateMatchesIndexed, DuplicateClassification } from '../utils/leadDeduplication.js';
 import { authFetch } from '../lib/authHeaders.js';
 
 export interface ColumnMapping {
@@ -30,6 +30,8 @@ export interface ImportPreviewResult {
   confirmedDuplicates: DuplicateDetectionResult[];
   possibleDuplicates: DuplicateDetectionResult[];
   potentialDuplicates: DuplicateDetectionResult[];
+  confirmedDuplicateCount: number;
+  possibleDuplicateCount: number;
   missingContactCount: number;
   missingWebsiteCount: number;
   missingGmbCount: number;
@@ -497,7 +499,9 @@ export function analyzeImportRows(
   const ccbCol = findCol('ccb_license_number');
 
   // Seed with ALL existing DB leads, then append accepted rows to catch intra-batch duplicates
-  const sessionPool: any[] = [...(existingLeads || [])];
+  const dedupIndex = buildDedupIndex(existingLeads || []);
+  let confirmedDuplicateCount = 0;
+  let possibleDuplicateCount = 0;
 
   rows.forEach((row, idx) => {
     const bName = businessNameCol
@@ -535,11 +539,12 @@ export function analyzeImportRows(
       ccb_license_number: ccbCol ? row[ccbCol] : row.ccb_license_number || row.licenseNumber,
     };
 
-    const dupSummary = findDuplicateMatches(candidateObj, sessionPool);
+    const dupSummary = findDuplicateMatchesIndexed(candidateObj, dedupIndex);
     if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
       const m = dupSummary.confirmedMatch;
       const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
-      confirmedDuplicates.push({
+      confirmedDuplicateCount++;
+      if (confirmedDuplicates.length < 100) confirmedDuplicates.push({
         rowIndex: idx,
         existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
         serialNo: m.serialNo,
@@ -557,7 +562,8 @@ export function analyzeImportRows(
     if (dupSummary.hasPossibleDuplicate && dupSummary.possibleMatches.length > 0) {
       const m = dupSummary.possibleMatches[0];
       const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
-      possibleDuplicates.push({
+      possibleDuplicateCount++;
+      if (possibleDuplicates.length < 100) possibleDuplicates.push({
         rowIndex: idx,
         existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
         serialNo: m.serialNo,
@@ -573,7 +579,7 @@ export function analyzeImportRows(
     }
 
     newRowIndices.push(idx);
-    sessionPool.push({
+    addToDedupIndex(dedupIndex, {
       ...candidateObj,
       id: `BatchRow-${idx + 1}`,
       lead_id: candidateObj.lead_id || `BatchRow-${idx + 1}`,
@@ -590,6 +596,8 @@ export function analyzeImportRows(
     confirmedDuplicates,
     possibleDuplicates,
     potentialDuplicates,
+    confirmedDuplicateCount,
+    possibleDuplicateCount,
     missingContactCount,
     missingWebsiteCount,
     missingGmbCount,
@@ -835,4 +843,55 @@ export async function downloadDatasetAsXlsx(leads: any[], filename: string = 'ex
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Leads');
   XLSX.writeFile(workbook, filename);
+}
+
+export function extractImportCandidates(rows: Record<string, any>[], mappings: ColumnMapping[]): any[] {
+  const findCol = (f: keyof Lead) => mappings.find((m) => m.mappedField === f)?.rawColumn;
+  const cols: Record<string, string | undefined> = {};
+  for (const f of ['business_name','phone','email','website','address','city','state','postal_code','google_maps_url','google_place_id','lead_id','ccb_license_number','yelp_url'] as const) cols[f]=findCol(f as keyof Lead);
+  return rows.map((row) => {
+    const o: any = {};
+    for (const [f,c] of Object.entries(cols)) o[f] = c ? row[c] : row[f];
+    if (!o.business_name) o.business_name = row['Business Name'] || row.businessName;
+    if (!o.phone) o.phone = row.Phone;
+    return o;
+  });
+}
+/** Server-side preview: counts + capped sample only, chunked with progress/cancel. */
+export async function analyzeImportRowsRemote(
+  rows: Record<string, any>[], mappings: ColumnMapping[],
+  opts: { signal?: AbortSignal; onProgress?: (done:number,total:number)=>void } = {}
+): Promise<ImportPreviewResult> {
+  const candidates = extractImportCandidates(rows, mappings);
+  const CHUNK = 500;
+  let confirmed = 0, possible = 0, fatal = 0, missingContact = 0, missingWebsite = 0;
+  const newRowIndices: number[] = [];
+  const confirmedDuplicates: DuplicateDetectionResult[] = [];
+  const possibleDuplicates: DuplicateDetectionResult[] = [];
+  for (let start = 0; start < candidates.length; start += CHUNK) {
+    if (opts.signal?.aborted) throw new DOMException('Preview cancelled','AbortError');
+    const chunk = candidates.slice(start, start + CHUNK);
+    const res = await authFetch('/api/leads/import-preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidates: chunk, offset: start, priorCandidates: start ? candidates.slice(0,start) : [] }),
+      signal: opts.signal,
+    });
+    if (!res.ok) throw new Error(`Import preview failed (HTTP ${res.status})`);
+    const d = await res.json();
+    confirmed += d.confirmedCount||0; possible += d.possibleCount||0; fatal += d.fatalCount||0;
+    missingContact += d.missingContactCount||0; missingWebsite += d.missingWebsiteCount||0;
+    for (const i of d.newRowIndices||[]) newRowIndices.push(i);
+    for (const dup of d.sampleDuplicates||[]) {
+      const item: DuplicateDetectionResult = { rowIndex: dup.rowIndex, existingLead: dup.existingLead, serialNo: dup.serialNo||'', isIntraBatch: dup.isIntraBatch, classification: dup.classification, incomingRow: rows[dup.rowIndex], matchReason: dup.matchReason, matchedFields: dup.matchedFields||[], similarity: dup.similarity||0, action: 'ignore' };
+      const list = dup.classification==='confirmed' ? confirmedDuplicates : possibleDuplicates;
+      if (list.length < 100) list.push(item);
+    }
+    opts.onProgress?.(Math.min(start+CHUNK,candidates.length), candidates.length);
+  }
+  return { totalRows: rows.length, validRows: newRowIndices.length, newRowIndices,
+    confirmedDuplicates, possibleDuplicates, potentialDuplicates: [...confirmedDuplicates,...possibleDuplicates],
+    confirmedDuplicateCount: confirmed, possibleDuplicateCount: possible,
+    missingContactCount: missingContact, missingWebsiteCount: missingWebsite, missingGmbCount: 0,
+    fatalErrorCount: fatal, headers: mappings.map(m=>m.rawColumn), mappings,
+    sampleRows: rows.slice(0,5), allRawRows: rows };
 }

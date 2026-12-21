@@ -61,6 +61,7 @@ import {
   updateDbAgencySettings,
   getDbSystemHealth,
   batchImportDbLeads,
+  previewImportDuplicates,
   bulkSaveNewDbLeads,
   generateDbDuplicateReport,
   executeDbDuplicateCleanup,
@@ -536,6 +537,17 @@ router.post(
     }
   }
 );
+
+
+// Import preview (counts + capped sample; hash dedupe server-side)
+router.post('/leads/import-preview', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  try {
+    const { candidates, offset, priorCandidates } = req.body || {};
+    if (!Array.isArray(candidates) || candidates.length > 1000) return res.status(400).json({ error: 'candidates must be an array of at most 1000' });
+    const result = await previewImportDuplicates(req.dbUser!.organizationId, candidates, Number(offset)||0, Array.isArray(priorCandidates)?priorCandidates.slice(0,10000):[]);
+    return res.json(result);
+  } catch { return res.status(500).json({ error: 'Failed to preview import' }); }
+});
 
 // 4. Leads: Batch Import (authenticated, org-scoped, server-side dedup enforced)
 router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, res: Response) => {
