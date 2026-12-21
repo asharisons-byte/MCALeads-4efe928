@@ -66,6 +66,9 @@ import {
   timezoneForLead,
 } from './complianceGate.js';
 import { normalizeE164 } from './senderRegistry.js';
+import {
+  auditComplianceBypass, consentExemptionApplies, exemptionsFor, resolveActorCompliance,
+} from './userComplianceOverrides.js';
 import { selectPoolNumber } from './numberPoolService.js';
 import { isAgentOnline } from './inboundVoiceService.js';
 import { applyAmdPolicy } from './callQualityService.js';
@@ -421,7 +424,10 @@ export async function evaluateDialGates(params: {
       : await checkOutboundConsentGate({
           phone: item.phoneE164, organizationId, channel: 'sms', lead,
         });
-  if (!consentGate.allowed) {
+  const userCompliance = await resolveActorCompliance(organizationId, params.actor.userId);
+  const consentExempt = !consentGate.allowed && userCompliance &&
+    consentExemptionApplies(userCompliance.enforced, 'voice', consentGate.code);
+  if (!consentGate.allowed && !consentExempt) {
     return {
       allowed: false,
       code: consentGate.code || 'CONSENT_REQUIRED',
@@ -442,6 +448,7 @@ export async function evaluateDialGates(params: {
         ...counts,
         isAiGenerated: true, aiDisclosureIncluded: true,
         recordingPlanned: true, recordingDisclosureIncluded: true,
+        exemptions: userCompliance ? exemptionsFor(userCompliance.enforced, 'voice') : undefined,
       },
       complianceConfigFromEnv(env)
     );
@@ -450,6 +457,14 @@ export async function evaluateDialGates(params: {
     }
   }
 
+  if (userCompliance) {
+    await auditComplianceBypass({
+      organizationId, actorUserId: params.actor.userId,
+      actorEmail: params.actor.email, actorRole: params.actor.role,
+      channel: 'voice', resourceId: String(item.leadId),
+      flagsUsed: userCompliance.exemptFlags.filter((f) => f.startsWith('call')),
+    });
+  }
   // Plan usage cap (aiCallsPerMonth), audited denial inside check.
   const cap = await checkUsageCap({
     organizationId, metric: USAGE_METRICS.AI_CALL_MINUTE, units: 1,

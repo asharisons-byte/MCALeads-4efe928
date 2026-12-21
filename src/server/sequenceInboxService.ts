@@ -462,7 +462,7 @@ export async function replyInInbox(
     if (content.length > 1600) throw callingBad('SMS content exceeds 1600 characters');
     const gate = await checkSmsVoiceGates({
       organizationId, lead, channel: 'sms', now: opts.now, env: opts.env,
-      transactional: true,
+      transactional: true, actorUserId: actor.userId,
     });
     if (!gate.allowed) {
       await auditCalling(organizationId, actor, ctx, 'inbox.reply',
@@ -962,7 +962,7 @@ export async function executeSequenceStep(params: {
       const content = renderTemplate(String(step.config.template || ''), lead);
       const gate = await checkSmsVoiceGates({
         organizationId, lead, channel: 'sms',
-        now: params.now, env: params.env,
+        now: params.now, env: params.env, actorUserId: actor.userId,
       });
       if (!gate.allowed) return block(gate.code, gate.reason);
       const queued = await queueGatedSms({

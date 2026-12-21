@@ -161,6 +161,8 @@ export interface ComplianceGateInput {
   recordingDisclosureIncluded?: boolean;
   /** Transactional/reply traffic may bypass quiet hours + caps, never consent/suppression. */
   transactional?: boolean;
+  /** Per-staff-user exemptions (director-granted, audited). Keys are gate codes. */
+  exemptions?: ReadonlySet<string> | readonly string[];
 }
 
 export interface ComplianceGateResult {
@@ -180,33 +182,37 @@ export function checkComplianceGate(
   input: ComplianceGateInput,
   config: ComplianceConfig = complianceConfigFromEnv()
 ): ComplianceGateResult {
-  if (input.isAiGenerated && config.requireAiDisclosure && !input.aiDisclosureIncluded) {
+  const exempt = (code: string) => {
+    const e: any = input.exemptions;
+    return Boolean(e && (typeof e.has === 'function' ? e.has(code) : e.includes(code)));
+  };
+  if (input.isAiGenerated && config.requireAiDisclosure && !input.aiDisclosureIncluded && !exempt('AI_DISCLOSURE_REQUIRED')) {
     return block('AI_DISCLOSURE_REQUIRED', 'AI-generated outreach must disclose AI involvement');
   }
-  if (input.recordingPlanned && config.requireRecordingDisclosure && !input.recordingDisclosureIncluded) {
+  if (input.recordingPlanned && config.requireRecordingDisclosure && !input.recordingDisclosureIncluded && !exempt('RECORDING_DISCLOSURE_REQUIRED')) {
     return block('RECORDING_DISCLOSURE_REQUIRED', 'Recorded calls must include a recording disclosure');
   }
   if (input.transactional) return allow;
 
-  if (!input.leadTimezone) {
+  if (!input.leadTimezone && !exempt('TIMEZONE_UNKNOWN')) {
     return block(
       'TIMEZONE_UNKNOWN',
       'Lead timezone unknown; marketing send blocked until timezone is known (fail closed)'
     );
   }
-  if (isQuietHours(input.now, input.leadTimezone, config)) {
+  if (input.leadTimezone && isQuietHours(input.now, input.leadTimezone, config) && !exempt('QUIET_HOURS')) {
     return block(
       'QUIET_HOURS',
       `Quiet hours in lead timezone ${input.leadTimezone} (${config.quietHoursStart}:00-${config.quietHoursEnd}:00 local)`
     );
   }
-  if (input.sentLast24h >= config.maxPerContactPerDay) {
+  if (input.sentLast24h >= config.maxPerContactPerDay && !exempt('FREQUENCY_CAP_DAILY')) {
     return block('FREQUENCY_CAP_DAILY', `Daily cap reached (${config.maxPerContactPerDay}/day on ${input.channel})`);
   }
-  if (input.sentLast7d >= config.maxPerContactPerWeek) {
+  if (input.sentLast7d >= config.maxPerContactPerWeek && !exempt('FREQUENCY_CAP_WEEKLY')) {
     return block('FREQUENCY_CAP_WEEKLY', `Weekly cap reached (${config.maxPerContactPerWeek}/week on ${input.channel})`);
   }
-  if (input.totalAttempts >= config.maxAttemptsPerContact) {
+  if (input.totalAttempts >= config.maxAttemptsPerContact && !exempt('ATTEMPT_CAP')) {
     return block('ATTEMPT_CAP', `Lifetime attempt cap reached (${config.maxAttemptsPerContact})`);
   }
   return allow;

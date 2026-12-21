@@ -77,6 +77,9 @@ import {
   operatorTestBypass,
 } from './src/server/operatorTestAllowlist.js';
 import {
+  auditComplianceBypass, consentExemptionApplies, exemptionsFor, resolveActorCompliance,
+} from './src/server/userComplianceOverrides.js';
+import {
   checkSenderAllowed,
   findAiCallAttemptByProviderId,
   findBlockingAiCallAttempt,
@@ -1504,6 +1507,9 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
         // registry for the operator's own numbers. Opt-out/revoked
         // consent and the sender registry below are never bypassed.
         const isManualSend = !batchId && !(req.body || {}).aiGenerated;
+        const userCompliance = await resolveActorCompliance(dbUser.organizationId, dbUser.id);
+        const userComplianceBypass = Boolean(userCompliance && !gate.allowed &&
+          consentExemptionApplies(userCompliance.enforced, 'sms', gate.code));
         const testBypass = operatorTestBypass({
           phone: phoneE164,
           manual: isManualSend,
@@ -1517,7 +1523,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             { operatorTestBypass: true, reason: 'operator_test_allowlist', consentCode: gate.code || null }
           );
         }
-        if (!gate.allowed && !testBypass.bypass) {
+        if (!gate.allowed && !testBypass.bypass && !userComplianceBypass) {
           const msg = gate.reason || 'Recipient has not consented to SMS.';
           await auditSmsSend('denied', `${gate.code || 'CONSENT_REQUIRED'}: ${msg}`, publicLeadRef);
           const httpStatus = gate.code === 'OPTED_OUT' ? 409 : 403;
@@ -1571,6 +1577,7 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
             aiDisclosureIncluded: Boolean((req.body || {}).aiDisclosureIncluded),
             transactional: Boolean((req.body || {}).transactional) ||
               String(smsType || '').toLowerCase() === 'reply',
+            exemptions: userCompliance ? exemptionsFor(userCompliance.enforced, 'sms') : undefined,
           });
           if (!compliance.allowed) {
             const leadTz = timezoneForLead({ ...(targetLead || {}), phoneE164 });
@@ -1602,6 +1609,14 @@ async function executeOutboundSmsDispatch(req: AuthRequest, res: express.Respons
           }
         }
 
+        if (userCompliance) {
+          await auditComplianceBypass({
+            organizationId: dbUser.organizationId, actorUserId: dbUser.id,
+            actorEmail: dbUser.email, actorRole: dbUser.role, channel: 'sms',
+            resourceId: String(publicLeadRef),
+            flagsUsed: userCompliance.exemptFlags.filter((f) => f.startsWith('sms')),
+          });
+        }
         const guard = await checkOutboundRecipientGuard({
           phoneE164,
           smsType: smsType ? String(smsType) : null,
@@ -4366,7 +4381,10 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
           organizationId: dbUser.organizationId,
           channel: 'sms',
         });
-  if (!smsGate.allowed) {
+  const userCompliance = await resolveActorCompliance(dbUser.organizationId, dbUser.id);
+  const userComplianceBypass = Boolean(userCompliance && !smsGate.allowed &&
+    consentExemptionApplies(userCompliance.enforced, 'voice', smsGate.code));
+  if (!smsGate.allowed && !userComplianceBypass) {
     return res.status(smsGate.code === 'OPTED_OUT' ? 409 : 403).json({
       error: smsGate.reason || 'No consent record for this recipient.',
       code: smsGate.code || 'CONSENT_REQUIRED',
@@ -4392,6 +4410,7 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
       aiDisclosureIncluded: body.aiDisclosureIncluded !== false,
       recordingPlanned: Boolean(body.recordingPlanned),
       recordingDisclosureIncluded: Boolean(body.recordingDisclosureIncluded),
+      exemptions: userCompliance ? exemptionsFor(userCompliance.enforced, 'voice') : undefined,
     });
     if (!compliance.allowed) {
       await recordAudit(getAuditStore(), {
@@ -4403,6 +4422,14 @@ app.post('/api/ai-calls/start', requireActiveUser, async (req: AuthRequest, res:
     }
   }
 
+  if (userCompliance) {
+    await auditComplianceBypass({
+      organizationId: dbUser.organizationId, actorUserId: dbUser.id,
+      actorEmail: dbUser.email, actorRole: dbUser.role, channel: 'voice',
+      resourceId: leadRef,
+      flagsUsed: userCompliance.exemptFlags.filter((f) => f.startsWith('call')),
+    });
+  }
   // Sprint 3 MCA-028: plan-cap check BEFORE dialling (1 call against
   // aiCallsPerMonth; minutes are metered as they become known). Over
   // cap / expired trial / inactive subscription blocks, audited;

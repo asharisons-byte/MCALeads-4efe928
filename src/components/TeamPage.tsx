@@ -128,6 +128,43 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
   const [loading, setLoading] = useState(true);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [selectedPeriod, setSelectedPeriod] = useState('This Month');
+  // Compliance Controls (director-only, fetch on open/save only)
+  const [compUserId, setCompUserId] = useState<string>('');
+  const [compEnforced, setCompEnforced] = useState<Record<string, boolean> | null>(null);
+  const [compLabels, setCompLabels] = useState<Record<string, string>>({});
+  const [compReason, setCompReason] = useState('');
+  const [compExpiry, setCompExpiry] = useState('');
+  const [compMsg, setCompMsg] = useState<string | null>(null);
+  const [compSaving, setCompSaving] = useState(false);
+  const loadCompliance = useCallback(async (uid: string) => {
+    setCompUserId(uid); setCompEnforced(null); setCompMsg(null);
+    if (!uid) return;
+    const token = await getCurrentToken();
+    const res = await fetch(`/api/team/members/${uid}/compliance`, { headers: { Authorization: `Bearer ${token}` } });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setCompEnforced(d.compliance.enforced); setCompLabels(d.labels || {});
+      setCompReason(d.compliance.reason || '');
+      setCompExpiry(d.compliance.expiresAt ? String(d.compliance.expiresAt).slice(0, 10) : '');
+      if (d.compliance.expired) setCompMsg('Previous exemption expired — all controls enforced again.');
+    } else setCompMsg(d.error || 'Could not load compliance controls (Agency Director only).');
+  }, []);
+  const saveCompliance = useCallback(async () => {
+    if (!compUserId || !compEnforced) return;
+    setCompSaving(true);
+    try {
+      const token = await getCurrentToken();
+      const res = await fetch(`/api/team/members/${compUserId}/compliance`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enforced: compEnforced, reason: compReason || null,
+          expiresAt: compExpiry ? new Date(compExpiry).toISOString() : null }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) { setCompEnforced(d.compliance.enforced); setCompMsg('Saved. Change audit-logged.'); }
+      else setCompMsg(d.error || 'Save failed.');
+    } finally { setCompSaving(false); }
+  }, [compUserId, compEnforced, compReason, compExpiry]);
 
   // Lead Assignment tab state
   const [assignLeads, setAssignLeads] = useState<Lead[]>([]);
@@ -447,6 +484,7 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
           <Tab label="Access Logs" />
           <Tab label="Lead Assignment" />
           <Tab label="Permissions" />
+          <Tab label="Compliance Controls" />
         </Tabs>
       </Card>
 
@@ -989,6 +1027,50 @@ const TeamPage: React.FC<TeamPageProps> = ({ currentUserRole }) => {
               ))}
             </TableBody>
           </Table>
+        </Card>
+      )}
+
+      {activeTab === 5 && (
+        <Card sx={{ p: 2 }}>
+          <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Compliance Controls</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+            Select a staff user, then Give/Remove each function. <strong>ON = enforced</strong> (default),
+            <strong> OFF = exempt</strong> for sends/calls initiated by that user. Agency Director only; every change and bypass is audit-logged.
+          </Typography>
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            Hard blocks always remain, even when OFF: opt-out/STOP, revoked/expired consent,
+            do-not-contact/suppression, sender registry, anti-duplicate guard, plan caps.
+          </Alert>
+          {compMsg && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setCompMsg(null)}>{compMsg}</Alert>}
+          <FormControl fullWidth sx={{ mb: 2 }}>
+            <InputLabel>Staff user</InputLabel>
+            <Select value={compUserId} label="Staff user" onChange={(e) => loadCompliance(e.target.value as string)}>
+              <MenuItem value=""><em>— Select staff user —</em></MenuItem>
+              {users.map((u) => (
+                <MenuItem key={u.id} value={String(u.id)}>{u.displayName} ({u.email} · {u.role})</MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+          {compEnforced && (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              {Object.keys(compLabels).map((flag) => (
+                <Box key={flag} sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+                  <Typography variant="body2">{compLabels[flag]}</Typography>
+                  <Button size="small" variant={compEnforced[flag] ? 'contained' : 'outlined'}
+                    color={compEnforced[flag] ? 'success' : 'warning'}
+                    onClick={() => setCompEnforced({ ...compEnforced, [flag]: !compEnforced[flag] })}>
+                    {compEnforced[flag] ? 'ON — enforced (Remove)' : 'OFF — exempt (Give)'}
+                  </Button>
+                </Box>
+              ))}
+              <TextField label="Reason (optional)" value={compReason} onChange={(e) => setCompReason(e.target.value)} fullWidth sx={{ mt: 1 }} />
+              <TextField label="Expiry date (optional)" type="date"
+                value={compExpiry} onChange={(e) => setCompExpiry(e.target.value)} fullWidth />
+              <Button variant="contained" disabled={compSaving} onClick={saveCompliance}>
+                {compSaving ? 'Saving…' : 'Save compliance controls'}
+              </Button>
+            </Box>
+          )}
         </Card>
       )}
 

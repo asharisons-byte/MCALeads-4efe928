@@ -34,6 +34,17 @@ import {
   TeamError,
   type TeamActor,
 } from '../server/teamService.js';
+import { getDbTeamUser } from '../db/repository.js';
+import { canonicalizeRole } from '../utils/permissions.js';
+import {
+  COMPLIANCE_FLAGS, COMPLIANCE_FLAG_LABELS, getUserCompliance, putUserCompliance,
+} from '../server/userComplianceOverrides.js';
+
+const directorOnly = (req: AuthRequest, res: Response): boolean => {
+  if (canonicalizeRole(req.dbUser!.canonicalRole) === 'AGENCY_DIRECTOR') return true;
+  res.status(403).json({ success: false, error: 'Forbidden: Only an Agency Director can change compliance controls', code: 'DIRECTOR_ONLY' });
+  return false;
+};
 
 const teamAdmins = requirePermission('team.manage');
 
@@ -178,6 +189,36 @@ export function createTeamRouter() {
       }
     }
   );
+
+  // Per-team-user compliance controls: director-only Give/Remove.
+  router.get('/team/members/:id/compliance', requireActiveUser, teamAdmins,
+    async (req: AuthRequest, res: Response) => {
+      if (!directorOnly(req, res)) return;
+      const org = req.dbUser!.organizationId; const id = Number(req.params.id);
+      const target = await getDbTeamUser(org, id);
+      if (!target) return res.status(404).json({ success: false, error: 'Staff user not found in your organization', code: 'USER_NOT_FOUND' });
+      const compliance = await getUserCompliance(org, id);
+      return res.json({ success: true, compliance, flags: COMPLIANCE_FLAGS, labels: COMPLIANCE_FLAG_LABELS });
+    });
+
+  router.put('/team/members/:id/compliance', requireActiveUser, teamAdmins,
+    async (req: AuthRequest, res: Response) => {
+      if (!directorOnly(req, res)) return;
+      try {
+        const compliance = await putUserCompliance({
+          organizationId: req.dbUser!.organizationId,
+          actor: actorOf(req), targetUserId: Number(req.params.id),
+          enforced: (req.body || {}).enforced || {},
+          reason: (req.body || {}).reason ?? null,
+          expiresAt: (req.body || {}).expiresAt ?? null,
+          ctx: ctxOf(req),
+          targetExists: async (org, id) => Boolean(await getDbTeamUser(org, id)),
+        });
+        return res.json({ success: true, compliance });
+      } catch (err: any) {
+        return sendTeamError(res, err, 'Could not update compliance controls');
+      }
+    });
 
   return router;
 }

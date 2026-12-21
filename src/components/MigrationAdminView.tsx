@@ -45,7 +45,8 @@ interface RunResult {
   warningCount?: number;
 }
 
-const MIGRATION_IDS = ['0012', '0013', '0014', '0015', '0016', '0017'] as const;
+// Derived from server registry (status.available); fallback only pre-load.
+const FALLBACK_MIGRATION_IDS = ['0012', '0013', '0014', '0015', '0016', '0017', '0018'];
 
 interface KeepOnlyPreview {
   activeTotal: number;
@@ -67,6 +68,7 @@ export function MigrationAdminView() {
   const [error, setError] = useState<string | null>(null);
   const [runResults, setRunResults] = useState<Record<string, RunResult | null>>({});
   const [runMessages, setRunMessages] = useState<Record<string, string | null>>({});
+  const [migrationIds, setMigrationIds] = useState<string[]>(FALLBACK_MIGRATION_IDS);
   const [keepIdsText, setKeepIdsText] = useState('');
   const [keepPreview, setKeepPreview] = useState<KeepOnlyPreview | null>(null);
   const [keepPreviewKey, setKeepPreviewKey] = useState('');
@@ -81,7 +83,14 @@ export function MigrationAdminView() {
     try {
       const nextStatuses: Record<string, MigrationStatus | null> = {};
       const nextConfirms: Record<string, string> = {};
-      for (const id of MIGRATION_IDS) {
+      let ids = FALLBACK_MIGRATION_IDS;
+      const probe = await authFetch('/api/admin/migrations/status?migration=0018');
+      const probeBody = await probe.json().catch(() => ({}));
+      if (Array.isArray(probeBody.available) && probeBody.available.length) {
+        ids = probeBody.available.map((m: any) => String(m.id));
+        setMigrationIds(ids);
+      }
+      for (const id of ids) {
         const res = await authFetch(`/api/admin/migrations/status?migration=${id}`);
         const body = await res.json().catch(() => ({}));
         if (body.environment) setEnvironment(body.environment);
@@ -268,7 +277,7 @@ export function MigrationAdminView() {
         (Sprint 5 calling + AI), then <span className="font-mono">0014</span>{' '}
         (Sprint 6 API keys/OAuth/webhooks, connectors, client portal,
         support, AI cost ledger), then <span className="font-mono">0015</span>{' '}
-        (Sprint 7 SSO/MFA/security policy + SOC 2 readiness), then <span className="font-mono">0016</span> (inbound SMS backfill data repair), then <span className="font-mono">0017</span> (SMS persistence backfill + external-id index repair). If 0013 already ran with foreign-key
+        (Sprint 7 SSO/MFA/security policy + SOC 2 readiness), then <span className="font-mono">0016</span> (inbound SMS backfill data repair), then <span className="font-mono">0017</span> (SMS persistence backfill + external-id index repair), then <span className="font-mono">0018</span> (per-team-user compliance controls). If 0013 already ran with foreign-key
         warnings naming <span className="font-mono">lead_segments</span> or{' '}
         <span className="font-mono">campaigns</span>, apply 0012 and then
         re-run 0013 to add those foreign keys. Until 0014 is applied, the
@@ -364,7 +373,7 @@ export function MigrationAdminView() {
       </div>
 
       {!loading &&
-        MIGRATION_IDS.map((migrationId) => {
+        migrationIds.map((migrationId) => {
           const status = statuses[migrationId];
           if (!status) return null;
           const confirmText = confirmTexts[migrationId] || `APPLY ${migrationId}`;

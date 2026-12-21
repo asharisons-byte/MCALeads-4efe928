@@ -26,6 +26,9 @@ import {
 import { callingNotFound, type CallingActor, type CallingCtx } from './callingCore.js';
 import { enqueueEmail } from './emailSendingService.js';
 import { activeSophiaConfig } from './sophiaConfigService.js';
+import {
+  auditComplianceBypass, consentExemptionApplies, exemptionsFor, resolveActorCompliance,
+} from './userComplianceOverrides.js';
 
 export interface AutomationLead {
   id: number;
@@ -114,6 +117,7 @@ export async function checkSmsVoiceGates(params: {
   isAiGenerated?: boolean;
   aiDisclosureIncluded?: boolean;
   transactional?: boolean;
+  actorUserId?: number | null;
 }): Promise<GateResult> {
   const now = params.now ?? new Date();
   const env = params.env ?? process.env;
@@ -124,13 +128,16 @@ export async function checkSmsVoiceGates(params: {
   if (!lead.phoneE164) {
     return { allowed: false, code: 'NO_PHONE', reason: 'Lead has no dialable phone number' };
   }
+  const userCompliance = await resolveActorCompliance(params.organizationId, params.actorUserId);
   const consent = await checkOutboundConsentGate({
     phone: lead.phoneE164,
     organizationId: params.organizationId,
     channel: params.channel,
     lead: lead.raw,
   });
-  if (!consent.allowed) {
+  const consentExempt = !consent.allowed && userCompliance &&
+    consentExemptionApplies(userCompliance.enforced, params.channel, consent.code);
+  if (!consent.allowed && !consentExempt) {
     return {
       allowed: false,
       code: consent.code || 'CONSENT_REQUIRED',
@@ -152,11 +159,20 @@ export async function checkSmsVoiceGates(params: {
       isAiGenerated: params.isAiGenerated === true,
       aiDisclosureIncluded: params.aiDisclosureIncluded === true,
       transactional: params.transactional === true,
+      exemptions: userCompliance ? exemptionsFor(userCompliance.enforced, params.channel) : undefined,
     },
     complianceConfigFromEnv(env)
   );
   if (!compliance.allowed) {
     return { allowed: false, code: compliance.code, reason: compliance.reason };
+  }
+  if (userCompliance && params.actorUserId) {
+    await auditComplianceBypass({
+      organizationId: params.organizationId, actorUserId: params.actorUserId,
+      channel: params.channel, resourceId: String(lead.id),
+      flagsUsed: userCompliance.exemptFlags.filter((f) =>
+        params.channel === 'sms' ? f.startsWith('sms') : f.startsWith('call')),
+    });
   }
   return { allowed: true, code: 'OK', reason: 'Consent and compliance gates passed' };
 }
