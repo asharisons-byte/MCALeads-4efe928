@@ -18,6 +18,7 @@ import {
 import { sendTeamError } from './teamRoutes.js';
 import { normalizeAppRole, canAssignSophia } from '../utils/roleUtils.js';
 import { isRestrictedSalesRole } from '../db/repositoryShared.js';
+import { formatSmsPersistErrorForLog } from '../server/smsPersist.js';
 import { smsExportHandler } from './smsExport.js';
 import { getAuditStore } from '../db/sprint2Repository.js';
 import { auditActorFromRequest, recordAudit } from '../server/auditLog.js';
@@ -1082,7 +1083,7 @@ router.post('/leads/bulk-stage', requireActiveUser, async (req: AuthRequest, res
       error: result.error,
     });
   } catch (err: any) {
-    console.error('POST /leads/bulk-stage error:', err);
+    console.error('POST /leads/bulk-stage error:', formatSmsPersistErrorForLog(err));
     return res.status(500).json({
       success: false,
       partialSuccess: false,
