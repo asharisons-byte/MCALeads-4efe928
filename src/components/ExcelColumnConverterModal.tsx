@@ -252,6 +252,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
         },
         allowPossible: submitAllowPossibleIndices.length > 0,
         allowPossibleRowIndices: submitAllowPossibleIndices,
+        onProgress: (p) => setSaveSuccessMsg(`Importing ${p.processedRows} of ${p.totalRows} rows… created ${p.insertedCount}, duplicates ${p.duplicatesCount}.`),
       });
 
       const insertedCount = data.insertedCount ?? data.validCount ?? 0;
@@ -263,7 +264,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
         (data.skippedDuplicates?.[0]?.existingLead &&
           `${data.skippedDuplicates[0].existingLead.businessName} (ID #${data.skippedDuplicates[0].serialNo || data.skippedDuplicates[0].existingLead.serialNo})`);
       setSaveSuccessMsg(
-        `Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
+        `Processed ${data.processedRows ?? leadsToSave.length} of ${data.totalRows ?? leadsToSave.length} • Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount} • Errors ${data.failedCount ?? 0}${data.remainingRows ? ` • Remaining ${data.remainingRows} — re-upload same file to resume (duplicates skipped)` : ''}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
       );
       if (onImportComplete) {
         onImportComplete(

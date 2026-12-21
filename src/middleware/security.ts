@@ -23,28 +23,12 @@ export const CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'self'",
 ].join('; ');
 
-export const APP_CONTENT_SECURITY_POLICY = CONTENT_SECURITY_POLICY.replace(
-  "frame-ancestors 'self'",
-  "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com"
-);
-
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
-  const path = req.path || req.originalUrl || '';
-  const isApiOrWebhook =
-    path === '/api' ||
-    path.startsWith('/api/') ||
-    path === '/webhooks' ||
-    path.startsWith('/webhooks/');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  if (isApiOrWebhook) {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  }
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=()');
-  res.setHeader(
-    'Content-Security-Policy',
-    isApiOrWebhook ? CONTENT_SECURITY_POLICY : APP_CONTENT_SECURITY_POLICY
-  );
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   res.removeHeader('X-Powered-By');
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
   if (proto === 'https' || process.env.NODE_ENV === 'production') {
@@ -216,8 +200,11 @@ const ROUTE_LIMITS: RouteLimit[] = [
   },
   {
     name: 'import',
+    // 250-row chunks: a 3,126-row file = 13 requests; 180/10min
+    // allows full files + retries/splits without stopping mid-file,
+    // still an abuse damper per user/IP.
     windowMs: 10 * 60 * 1000,
-    max: 30,
+    max: 180,
     test: (m, p) =>
       m === 'POST' &&
       (p.startsWith('/api/import/') || p === '/api/leads/batch-import' || p === '/api/leads/bulk'),

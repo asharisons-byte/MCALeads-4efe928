@@ -472,7 +472,7 @@ test('0015 registry: 12 tables, bundled SQL identical to drizzle file, listed af
   assert.equal(migrationConfirmText('0015'), 'APPLY 0015');
   assert.deepEqual(
     listRegisteredMigrations().map((m) => m.id),
-    ['0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019']
+    ['0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019', '0020']
   );
 });
 

@@ -77,6 +77,12 @@ import {
   MIGRATION_0019_SQL,
   MIGRATION_0019_TABLES,
 } from './migrations/sql0019.generated.js';
+import {
+  MIGRATION_0020_SHA256,
+  MIGRATION_0020_SOURCE_FILE,
+  MIGRATION_0020_SQL,
+  MIGRATION_0020_TABLES,
+} from './migrations/sql0020.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -170,6 +176,15 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0019_SHA256,
     tables: MIGRATION_0019_TABLES,
     sql: MIGRATION_0019_SQL,
+  },
+  // 0020: leads list/import indexes (org+active+created/score,
+  // stage, assigned, normalized phone/domain/name-city).
+  '0020': {
+    id: '0020',
+    sourceFile: MIGRATION_0020_SOURCE_FILE,
+    sha256: MIGRATION_0020_SHA256,
+    tables: MIGRATION_0020_TABLES,
+    sql: MIGRATION_0020_SQL,
   },
 };
 

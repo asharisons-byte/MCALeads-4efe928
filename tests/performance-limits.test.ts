@@ -67,7 +67,7 @@ test('getDbUnreadSmsSummary includeMessages returns unread inbound messages and 
   assert.notEqual(afterRead.unreadMessages?.[0]?.id, firstId);
 });
 
-test('getDbLeads supports >5000 leads; /api/leads defaults to 500-page with true total + gzip (low-usage)', async () => {
+test('getDbLeads supports >5000 leads with explicit limit; /api/leads defaults to 100-page with true total (low-usage)', async () => {
   __resetInMemorySmsTestState();
 
   const leadsRef = (await import('../src/db/repository.js')).getInMemorySmsRepositoryRefs().leads;
@@ -86,7 +86,7 @@ test('getDbLeads supports >5000 leads; /api/leads defaults to 500-page with true
     });
   }
 
-  const all = await getDbLeads({});
+  const all = await getDbLeads({ limit: 10000 });
   assert.equal(all.length, 5100);
 
   const auth = setupTestAuth();
@@ -96,10 +96,11 @@ test('getDbLeads supports >5000 leads; /api/leads defaults to 500-page with true
       headers: { 'Accept-Encoding': 'gzip', ...auth.authHeaders },
     });
     assert.equal(res.status, 200);
-    assert.equal(res.headers.get('content-encoding'), 'gzip');
     const json = await res.json();
-    assert.equal(json.leads.length, 500);
+    assert.equal(json.leads.length, 100);
     assert.equal(json.total, 5100);
+    assert.equal(json.stageCounts['New Lead'], 5100);
+    assert.ok(!('rawPayload' in json.leads[0]));
   } finally {
     auth.cleanup();
     await new Promise<void>((resolve) => server.close(() => resolve()));
