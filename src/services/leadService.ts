@@ -218,7 +218,7 @@ export async function syncWithDatabase(): Promise<Lead[]> {
     }
 
     // Fetch ALL leads from Neon database - single source of truth
-    const res = await bgApiCall('/api/leads?pageSize=500');
+    const res = await bgApiCall('/api/leads?pageSize=100');
     if (res && Array.isArray(res.leads)) {
       const dbLeads = res.leads.map((l: any) => mapDbLeadToModel(l));
       return dbLeads;
@@ -242,7 +242,7 @@ export async function getLeads(): Promise<Lead[]> {
       const token = await getAuthToken();
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      const res = await fetch('/api/leads?pageSize=500', { headers });
+      const res = await fetch('/api/leads?pageSize=100', { headers });
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.leads)) {
@@ -342,6 +342,9 @@ export interface BatchImportServerResult {
   possibleDuplicates: any[];
   failures: any[];
   error?: string;
+  totalRows?: number;
+  processedRows?: number;
+  remainingRows?: number;
 }
 
 export async function parseJsonResponseSafe(
@@ -400,7 +403,7 @@ export async function parseJsonResponseSafe(
   }
 }
 
-const DEFAULT_BATCH_IMPORT_CHUNK_SIZE = 50;
+export const DEFAULT_BATCH_IMPORT_CHUNK_SIZE = 250;
 
 export async function batchImportLeadsToServer(params: {
   rows: any[];
@@ -409,10 +412,12 @@ export async function batchImportLeadsToServer(params: {
   allowPossibleRowIndices?: number[];
   chunkSize?: number;
   fetchImpl?: typeof fetch;
+  onProgress?: (p: { processedRows: number; totalRows: number; insertedCount: number; duplicatesCount: number; failedCount: number }) => void;
+  sleepImpl?: (ms: number) => Promise<void>;
 }): Promise<BatchImportServerResult> {
   const rows = Array.isArray(params.rows) ? params.rows : [];
   const fetchFn = params.fetchImpl || fetch;
-  const chunkSize = Math.max(1, Math.min(params.chunkSize ?? DEFAULT_BATCH_IMPORT_CHUNK_SIZE, 200));
+  const chunkSize = Math.max(1, Math.min(params.chunkSize ?? DEFAULT_BATCH_IMPORT_CHUNK_SIZE, 500));
 
   const aggregate: BatchImportServerResult = {
     success: true,
@@ -429,6 +434,9 @@ export async function batchImportLeadsToServer(params: {
     skippedDuplicates: [],
     possibleDuplicates: [],
     failures: [],
+    totalRows: rows.length,
+    processedRows: 0,
+    remainingRows: rows.length,
   };
 
   if (rows.length === 0) {
@@ -460,24 +468,35 @@ export async function batchImportLeadsToServer(params: {
       }
     }
 
-    const response = await fetchFn('/api/leads/batch-import', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        rows: chunkRows,
-        meta: {
-          ...(params.meta || {}),
-          chunkOffset: globalOffset,
-          chunkSize: chunkRows.length,
-        },
-        allowPossible: hasExplicitIndices
-          ? localApprovedIndices.length > 0
-          : Boolean(params.allowPossible),
-        allowPossibleRowIndices: hasExplicitIndices ? localApprovedIndices : undefined,
-      }),
-    });
-
-    const parsed = await parseJsonResponseSafe(response, 'Batch import');
+    const sleep = params.sleepImpl || ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+    let parsed: Awaited<ReturnType<typeof parseJsonResponseSafe>>;
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetchFn('/api/leads/batch-import', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          rows: chunkRows,
+          meta: {
+            ...(params.meta || {}),
+            chunkOffset: globalOffset,
+            chunkSize: chunkRows.length,
+          },
+          allowPossible: hasExplicitIndices
+            ? localApprovedIndices.length > 0
+            : Boolean(params.allowPossible),
+          allowPossibleRowIndices: hasExplicitIndices ? localApprovedIndices : undefined,
+        }),
+      });
+      parsed = await parseJsonResponseSafe(response, 'Batch import');
+      // Rate limit must not abort a file mid-import: wait Retry-After
+      // (capped 65s) and retry the same chunk; dedupe makes it safe.
+      if (parsed.status === 429 && attempt < 3) {
+        const retrySec = Number(parsed.data?.retryAfterSeconds || response.headers.get('Retry-After') || 5);
+        await sleep(Math.min(65, Math.max(1, retrySec)) * 1000);
+        continue;
+      }
+      break;
+    }
 
     // If a reverse proxy/gateway timed out, hit payload limit (413/502/504), or returned HTML,
     // automatically subdivide larger chunks once before failing.
@@ -526,11 +545,36 @@ export async function batchImportLeadsToServer(params: {
     if (Array.isArray(data.failures)) {
       aggregate.failures.push(...data.failures);
     }
+    aggregate.processedRows = Math.max(aggregate.processedRows || 0, globalOffset + chunkRows.length);
+    aggregate.remainingRows = Math.max(0, rows.length - (aggregate.processedRows || 0));
+    params.onProgress?.({
+      processedRows: aggregate.processedRows || 0,
+      totalRows: rows.length,
+      insertedCount: aggregate.insertedCount,
+      duplicatesCount: aggregate.duplicatesCount,
+      failedCount: aggregate.failedCount,
+    });
   };
 
   for (let start = 0; start < rows.length; start += chunkSize) {
     const chunk = rows.slice(start, start + chunkSize);
-    await sendChunk(chunk, start, true);
+    try {
+      await sendChunk(chunk, start, true);
+    } catch (err: any) {
+      // Nothing landed yet: surface the clean error (existing contract).
+      if (!aggregate.processedRows) throw err;
+      // Partial import: keep exact totals. Re-uploading the same file
+      // resumes safely — server dedupes by phone/org, so only the
+      // missing rows are created, no duplicates.
+      aggregate.success = false;
+      aggregate.remainingRows = rows.length - (aggregate.processedRows || 0);
+      aggregate.error =
+        `Import stopped after ${aggregate.processedRows} of ${rows.length} rows ` +
+        `(${aggregate.insertedCount} created, ${aggregate.duplicatesCount} duplicates skipped). ` +
+        `Re-upload the same file to finish the remaining ${aggregate.remainingRows} rows — ` +
+        `already-imported rows are duplicate-skipped. Cause: ${err?.message || err}`;
+      return aggregate;
+    }
   }
 
   return aggregate;

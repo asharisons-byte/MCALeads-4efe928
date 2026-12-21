@@ -32,6 +32,7 @@ import {
   initDatabaseDefaults,
   getDbLeads,
   getDbLeadsCount,
+  getDbLeadStageCounts,
   getDbLeadsCountDiagnostics,
   getDbLeadById,
   isUnlinkedLeadRef,
@@ -293,14 +294,12 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
       ? dbUser.id
       : undefined;
 
-    if (!process.env.NODE_TEST_CONTEXT) {
-      await runAutoArchiveNoReplySmsIfDue().catch(() => null);
-    }
-
+    // No auto-archive sweep on list GET (was blocking up to Vercel
+    // 30s timeout); cron/timer path owns that sweep.
     // MCA-026: server-side pagination/filtering with a true total.
     // page/pageSize are preferred; limit/offset remain supported.
     // Low-usage default: never dump every lead (was up to 25,000 rows).
-    const DEFAULT_LEADS_PAGE_SIZE = 500;
+    const DEFAULT_LEADS_PAGE_SIZE = 100;
     const pageSizeRaw = Number(req.query.pageSize || limit || DEFAULT_LEADS_PAGE_SIZE);
     const pageRaw = Number(req.query.page || 0);
     const pageSize = pageSizeRaw > 0 ? Math.min(Math.floor(pageSizeRaw), 500) : DEFAULT_LEADS_PAGE_SIZE;
@@ -316,13 +315,16 @@ router.get('/leads', requireActiveUser, async (req: AuthRequest, res: Response) 
       assignedUserId: assignedUserIdFilter,
       organizationId: dbUser.organizationId,
     };
-    const [leads, total] = await Promise.all([
-      getDbLeads({ ...filterParams, limit: pageSize, offset: effectiveOffset }),
+    const [leads, total, stageCounts] = await Promise.all([
+      getDbLeads({ ...filterParams, limit: pageSize, offset: effectiveOffset, slim: true }),
       getDbLeadsCount(filterParams),
+      getDbLeadStageCounts(dbUser.organizationId, assignedUserIdFilter),
     ]);
+    res.setHeader('Cache-Control', 'private, max-age=15');
     return res.json({
       leads,
       total,
+      stageCounts,
       page: page ?? (pageSize ? Math.floor((effectiveOffset || 0) / pageSize) + 1 : 1),
       pageSize: pageSize ?? leads.length,
       totalPages: pageSize ? Math.max(1, Math.ceil(total / pageSize)) : 1,

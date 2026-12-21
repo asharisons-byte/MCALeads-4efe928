@@ -65,6 +65,10 @@ interface ImportResultSummaryState {
   skippedDuplicates: Array<{ businessName?: string; serialNo?: string; reason?: string; existingLead?: any }>;
   mergedLeads: Array<{ businessName?: string; existingBusinessName?: string; serialNo?: string; mergedFields?: string[] }>;
   error?: string;
+  processedRows?: number;
+  totalRows?: number;
+  remainingRows?: number;
+  failedCount?: number;
 }
 
 export const ImportModal: React.FC<ImportModalProps> = ({
@@ -362,6 +366,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         ],
         mergedLeads: Array.isArray(serverResult?.mergedLeads) ? serverResult.mergedLeads : [],
         error: typeof serverResult?.error === 'string' ? serverResult.error : undefined,
+        processedRows: serverResult?.processedRows,
+        totalRows: serverResult?.totalRows ?? rawRows.length,
+        remainingRows: serverResult?.remainingRows,
+        failedCount: serverResult?.failedCount ?? 0,
       });
     } catch (err: any) {
       setImportedLeads([]);
@@ -1199,6 +1207,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 <div className="flex justify-between text-slate-400">
                   <span>Merged (Non-Destructive Enrichment):</span>
                   <span className="font-bold text-indigo-400">{importSummary?.mergedCount ?? 0}</span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Rows Processed:</span>
+                  <span className="font-bold text-white">{importSummary?.processedRows ?? importSummary?.totalRows ?? 0} of {importSummary?.totalRows ?? 0}</span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Remaining / Errors:</span>
+                  <span className="font-bold text-rose-300">{importSummary?.remainingRows ?? 0} / {importSummary?.failedCount ?? 0}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
                   <span>Average Score:</span>

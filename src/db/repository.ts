@@ -1117,6 +1117,30 @@ async function initDatabaseDefaultsInner() {
 // ==========================================
 // 2. LEADS REPOSITORY
 // ==========================================
+/** Table fields only — excludes raw_payload jsonb (the fat column). */
+export const LEAD_LIST_COLUMNS = {
+  id: schema.leads.id, leadId: schema.leads.leadId, organizationId: schema.leads.organizationId,
+  businessName: schema.leads.businessName, contactName: schema.leads.contactName,
+  phone: schema.leads.phone, phoneE164: schema.leads.phoneE164, email: schema.leads.email,
+  website: schema.leads.website, yelpUrl: schema.leads.yelpUrl, industry: schema.leads.industry,
+  serviceCategory: schema.leads.serviceCategory, niche: schema.leads.niche, address: schema.leads.address,
+  city: schema.leads.city, county: schema.leads.county, stateRegion: schema.leads.stateRegion,
+  country: schema.leads.country, postalCode: schema.leads.postalCode,
+  googleMapsUrl: schema.leads.googleMapsUrl, googlePlaceId: schema.leads.googlePlaceId,
+  leadSource: schema.leads.leadSource, leadStatus: schema.leads.leadStatus,
+  leadScore: schema.leads.leadScore, estimatedRetainer: schema.leads.estimatedRetainer,
+  estimatedValue: schema.leads.estimatedValue, ownershipType: schema.leads.ownershipType,
+  assignedTo: schema.leads.assignedTo, assignedUserId: schema.leads.assignedUserId,
+  ccbLicenseNumber: schema.leads.ccbLicenseNumber, isHotTarget: schema.leads.isHotTarget,
+  doNotContact: schema.leads.doNotContact, opportunityAngle: schema.leads.opportunityAngle,
+  recommendedService: schema.leads.recommendedService,
+  normalizedPhone: schema.leads.normalizedPhone, normalizedDomain: schema.leads.normalizedDomain,
+  normalizedNameCity: schema.leads.normalizedNameCity,
+  createdAt: schema.leads.createdAt, updatedAt: schema.leads.updatedAt,
+  archivedAt: schema.leads.archivedAt, deletedAt: schema.leads.deletedAt,
+  firstConnectionAttempt: schema.leads.firstConnectionAttempt,
+};
+
 export async function getDbLeads(params: {
   search?: string;
   status?: string;
@@ -1128,6 +1152,8 @@ export async function getDbLeads(params: {
   organizationId?: number;
   limit?: number;
   offset?: number;
+  /** List view: select table fields only, never raw_payload. */
+  slim?: boolean;
 }) {
   // initInMemoryDefaults() removed - was seeding fake CCB data causing contamination
 
@@ -1141,7 +1167,9 @@ export async function getDbLeads(params: {
 
       if (params.organizationId !== undefined && params.organizationId !== null) {
         const orgId = Number(params.organizationId);
-        conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${orgId}`);
+        conditions.push(orgId === 1
+          ? sql`(${schema.leads.organizationId} = 1 OR ${schema.leads.organizationId} IS NULL)`
+          : eq(schema.leads.organizationId, orgId));
       }
 
       if (params.search && params.search.trim()) {
@@ -1186,14 +1214,14 @@ export async function getDbLeads(params: {
 
       const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-      let query = db.select().from(schema.leads).$dynamic();
+      let query = (params.slim ? db.select(LEAD_LIST_COLUMNS) : db.select()).from(schema.leads).$dynamic();
       if (whereClause) {
         query = query.where(whereClause);
       }
       
       const rows = await query
         .orderBy(desc(schema.leads.createdAt), desc(schema.leads.leadScore))
-        .limit(params.limit || 25000)
+        .limit(Math.min(params.limit || 25000, 25000))
         .offset(params.offset || 0);
 
       return rows || [];
@@ -1262,15 +1290,30 @@ export async function getDbLeads(params: {
   });
 
   const offset = params.offset || 0;
-  const limit = params.limit || 25000;
-  return filtered.slice(offset, offset + limit);
+  const limit = Math.min(params.limit || 25000, 25000);
+  const pageRows = filtered.slice(offset, offset + limit);
+  return params.slim ? pageRows.map(({ rawPayload, ...rest }: any) => rest) : pageRows;
 }
 
 /**
  * MCA-026: true filtered total for server-side pagination (the list
  * endpoint previously reported leads.length, wrong under limit/offset).
  */
+const leadsCountCache = new Map<string, { n: number; at: number }>();
 export async function getDbLeadsCount(params: {
+  search?: string; status?: string; niche?: string; city?: string;
+  isHotTarget?: boolean; assignedTo?: string; assignedUserId?: number;
+  organizationId?: number;
+}): Promise<number> {
+  const cacheKey = JSON.stringify(params);
+  const cached = leadsCountCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30_000) return cached.n;
+  const n = await getDbLeadsCountUncached(params);
+  leadsCountCache.set(cacheKey, { n, at: Date.now() });
+  return n;
+}
+
+async function getDbLeadsCountUncached(params: {
   search?: string; status?: string; niche?: string; city?: string;
   isHotTarget?: boolean; assignedTo?: string; assignedUserId?: number;
   organizationId?: number;
@@ -1278,7 +1321,10 @@ export async function getDbLeadsCount(params: {
   if (isDbConfigured && db) {
     const conditions: any[] = [sql`${schema.leads.deletedAt} IS NULL`];
     if (params.organizationId != null) {
-      conditions.push(sql`COALESCE(${schema.leads.organizationId}, 1) = ${Number(params.organizationId)}`);
+      const oid = Number(params.organizationId);
+      conditions.push(oid === 1
+        ? sql`(${schema.leads.organizationId} = 1 OR ${schema.leads.organizationId} IS NULL)`
+        : eq(schema.leads.organizationId, oid));
     }
     if (params.search?.trim()) {
       const q = `%${params.search.trim()}%`;
@@ -1303,6 +1349,41 @@ export async function getDbLeadsCount(params: {
   }
   const all = await getDbLeads({ ...params, limit: 25000, offset: 0 });
   return all.length;
+}
+
+/** Pipeline stage counts: ONE aggregate query, 30s cache. */
+const stageCountsCache = new Map<string, { counts: Record<string, number>; at: number }>();
+export async function getDbLeadStageCounts(
+  organizationId: number,
+  assignedUserId?: number
+): Promise<Record<string, number>> {
+  const key = `${organizationId}:${assignedUserId || ''}`;
+  const cached = stageCountsCache.get(key);
+  if (cached && Date.now() - cached.at < 30_000) return cached.counts;
+  let counts: Record<string, number> = {};
+  if (isDbConfigured && db) {
+    const rows: any = await db
+      .select({ status: schema.leads.leadStatus, n: sql<number>`count(*)::int` })
+      .from(schema.leads)
+      .where(and(
+        sql`${schema.leads.deletedAt} IS NULL`,
+        organizationId === 1
+          ? sql`(${schema.leads.organizationId} = 1 OR ${schema.leads.organizationId} IS NULL)`
+          : eq(schema.leads.organizationId, organizationId),
+        ...(assignedUserId ? [eq(schema.leads.assignedUserId, assignedUserId)] : [])
+      ))
+      .groupBy(schema.leads.leadStatus);
+    for (const r of rows) counts[String(r.status || 'New Lead')] = Number(r.n || 0);
+  } else {
+    for (const l of inMemoryLeads) {
+      if (l.deletedAt || Number(l.organizationId ?? 1) !== organizationId) continue;
+      if (assignedUserId && Number(l.assignedUserId) !== assignedUserId) continue;
+      const st = String(l.leadStatus || 'New Lead');
+      counts[st] = (counts[st] || 0) + 1;
+    }
+  }
+  stageCountsCache.set(key, { counts, at: Date.now() });
+  return counts;
 }
 
 /**
@@ -5748,7 +5829,7 @@ export async function batchImportDbLeads(
       await tx.execute(sql`SELECT pg_advisory_xact_lock(9042101)`);
 
       const sessionActiveLeads: any[] = await tx
-        .select()
+        .select(LEAD_LIST_COLUMNS)
         .from(schema.leads)
         .where(
           and(

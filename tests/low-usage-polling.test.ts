@@ -60,7 +60,7 @@ test('counts endpoint + cache headers + leads default page cap', () => {
   assert.match(routes, /'\/sms\/counts'/);
   assert.match(routes, /private, max-age=45/);
   const leadRoutes = read('src/routes/databaseRoutes.ts');
-  assert.match(leadRoutes, /DEFAULT_LEADS_PAGE_SIZE = 500/);
+  assert.match(leadRoutes, /DEFAULT_LEADS_PAGE_SIZE = 100/);
   const vercel = JSON.parse(read('vercel.json'));
   for (const c of vercel.crons) assert.match(c.schedule, /^0 \d+ \* \* \*$/, 'crons daily only');
 });
