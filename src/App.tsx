@@ -73,6 +73,7 @@ import { getFollowUpTasks } from './services/callIntelligenceService';
 import { getAIApprovals, recalculateAndUpdateLeadScore } from './services/aiWorkforceService';
 import {
   getLeads,
+  lastLeadsMeta,
   getLastLeadsFetchError,
   getLastLeadUpdateError,
   clearAllLeads,
@@ -170,9 +171,17 @@ export function App() {
   );
   const [targetSmsThread, setTargetSmsThread] = useState<{ lead: Lead; nonce: number } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
+  const [leadsTotal, setLeadsTotal] = useState(0);
+  const [leadStageCounts, setLeadStageCounts] = useState<Record<string, number>>({});
+  const loadLeadsPage = async (page: number, stages: string[] = filters.stages, search: string = searchQuery) => {
+    const fresh = await getLeads({ page, pageSize: 100, status: stages.length ? stages.join(',') : undefined, search: search.trim() || undefined });
+    setLeads(fresh); setLeadsTotal(lastLeadsMeta.total); setLeadStageCounts(lastLeadsMeta.stageCounts);
+    return fresh;
+  };
   const [filters, setFilters] = useState<{ stages: string[], locations: string[] }>({ stages: [], locations: [] });
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
+  useEffect(() => { if (lastLeadsMeta.total > 0) { setLeadsTotal(lastLeadsMeta.total); setLeadStageCounts(lastLeadsMeta.stageCounts); } }, [leads]);
   const leadsRef = useRef<Lead[]>(leads);
   leadsRef.current = leads;
   const optimisticContactedRef = useRef<
@@ -1783,7 +1792,7 @@ export function App() {
           }}
           notificationsCount={activities.length}
           filters={filters}
-          onFilterChange={setFilters}
+          onFilterChange={(f:any)=>{setFilters(f); setCurrentPage(1); loadLeadsPage(1, f.stages||[]);}}
           leads={leads}
           onOpenSmsConversation={handleOpenSmsConversationFromHeader}
         />
@@ -2067,7 +2076,9 @@ export function App() {
                 refreshUnreadSms();
               }}
               currentPage={currentPage}
-              onPageChange={setCurrentPage}
+              onPageChange={(pg:number)=>{setCurrentPage(pg); loadLeadsPage(pg);}}
+              serverTotal={leadsTotal}
+              stageCounts={leadStageCounts}
               globalSearchQuery={searchQuery}
               globalFilters={filters}
             />

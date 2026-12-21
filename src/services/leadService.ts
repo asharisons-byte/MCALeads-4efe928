@@ -232,7 +232,8 @@ export async function syncWithDatabase(): Promise<Lead[]> {
 }
 
 // Get all leads from Neon database (deduplicated across concurrent callers)
-export async function getLeads(): Promise<Lead[]> {
+export let lastLeadsMeta: { total: number; stageCounts: Record<string, number>; page: number; pageSize: number; totalPages: number } = { total: 0, stageCounts: {}, page: 1, pageSize: 100, totalPages: 1 };
+export async function getLeads(options: { page?: number; pageSize?: number; status?: string; search?: string } = {}): Promise<Lead[]> {
   if (inFlightGetLeadsPromise) {
     return await inFlightGetLeadsPromise;
   }
@@ -242,13 +243,17 @@ export async function getLeads(): Promise<Lead[]> {
       const token = await getAuthToken();
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      const res = await fetch('/api/leads?pageSize=100', { headers });
+      const qs = new URLSearchParams({ page: String(options.page||1), pageSize: String(options.pageSize||100) });
+      if (options.status) qs.set('status', options.status);
+      if (options.search) qs.set('search', options.search);
+      const res = await fetch(`/api/leads?${qs.toString()}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.leads)) {
           lastLeadsFetchError = null;
           dbSyncStatus = 'connected';
           lastDbSyncTime = new Date().toISOString();
+          lastLeadsMeta = { total: Number(data.total||0), stageCounts: data.stageCounts||{}, page: Number(data.page||1), pageSize: Number(data.pageSize||100), totalPages: Number(data.totalPages||1) };
           return data.leads.map((l: any) => mapDbLeadToModel(l));
         }
         lastLeadsFetchError = 'Unexpected /api/leads response format';
@@ -282,7 +287,7 @@ export async function getLeadsPage(options: {
   status?: string;
   niche?: string;
   city?: string;
-} = {}): Promise<{ leads: Lead[]; total: number; page: number; pageSize: number; totalPages: number }> {
+} = {}): Promise<{ leads: Lead[]; total: number; page: number; pageSize: number; totalPages: number; stageCounts: Record<string, number> }> {
   const token = await getAuthToken();
   const headers: Record<string, string> = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -302,6 +307,7 @@ export async function getLeadsPage(options: {
     page: Number(data.page || 1),
     pageSize: Number(data.pageSize || options.pageSize || 100),
     totalPages: Number(data.totalPages || 1),
+    stageCounts: data.stageCounts || {},
   };
 }
 

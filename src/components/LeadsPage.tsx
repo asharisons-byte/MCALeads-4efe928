@@ -88,6 +88,8 @@ interface LeadsPageProps {
   ) => Promise<unknown> | void;
   onRefreshData?: () => void;
   currentPage: number;
+  serverTotal?: number;
+  stageCounts?: Record<string, number>;
   onPageChange: (page: number) => void;
   globalSearchQuery?: string;
   globalFilters?: { stages: string[]; locations: string[] };

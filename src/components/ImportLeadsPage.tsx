@@ -20,6 +20,7 @@ import {
   parseTextToRawData,
   detectColumnMapping,
   analyzeImportRows,
+  analyzeImportRowsRemote,
   convertRowsToLeads,
   downloadDatasetAsXlsx,
   ColumnMapping,
@@ -263,10 +264,14 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
     );
   };
 
-  const handleProceedToPreview = () => {
+  const handleProceedToPreview = async () => {
     setIsProcessing(true);
-    const analysis = analyzeImportRows(rawRows, existingLeads, mappings);
-    setPreviewResult(analysis);
+    try {
+      const analysis = await analyzeImportRowsRemote(rawRows, mappings);
+      setPreviewResult(analysis);
+    } catch {
+      setPreviewResult(analyzeImportRows(rawRows, existingLeads, mappings));
+    }
     setApprovedPossibleIndices(new Set());
     setIsProcessing(false);
     setStep(3);
@@ -291,16 +296,8 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
       (d) => !approvedPossibleIndices.has(d.rowIndex)
     );
     const unapprovedPossibleSet = new Set(unapprovedPossible.map((d) => d.rowIndex));
-    const fatalErrorRowSet = new Set(
-      rawRows
-        .map((_, idx) => idx)
-        .filter(
-          (idx) =>
-            !analysis.newRowIndices.includes(idx) &&
-            !analysis.confirmedDuplicates.some((d) => d.rowIndex === idx) &&
-            !analysis.possibleDuplicates.some((d) => d.rowIndex === idx)
-        )
-    );
+    const accounted = new Set<number>([...analysis.newRowIndices, ...analysis.confirmedDuplicates.map((d) => d.rowIndex), ...analysis.possibleDuplicates.map((d) => d.rowIndex)]);
+    const fatalErrorRowSet = new Set(rawRows.map((_, idx) => idx).filter((idx) => !accounted.has(idx) && analysis.fatalErrorCount > 0 && !String((rawRows[idx] as any)?.['Business Name'] || (rawRows[idx] as any)?.business_name || '').trim()));
 
     const rowsToSubmit: Record<string, any>[] = [];
     const submitAllowPossibleIndices: number[] = [];
@@ -756,7 +753,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
             <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-center">
               <div className="text-[10px] text-amber-400 uppercase font-semibold">Duplicates</div>
               <div className="text-xl font-bold text-amber-300 font-mono mt-1">
-                {previewResult.potentialDuplicates.length}
+                {(previewResult.confirmedDuplicateCount ?? previewResult.confirmedDuplicates.length) + (previewResult.possibleDuplicateCount ?? previewResult.possibleDuplicates.length)}
               </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-center">
@@ -786,7 +783,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                 <span className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 text-amber-400" />
                   <span>
-                    {previewResult.confirmedDuplicates.length} Existing Lead Match
+                    {previewResult.confirmedDuplicateCount ?? previewResult.confirmedDuplicates.length} Existing Lead Match
                     {previewResult.confirmedDuplicates.length === 1 ? '' : 'es'} (Duplicate-Protected)
                   </span>
                 </span>
@@ -820,7 +817,7 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
                 <span className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4" />
                   <span>
-                    {previewResult.possibleDuplicates.length} Possible Duplicate
+                    {previewResult.possibleDuplicateCount ?? previewResult.possibleDuplicates.length} Possible Duplicate
                     {previewResult.possibleDuplicates.length === 1 ? '' : 's'} (Manual Review)
                   </span>
                 </span>

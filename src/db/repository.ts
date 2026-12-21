@@ -23,6 +23,9 @@ import {
 } from '../utils/leadSelection.js';
 import {
   findDuplicateMatches,
+  buildDedupIndex,
+  addToDedupIndex,
+  findDuplicateMatchesIndexed,
   buildDuplicateAuditReport,
   choosePrimaryAndMergePayload,
   extractLeadDedupSnapshot,
@@ -1189,7 +1192,8 @@ export async function getDbLeads(params: {
       }
 
       if (params.status && params.status !== 'All') {
-        conditions.push(eq(schema.leads.leadStatus, params.status));
+        const stages = params.status.split(',').map((x) => x.trim()).filter(Boolean);
+        conditions.push(stages.length > 1 ? inArray(schema.leads.leadStatus, stages) : eq(schema.leads.leadStatus, stages[0]));
       }
 
       if (params.niche && params.niche !== 'All') {
@@ -1335,7 +1339,7 @@ async function getDbLeadsCountUncached(params: {
         ilike(schema.leads.leadId, q), ilike(schema.leads.yelpUrl, q)
       ));
     }
-    if (params.status && params.status !== 'All') conditions.push(eq(schema.leads.leadStatus, params.status));
+    if (params.status && params.status !== 'All') { const st=params.status.split(',').map((x)=>x.trim()).filter(Boolean); conditions.push(st.length>1?inArray(schema.leads.leadStatus,st):eq(schema.leads.leadStatus,st[0])); }
     if (params.niche && params.niche !== 'All') conditions.push(ilike(schema.leads.niche, `%${params.niche}%`));
     if (params.city && params.city !== 'All') conditions.push(ilike(schema.leads.city, `%${params.city}%`));
     if (params.isHotTarget) conditions.push(eq(schema.leads.isHotTarget, true));
@@ -1384,6 +1388,50 @@ export async function getDbLeadStageCounts(
   }
   stageCountsCache.set(key, { counts, at: Date.now() });
   return counts;
+}
+
+
+/** Import preview: hash dedupe O(candidates+existing), counts + capped sample. */
+export function previewImportDuplicatesPure(candidates: any[], existing: any[], offset = 0, priorCandidates: any[] = []) {
+  const idx = buildDedupIndex(existing || []);
+  for (const prior of priorCandidates || []) {
+    if (prior?.business_name) addToDedupIndex(idx, { ...prior, _isSessionRow: true });
+  }
+  let confirmedCount=0, possibleCount=0, fatalCount=0, missingContactCount=0, missingWebsiteCount=0;
+  const newRowIndices: number[] = []; const sampleDuplicates: any[] = [];
+  (candidates||[]).forEach((c:any, i:number) => {
+    const rowIndex = offset + i;
+    if (!String(c?.business_name||'').trim()) { fatalCount++; return; }
+    if (!c.phone && !c.email) missingContactCount++;
+    if (!c.website || String(c.website).toLowerCase().includes('no website')) missingWebsiteCount++;
+    const dup = findDuplicateMatchesIndexed(c, idx);
+    const m = dup.confirmedMatch || dup.possibleMatches[0];
+    if (m) {
+      if (dup.confirmedMatch) confirmedCount++; else possibleCount++;
+      if (sampleDuplicates.length < 100) sampleDuplicates.push({
+        rowIndex, classification: m.classification, serialNo: m.serialNo,
+        isIntraBatch: Boolean((m.existingLead.rawRecord as any)?._isSessionRow),
+        existingLead: m.existingLead.rawRecord || m.existingLead,
+        matchReason: m.reason, matchedFields: m.matchedFields, similarity: m.confidence,
+      });
+      return;
+    }
+    newRowIndices.push(rowIndex);
+    addToDedupIndex(idx, { ...c, _isSessionRow: true });
+  });
+  return { confirmedCount, possibleCount, fatalCount, missingContactCount, missingWebsiteCount, newRowIndices, sampleDuplicates };
+}
+export async function previewImportDuplicates(organizationId: number, candidates: any[], offset=0, priorCandidates: any[] = []) {
+  let existing: any[] = [];
+  if (isDbConfigured && db) {
+    existing = await db.select(LEAD_LIST_COLUMNS).from(schema.leads).where(and(
+      sql`${schema.leads.deletedAt} IS NULL`,
+      organizationId === 1 ? sql`(${schema.leads.organizationId} = 1 OR ${schema.leads.organizationId} IS NULL)` : eq(schema.leads.organizationId, organizationId)
+    ));
+  } else {
+    existing = inMemoryLeads.filter((l:any)=>!l.deletedAt && Number(l.organizationId??1)===organizationId);
+  }
+  return previewImportDuplicatesPure(candidates, existing, offset, priorCandidates);
 }
 
 /**
