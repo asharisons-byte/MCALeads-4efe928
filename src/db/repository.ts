@@ -8808,6 +8808,87 @@ sql`(${schema.smsMessages.organizationId} = ${userOrgId} OR (${userOrgId} = 1 AN
   return out.slice(0, 200);
 }
 
+export interface DbSmsCounts {
+  total: number; uniqueContractors: number; outbound: number; inbound: number;
+  unreadInbound: number; unlinked: number; optOutCount: number;
+}
+
+/**
+ * Truthful SMS header totals in ONE aggregate query (the UI previously
+ * counted the loaded 200-row page, so it always showed "200"). Scope
+ * mirrors getDbAllSmsMessages: restricted roles see assigned active
+ * leads only; others see their org's messages incl. unlinked (org 1).
+ */
+export async function getDbSmsCounts(
+  user: { id: number; role: string; organizationId?: number | null }
+): Promise<DbSmsCounts> {
+  const empty: DbSmsCounts = { total: 0, uniqueContractors: 0, outbound: 0, inbound: 0, unreadInbound: 0, unlinked: 0, optOutCount: 0 };
+  const restricted = isRestrictedSalesRole(user.role);
+  const userOrgId = user.organizationId != null ? Number(user.organizationId) : undefined;
+  if (userOrgId === undefined || !Number.isInteger(userOrgId) || userOrgId <= 0) return empty;
+  const trackingStartedAt = await ensureSmsReadStatesInitialized();
+
+  if (isDbConfigured && db) {
+    const scope = restricted
+      ? sql`${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId} AND ${schema.leads.assignedUserId} = ${user.id}`
+      : sql`(${schema.smsMessages.organizationId} = ${userOrgId} OR (${userOrgId} = 1 AND ${schema.smsMessages.leadId} IS NULL AND ${schema.smsMessages.organizationId} IS NULL) OR (${schema.leads.id} IS NOT NULL AND ${schema.leads.deletedAt} IS NULL AND COALESCE(${schema.leads.organizationId}, 1) = ${userOrgId}))`;
+    const unreadCond = trackingStartedAt && trackingStartedAt.getTime() > 0
+      ? sql`((${schema.smsReadStates.id} IS NOT NULL AND ${schema.smsReadStates.isRead} = false) OR (${schema.smsReadStates.id} IS NULL AND ${schema.smsMessages.createdAt} > ${trackingStartedAt}))`
+      : sql`(${schema.smsReadStates.id} IS NULL OR ${schema.smsReadStates.isRead} = false)`;
+    const [row] = await db
+      .select({
+        total: sql<number>`COUNT(DISTINCT ${schema.smsMessages.id})::int`,
+        uniqueContractors: sql<number>`COUNT(DISTINCT COALESCE(${schema.smsMessages.leadId}::text, ${schema.smsMessages.phone}))::int`,
+        outbound: sql<number>`COUNT(DISTINCT ${schema.smsMessages.id}) FILTER (WHERE LOWER(${schema.smsMessages.direction}) = 'outbound' AND UPPER(COALESCE(${schema.smsMessages.status}, '')) NOT IN ('FAILED', 'SENDING_FAILED', 'TIMEOUT'))::int`,
+        inbound: sql<number>`COUNT(DISTINCT ${schema.smsMessages.id}) FILTER (WHERE LOWER(${schema.smsMessages.direction}) = 'inbound')::int`,
+        unreadInbound: sql<number>`COUNT(DISTINCT ${schema.smsMessages.id}) FILTER (WHERE LOWER(${schema.smsMessages.direction}) = 'inbound' AND ${unreadCond})::int`,
+        unlinked: sql<number>`COUNT(DISTINCT ${schema.smsMessages.id}) FILTER (WHERE ${schema.leads.id} IS NULL)::int`,
+        optOutCount: sql<number>`(SELECT COUNT(DISTINCT phone_e164)::int FROM sms_opt_outs WHERE organization_id = ${userOrgId} OR organization_id IS NULL)`,
+      })
+      .from(schema.smsMessages)
+      .leftJoin(schema.leads, eq(schema.smsMessages.leadId, schema.leads.id))
+      .leftJoin(schema.smsReadStates, and(
+        eq(schema.smsReadStates.smsMessageId, schema.smsMessages.id),
+        eq(schema.smsReadStates.userId, user.id)
+      ))
+      .where(scope);
+    return {
+      total: Number(row?.total || 0), uniqueContractors: Number(row?.uniqueContractors || 0),
+      outbound: Number(row?.outbound || 0), inbound: Number(row?.inbound || 0),
+      unreadInbound: Number(row?.unreadInbound || 0), unlinked: Number(row?.unlinked || 0),
+      optOutCount: Number(row?.optOutCount || 0),
+    };
+  }
+
+  // In-memory parity
+  const counts = { ...empty };
+  const contractors = new Set<string>();
+  const visit = (m: any, lead: any | null) => {
+    const dir = String(m.direction || '').toLowerCase();
+    counts.total += 1;
+    contractors.add(lead ? String(lead.id) : String(m.phone || ''));
+    if (dir === 'outbound' && !['FAILED', 'SENDING_FAILED', 'TIMEOUT'].includes(String(m.status || '').toUpperCase())) counts.outbound += 1;
+    if (dir === 'inbound') {
+      counts.inbound += 1;
+      const rs = inMemorySmsReadStates.find((r) => r.smsMessageId === m.id && r.userId === user.id);
+      if (!rs || !rs.isRead) counts.unreadInbound += 1;
+    }
+    if (!lead) counts.unlinked += 1;
+  };
+  for (const l of inMemoryLeads) {
+    if (l.deletedAt) continue;
+    if (!canUserAccessLead(user, l)) continue;
+    for (const m of l.sms || []) visit(m, l);
+  }
+  if (!restricted) for (const m of inMemoryOrphanSms) visit(m, null);
+  counts.uniqueContractors = contractors.size;
+  counts.optOutCount = new Set(
+    inMemorySmsOptOuts.filter((o: any) => o.organizationId == null || Number(o.organizationId) === userOrgId)
+      .map((o: any) => o.phoneE164)
+  ).size;
+  return counts;
+}
+
 export async function getDbAllSmsMessages(options?: {
   user?: { id: number; role: string; organizationId?: number | null };
   leadIdentifier?: string | number;

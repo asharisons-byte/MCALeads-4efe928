@@ -76,6 +76,7 @@ import {
   markDbAllSmsMessagesAsRead,
   getDbInboundSms,
   getDbAllSmsMessages,
+  getDbSmsCounts,
   getDbLeadSmsHistory,
   reconcileDbContactedFromSms,
   getDbSmsDiagnostics,
@@ -238,7 +239,7 @@ function setSmsNoStoreHeaders(res: Response): void {
 }
 
 router.get('/sms/unread', requireActiveUser, async (req: AuthRequest, res: Response) => {
-  setSmsNoStoreHeaders(res);
+  res.set('Cache-Control', 'private, max-age=30');
   try {
     const dbUser = req.dbUser!;
 
@@ -435,6 +436,24 @@ router.get('/sms/inbound', requireActiveUser, async (req: AuthRequest, res: Resp
   }
 });
 
+// Truthful header totals: one aggregate query, short private cache.
+const smsCountsCache = new Map<string, { at: number; counts: unknown }>();
+router.get('/sms/counts', requireActiveUser, async (req: AuthRequest, res: Response) => {
+  res.set('Cache-Control', 'private, max-age=45');
+  try {
+    const dbUser = req.dbUser!;
+    const key = `${dbUser.organizationId ?? 1}:${dbUser.id}:${dbUser.role}`;
+    const hit = smsCountsCache.get(key);
+    if (hit && Date.now() - hit.at < 45_000) return res.json({ counts: hit.counts, cached: true });
+    const counts = await getDbSmsCounts(dbUser);
+    smsCountsCache.set(key, { at: Date.now(), counts });
+    return res.json({ counts });
+  } catch (err: any) {
+    console.error('GET /api/sms/counts error:', err);
+    return res.status(500).json({ error: 'Failed to load SMS counts' });
+  }
+});
+
 router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Response) => {
   setSmsNoStoreHeaders(res);
   try {
@@ -443,8 +462,8 @@ router.get('/sms/messages', requireActiveUser, async (req: AuthRequest, res: Res
     const since = req.query.since ? String(req.query.since) : undefined;
     const before = req.query.before ? String(req.query.before) : undefined;
     const leadId = req.query.leadId ? String(req.query.leadId).trim() : undefined;
-    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 200;
-    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 2000) : 200;
+    const parsedLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : 50;
     const messages = await getDbAllSmsMessages({
       user: dbUser,
       leadIdentifier: leadId,

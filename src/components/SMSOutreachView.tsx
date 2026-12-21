@@ -20,6 +20,10 @@ import {
   isSMSMessageUnread,
   sortSMSMessages,
   fetchNoReplySmsArchiveSummary,
+  fetchSmsCounts,
+  loadMoreSMSMessages,
+  refreshSMSMessages,
+  SmsCounts,
   runNoReplySmsArchive,
   updateNoReplySmsArchiveSettings,
   NoReplySmsArchiveSummary,
@@ -142,6 +146,9 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
   const [confirmArchiveMode, setConfirmArchiveMode] = useState<'all' | '3d' | null>(null);
   const [archiveNotice, setArchiveNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [serverCounts, setServerCounts] = useState<SmsCounts | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const canManageAutoArchive = useMemo(() => {
     const roleUpper = String(currentUserRole || '').trim().toUpperCase().replace(/\s+/g, '_');
@@ -193,6 +200,7 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     window.addEventListener('sms-messages-updated', onCacheUpdated);
     window.addEventListener('sms-unread-changed', onUnreadChanged);
     loadArchiveSummary();
+    void fetchSmsCounts().then((c) => { if (c && !cancelled) setServerCounts(c); });
     return () => {
       cancelled = true;
       unsubscribe();
@@ -236,8 +244,9 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
     const fresh = await getSMSMessages(undefined, true);
     setMessages(fresh);
     setOptOuts(getOptOutRegistry());
-    await loadArchiveSummary();
-    if (onRefreshLeads) onRefreshLeads();
+    const c = await fetchSmsCounts(true);
+    if (c) setServerCounts(c);
+    // No full leads refetch after own actions: local state already updated.
   }
 
   async function handleRunNoReplyArchive(mode: 'all' | '3d') {
@@ -461,19 +470,22 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         .filter((m) => m.opt_out_status || m.status === 'OPTED_OUT')
         .map((m) => m.phone_e164 || m.phone_number || m.raw_phone),
     });
-    const optOutRate = outbound > 0 ? ((optOutCount / outbound) * 100).toFixed(1) : '0.0';
-
+    // Truthful totals from server aggregate; loaded page is only a window.
+    const s = serverCounts;
+    const finalOutbound = s ? s.outbound : outbound;
+    const finalOptOut = s ? Math.max(s.optOutCount, optOutCount) : optOutCount;
+    const optOutRate = finalOutbound > 0 ? ((finalOptOut / finalOutbound) * 100).toFixed(1) : '0.0';
     return {
-      total,
-      outbound,
-      inbound,
-      unlinked,
-      unreadInbound,
-      uniqueLeads: uniqueLeadIds.size,
-      optOutCount,
+      total: s ? s.total : total,
+      outbound: finalOutbound,
+      inbound: s ? s.inbound : inbound,
+      unlinked: s ? s.unlinked : unlinked,
+      unreadInbound: s ? s.unreadInbound : unreadInbound,
+      uniqueLeads: s ? s.uniqueContractors : uniqueLeadIds.size,
+      optOutCount: finalOptOut,
       optOutRate,
     };
-  }, [uniqueMessages, optOuts, leads, isMessageUnread, resolveLeadForMessage]);
+  }, [uniqueMessages, optOuts, leads, isMessageUnread, resolveLeadForMessage, serverCounts]);
 
   // Filtered & WhatsApp-style sorted Messages:
   // 1) All unread received (inbound) SMS pinned at the very top (newest first)
@@ -552,6 +564,23 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={async () => {
+              setRefreshing(true);
+              try {
+                await refreshSMSMessages();
+                setMessages(getCachedSMSMessages());
+                const c = await fetchSmsCounts(true);
+                if (c) setServerCounts(c);
+              } finally { setRefreshing(false); }
+            }}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold shadow-md flex items-center gap-2 transition-all disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 text-sky-400 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
           <button
             type="button"
             onClick={() => setIsExportModalOpen(true)}
@@ -1146,6 +1175,25 @@ export const SMSOutreachView: React.FC<SMSOutreachViewProps> = ({
                   );
                 })}
               </div>
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-slate-400">
+              Showing {uniqueMessages.length} of {metrics.total} messages
+            </span>
+            {uniqueMessages.length < metrics.total && (
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={async () => {
+                  setLoadingMore(true);
+                  try { await loadMoreSMSMessages(); setMessages(getCachedSMSMessages()); }
+                  finally { setLoadingMore(false); }
+                }}
+                className="min-h-[44px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold disabled:opacity-50"
+              >
+                {loadingMore ? 'Loading…' : 'Load older messages'}
+              </button>
             )}
           </div>
         </div>
