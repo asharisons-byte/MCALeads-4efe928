@@ -408,6 +408,7 @@ export async function archiveNoReplySmsLeads(params: {
       `);
 
       const historyValues: Array<{
+        organizationId: number;
         leadId: number;
         previousStatus: string;
         newStatus: string;
@@ -417,7 +418,7 @@ export async function archiveNoReplySmsLeads(params: {
         createdAt: Date;
       }> = [];
       const activityValues: Array<{
-        organizationId: number | null;
+        organizationId: number;
         userId: number | null;
         leadId: number;
         activityType: string;
@@ -436,6 +437,7 @@ export async function archiveNoReplySmsLeads(params: {
         const ageDays = Math.max(0, Math.floor((nowMs - firstDate.getTime()) / 86400000));
 
         historyValues.push({
+          organizationId: Number(r.organizationId ?? scopedOrgId ?? 1),
           leadId: numericId,
           previousStatus: prevStatus,
           newStatus: 'Archived',
@@ -446,7 +448,7 @@ export async function archiveNoReplySmsLeads(params: {
         });
 
         activityValues.push({
-          organizationId: r.organizationId ? Number(r.organizationId) : null,
+          organizationId: Number(r.organizationId ?? scopedOrgId ?? 1),
           userId: params.dbUser?.id ? Number(params.dbUser.id) : null,
           leadId: numericId,
           activityType: 'stage_changed',

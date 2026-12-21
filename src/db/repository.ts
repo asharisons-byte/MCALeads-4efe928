@@ -2907,13 +2907,14 @@ export async function bulkUpdateDbLeadStage(params: {
       whereConditions.push(eq(schema.leads.assignedUserId, dbUser.id));
     }
 
-    const previousById = new Map<number, { leadStatus: string; businessName: string; leadId: string }>();
+    const previousById = new Map<number, { leadStatus: string; businessName: string; leadId: string; organizationId: number }>();
     for (const row of authorizedRows) {
       if (typeof row.id === 'number') {
         previousById.set(row.id, {
           leadStatus: String(row.leadStatus || 'New Lead'),
           businessName: String(row.businessName || row.leadId || 'Prospect'),
           leadId: row.leadId ? String(row.leadId) : String(row.id),
+          organizationId: row.organizationId != null ? Number(row.organizationId) : 1,
         });
       }
     }
@@ -2934,9 +2935,11 @@ export async function bulkUpdateDbLeadStage(params: {
           id: schema.leads.id,
           leadId: schema.leads.leadId,
           businessName: schema.leads.businessName,
+          organizationId: schema.leads.organizationId,
         });
 
       const changedHistoryRows: Array<{
+        organizationId: number;
         leadId: number;
         previousStatus: string;
         newStatus: string;
@@ -2945,6 +2948,7 @@ export async function bulkUpdateDbLeadStage(params: {
         reason: string;
       }> = [];
       const changedActivityRows: Array<{
+        organizationId: number;
         userId: number;
         leadId: number;
         activityType: string;
@@ -2959,6 +2963,7 @@ export async function bulkUpdateDbLeadStage(params: {
         const previousStatus = prev?.leadStatus || 'New Lead';
         if (previousStatus !== normalizedStage) {
           changedHistoryRows.push({
+            organizationId: Number(r.organizationId ?? prev?.organizationId ?? dbUser.organizationId ?? 1),
             leadId: Number(r.id),
             previousStatus,
             newStatus: normalizedStage,
@@ -2967,6 +2972,7 @@ export async function bulkUpdateDbLeadStage(params: {
             reason,
           });
           changedActivityRows.push({
+            organizationId: Number(r.organizationId ?? prev?.organizationId ?? dbUser.organizationId ?? 1),
             userId: dbUser.id,
             leadId: Number(r.id),
             activityType: 'stage_changed',
@@ -3036,6 +3042,7 @@ export async function bulkUpdateDbLeadStage(params: {
           memLead.statusHistory = memLead.statusHistory || [];
           memLead.statusHistory.unshift({
             id: Date.now() + memLead.statusHistory.length,
+            organizationId: memLead.organizationId != null ? Number(memLead.organizationId) : 1,
             leadId: memLead.id,
             previousStatus: prevStatus,
             newStatus: normalizedStage,
@@ -3046,6 +3053,7 @@ export async function bulkUpdateDbLeadStage(params: {
           });
           inMemoryActivities.unshift({
             id: inMemoryActivities.length + 1,
+            organizationId: memLead.organizationId != null ? Number(memLead.organizationId) : 1,
             userId: dbUser.id,
             leadId: memLead.id,
             activityType: 'stage_changed',
