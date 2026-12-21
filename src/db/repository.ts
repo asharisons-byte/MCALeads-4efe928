@@ -1,6 +1,7 @@
 import { eq, ilike, or, and, desc, asc, sql, inArray } from 'drizzle-orm';
 import { db, isDbConfigured, getDatabaseDetails } from './index.js';
 import { withOrganizationTransaction, runWithServiceContext } from './rls.js';
+import { normalizeSmsTextForDedupe } from '../utils/smsTextNormalize.js';
 import * as schema from './schema.js';
 import { OREGON_CCB_LEADS } from '../data/ccbLeadsData.js';
 import { TeamMemberPerformance } from '../types.js';
@@ -4570,7 +4571,7 @@ export async function finalizeDbSmsSendAttempt(
         })
         .where(eq(schema.smsSendAttempts.id, attemptId));
     } catch (err: any) {
-      console.warn('[SMS Send Attempts] DB finalize warning:', err?.message);
+      console.warn('[SMS Send Attempts] DB finalize warning:', formatSmsPersistErrorForLog(err));
     }
   }
 
@@ -4887,7 +4888,7 @@ export async function recordDbSmsSendAttempt(params: {
         Object.assign(attemptRecord, inserted, { status: cleanStatus, isSendAttempt: true });
       }
     } catch (err: any) {
-      console.warn('[SMS Send Attempts] DB insert warning:', err?.message);
+      console.warn('[SMS Send Attempts] DB insert warning:', formatSmsPersistErrorForLog(err));
     }
   }
 
@@ -5157,12 +5158,17 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
               and(
                 scopeCond,
                 sql`LOWER(COALESCE(${schema.smsMessages.direction}, 'outbound')) = ${normalizedDirection}`,
-                sql`TRIM(COALESCE(${schema.smsMessages.message}, '')) = ${trimmedMessage}`,
                 sql`COALESCE(${schema.smsMessages.sentAt}, ${schema.smsMessages.createdAt}) BETWEEN ${windowStart} AND ${windowEnd}`
               )
             )
-            .limit(1);
-          if (dupCandidates[0]) {
+            .limit(20);
+          const dupMatch = dupCandidates.find(
+            (c: any) =>
+              normalizeSmsTextForDedupe(c.message) ===
+              normalizeSmsTextForDedupe(trimmedMessage)
+          );
+          if (dupMatch) {
+            dupCandidates[0] = dupMatch;
             if (normalizedDirection === 'outbound' && resolvedLeadDbId !== null) {
               if (isFailedSmsStatus(dupCandidates[0].status)) {
                 await markDbLeadFailSms(resolvedLeadDbId, {
@@ -5181,7 +5187,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
           }
         }
       } catch (err: any) {
-        console.warn('addDbLeadSms idempotency check warning:', err?.message);
+        console.warn('addDbLeadSms idempotency check warning:', formatSmsPersistErrorForLog(err));
       }
     }
 
@@ -5193,7 +5199,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       const mTs = parseDateSafe(m.sentAt || m.createdAt)?.getTime() || 0;
       if (mDir !== normalizedDirection || Math.abs(mTs - now.getTime()) > 120_000) return false;
       if (trimmedMessage !== '') {
-        return String(m.message || '').trim() === trimmedMessage;
+        return normalizeSmsTextForDedupe(m.message) === normalizeSmsTextForDedupe(trimmedMessage);
       }
       return (
         normalizedMedia.length > 0 &&
@@ -5395,7 +5401,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
           )
         `);
       } catch (actErr: any) {
-        console.warn('addDbLeadSms activity DB insert warning:', actErr?.message);
+        console.warn('addDbLeadSms activity DB insert warning:', formatSmsPersistErrorForLog(actErr));
       }
     }
 
@@ -5410,7 +5416,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
         channel: 'SMS',
         timestamp: now,
       }).catch((err: any) => {
-        console.warn('addDbLeadSms markDbLeadContacted warning:', err?.message);
+        console.warn('addDbLeadSms markDbLeadContacted warning:', formatSmsPersistErrorForLog(err));
       });
     } else if (isOutboundFailed && targetLeadRef !== undefined && targetLeadRef !== null && String(targetLeadRef).trim() !== '') {
       await markDbLeadFailSms(targetLeadRef, {
@@ -5446,7 +5452,7 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
       isOptOut: normalizedStatus.toUpperCase() === 'OPTED_OUT',
       organizationId: lead?.organizationId ?? smsData?.user?.organizationId ?? null,
     }).catch((err: any) => {
-      console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', err?.message);
+      console.warn('addDbLeadSms markSmsConversationNeedsAnalysis warning:', formatSmsPersistErrorForLog(err));
     });
 
     return persistedSms;
@@ -6684,7 +6690,7 @@ export async function findLeadByPhone(phone: string, organizationId?: number) {
 
       return null;
     } catch (error: any) {
-      console.warn('[findLeadByPhone] DB lookup error:', error?.message);
+      console.warn('[findLeadByPhone] DB lookup error:', formatSmsPersistErrorForLog(error));
     }
   }
 

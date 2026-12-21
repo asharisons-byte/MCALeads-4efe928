@@ -71,6 +71,12 @@ import {
   MIGRATION_0018_SQL,
   MIGRATION_0018_TABLES,
 } from './migrations/sql0018.generated.js';
+import {
+  MIGRATION_0019_SHA256,
+  MIGRATION_0019_SOURCE_FILE,
+  MIGRATION_0019_SQL,
+  MIGRATION_0019_TABLES,
+} from './migrations/sql0019.generated.js';
 
 export interface RegisteredMigration {
   id: string;
@@ -155,6 +161,15 @@ export const MIGRATION_REGISTRY: Record<string, RegisteredMigration> = {
     sha256: MIGRATION_0018_SHA256,
     tables: MIGRATION_0018_TABLES,
     sql: MIGRATION_0018_SQL,
+  },
+  // 0019: merge exact duplicate sms_messages (one send, curly vs
+  // straight apostrophe), keep DELIVERED/lead-linked/earliest.
+  '0019': {
+    id: '0019',
+    sourceFile: MIGRATION_0019_SOURCE_FILE,
+    sha256: MIGRATION_0019_SHA256,
+    tables: MIGRATION_0019_TABLES,
+    sql: MIGRATION_0019_SQL,
   },
 };
 

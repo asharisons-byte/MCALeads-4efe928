@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { formatSmsPersistErrorForLog } from '../server/smsPersist.js';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db, isDbConfigured } from './index.js';
 import * as schema from './schema.js';
@@ -221,7 +222,7 @@ export async function ensureSmsConversationAnalysesInitialized(): Promise<void> 
           `)
         );
       } catch (err: any) {
-        console.warn('[Sophia SMS Analyzer] Schema init warning:', err?.message);
+        console.warn('[Sophia SMS Analyzer] Schema init warning:', formatSmsPersistErrorForLog(err));
         smsConversationAnalysesInitPromise = null;
       }
     })();
@@ -350,7 +351,7 @@ export async function markSmsConversationNeedsAnalysis(params: {
       }
       return;
     } catch (err: any) {
-      console.warn('[Sophia SMS Analyzer] DB dirty-mark warning:', err?.message);
+      console.warn('[Sophia SMS Analyzer] DB dirty-mark warning:', formatSmsPersistErrorForLog(err));
     }
   }
 
@@ -434,7 +435,7 @@ async function fetchStoredAnalysisRows(): Promise<any[]> {
     try {
       return await db.select().from(schema.smsConversationAnalyses);
     } catch (err: any) {
-      console.warn('[Sophia SMS Analyzer] Failed to read DB analyses:', err?.message);
+      console.warn('[Sophia SMS Analyzer] Failed to read DB analyses:', formatSmsPersistErrorForLog(err));
     }
   }
   return [...inMemorySmsConversationAnalyses];
@@ -672,7 +673,7 @@ export async function collectSmsConversationsForAnalysis(options?: {
 
       return conversations;
     } catch (err: any) {
-      console.warn('[Sophia SMS Analyzer] DB conversation scan fallback:', err?.message);
+      console.warn('[Sophia SMS Analyzer] DB conversation scan fallback:', formatSmsPersistErrorForLog(err));
     }
   }
 
@@ -932,7 +933,7 @@ export async function claimSmsConversationForAnalysis(
       }
       return { claimed: true, existingRow: rows[0] };
     } catch (err: any) {
-      console.warn('[Sophia SMS Analyzer] DB claim warning:', err?.message);
+      console.warn('[Sophia SMS Analyzer] DB claim warning:', formatSmsPersistErrorForLog(err));
     }
   }
 
@@ -1033,7 +1034,7 @@ export async function saveSmsConversationAnalysisResult(
           })
           .where(eq(schema.leads.id, conv.leadId));
       } catch (err: any) {
-        console.warn('[Sophia SMS Analyzer] Opt-out lead sync warning:', err?.message);
+        console.warn('[Sophia SMS Analyzer] Opt-out lead sync warning:', formatSmsPersistErrorForLog(err));
       }
     }
     const { leads: memLeads } = getInMemorySmsRepositoryRefs();
@@ -1127,7 +1128,7 @@ export async function saveSmsConversationAnalysisResult(
 
       return updated;
     } catch (err: any) {
-      console.error('[Sophia SMS Analyzer] Failed to save DB analysis:', err?.message);
+      console.error('[Sophia SMS Analyzer] Failed to save DB analysis:', formatSmsPersistErrorForLog(err));
       throw err;
     }
   }
@@ -1243,7 +1244,7 @@ export async function markSmsConversationAnalysisFailed(
         });
       return;
     } catch (err: any) {
-      console.warn('[Sophia SMS Analyzer] Failed to record DB failure:', err?.message);
+      console.warn('[Sophia SMS Analyzer] Failed to record DB failure:', formatSmsPersistErrorForLog(err));
     }
   }
 

@@ -62,6 +62,7 @@ import {
   type UsageAlertRecord,
   type UsageMetric,
 } from '../db/usageRepository.js';
+import { formatSmsPersistErrorForLog } from './smsPersist.js';
 import { getAuditStore } from '../db/sprint2Repository.js';
 import { recordAudit, type AuditEntry } from './auditLog.js';
 import type { PlanUsageCaps } from './planCatalogue.js';
@@ -347,7 +348,7 @@ export async function checkUsageCap(params: {
   try {
     totals = await getUsageTotals(params.organizationId, period.key);
   } catch (err: any) {
-    console.error('[usage] cap check could not read usage store:', err?.message || err);
+    console.error('[usage] cap check could not read usage store:', formatSmsPersistErrorForLog(err));
     return deny(
       'USAGE_STORE_UNAVAILABLE',
       'Usage could not be verified against your plan cap; action blocked until metering is available',
@@ -429,13 +430,13 @@ export async function meterUsage(params: {
       env: params.env,
       now: occurredAt,
     }).catch((err: any) =>
-      console.error('[usage] threshold alert evaluation failed:', err?.message || err)
+      console.error('[usage] threshold alert evaluation failed:', formatSmsPersistErrorForLog(err))
     );
     return { recorded: true, duplicate };
   } catch (err: any) {
     console.error(
       `[usage] failed to meter ${params.metric} for org ${params.organizationId}:`,
-      err?.message || err
+      formatSmsPersistErrorForLog(err)
     );
     await auditUsage(
       params.organizationId,
@@ -443,10 +444,10 @@ export async function meterUsage(params: {
       'usage.meter_failed',
       params.metric,
       'error',
-      String(err?.message || err),
+      String(formatSmsPersistErrorForLog(err)),
       { quantity: params.quantity, sourceId: params.sourceId ?? null, periodKey: period.key }
     );
-    return { recorded: false, duplicate: false, error: String(err?.message || err) };
+    return { recorded: false, duplicate: false, error: String(formatSmsPersistErrorForLog(err)) };
   }
 }
 
@@ -600,7 +601,7 @@ export async function meterContactsCreated(params: {
       else recorded += 1;
     } catch (err: any) {
       failed += 1;
-      lastError = String(err?.message || err);
+      lastError = String(formatSmsPersistErrorForLog(err));
     }
   }
   if (failed > 0) {
@@ -625,7 +626,7 @@ export async function meterContactsCreated(params: {
       periodKey: period.key,
       actor: params.actor,
     }).catch((err: any) =>
-      console.error('[usage] threshold alert evaluation failed:', err?.message || err)
+      console.error('[usage] threshold alert evaluation failed:', formatSmsPersistErrorForLog(err))
     );
   }
   return { recorded, duplicates, failed };
@@ -714,7 +715,7 @@ export async function getUsageSummary(
   } catch (err: any) {
     // Honest unconfigured state (e.g. migration 0011 not applied yet):
     // zeros are NOT presented as real usage; storeAvailable says so.
-    console.warn('[usage] summary store unavailable:', err?.message || err);
+    console.warn('[usage] summary store unavailable:', formatSmsPersistErrorForLog(err));
     storeAvailable = false;
     totals = Object.fromEntries(
       ALL_USAGE_METRICS.map((m) => [m, { quantity: 0, eventCount: 0 }])
