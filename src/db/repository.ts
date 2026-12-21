@@ -7,7 +7,10 @@ import { TeamMemberPerformance } from '../types.js';
 import { AppRole, ROLE_DISPLAY_TITLES } from '../constants.js';
 import { normalizeAppRole, formatOwnerDisplay, getDefaultLeadOwner } from '../utils/roleUtils.js';
 import { checkInboundSmsAction } from '../utils/smsOptOut.js';
-import { insertSmsRowWithConflictFallback } from '../server/smsPersist.js';
+import {
+  formatSmsPersistErrorForLog,
+  insertSmsRowWithConflictFallback,
+} from '../server/smsPersist.js';
 import { validateYelpUrl, hasYelpUrlField, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
 import { mapDbLeadRowToLead } from '../utils/leadMapper.js';
 import {
@@ -1639,19 +1642,6 @@ export async function createDbLead(
     options?.organizationId != null
       ? Number(options.organizationId)
       : 1;
-  const candidatePhone = prepared.phoneE164 || prepared.phone;
-  if (candidatePhone) {
-    const optOut = await isPhoneInSmsOptOuts(candidatePhone, targetOrgId);
-    if (optOut.optedOut) {
-      return {
-        _dbSource: 'suppressed' as const,
-        _suppressed: true,
-        optedOut: true,
-        source: optOut.source || 'sms_opt_outs',
-        phone: candidatePhone,
-      };
-    }
-  }
   const nextMemId =
     inMemoryLeads.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 100) + 1;
 
@@ -3967,19 +3957,13 @@ export async function isPhoneInSmsOptOuts(
 
   if (isDbConfigured && db) {
     try {
-      if (phoneE164 || last10) {
-        const phoneMatch =
-          phoneE164 && last10 && last10.length === 10
-            ? sql`(${schema.smsOptOuts.phoneE164} = ${phoneE164} OR right(regexp_replace(coalesce(${schema.smsOptOuts.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10})`
-            : phoneE164
-            ? sql`${schema.smsOptOuts.phoneE164} = ${phoneE164}`
-            : sql`right(regexp_replace(coalesce(${schema.smsOptOuts.phoneE164}, ''), '[^0-9]', '', 'g'), 10) = ${last10}`;
+      if (phoneE164) {
         const optRows = await db
           .select({ source: schema.smsOptOuts.source })
           .from(schema.smsOptOuts)
           .where(
             and(
-              phoneMatch,
+              eq(schema.smsOptOuts.phoneE164, phoneE164),
               organizationId != null
                 ? sql`(${schema.smsOptOuts.organizationId} IS NULL OR ${schema.smsOptOuts.organizationId} = ${Number(organizationId)})`
                 : sql`1=1`
@@ -5297,26 +5281,30 @@ export async function addDbLeadSms(leadId: string | number | null | undefined, s
           }
           throw new Error('Failed to persist SMS to database');
         });
-      let txResult: { inserted: boolean; row: any };
-      try {
-        txResult = await runInsertTx(true);
-      } catch (err: any) {
-        // 42P10: no unique index matching the ON CONFLICT specification
-        // (partial index missing/replaced in this database). The insert
-        // must not be lost over an idempotency-index shape difference:
-        // retry as a plain insert; the pre-insert external-id check
-        // above already guards duplicates in the common path.
-        const isConflictSpecError =
-          err?.code === '42P10' ||
-          /no unique or exclusion constraint matching the ON CONFLICT/i.test(
-            String(err?.message || '')
-          );
-        if (!isConflictSpecError) throw err;
-        console.warn(
-          'addDbLeadSms: partial unique index missing (42P10), retrying plain insert'
-        );
-        txResult = await runInsertTx(false);
-      }
+      // Shared conflict fallback (same as inbound): Drizzle wraps the
+      // pg error, so 42P10 lives on err.cause.code — the previous
+      // flat err.code check never fired live and a delivered manual
+      // SMS 502'd on persistence (21 Dec 2026). Plain-insert retry,
+      // duplicate external id fetches the existing row as persisted.
+      const txResult: { inserted: boolean; row: any } =
+        await insertSmsRowWithConflictFallback(runInsertTx, {
+          fetchExisting: async () => {
+            if (!smsMsg.externalMessageId) return null;
+            const existingRows = await db
+              .select()
+              .from(schema.smsMessages)
+              .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
+              .limit(1);
+            return existingRows[0]
+              ? { inserted: false, row: existingRows[0] }
+              : null;
+          },
+          onConflictFallback: (details) =>
+            console.warn(
+              'addDbLeadSms: ON CONFLICT inference failed, retrying plain insert:',
+              formatSmsPersistErrorForLog(details)
+            ),
+        });
 
       if (!txResult.inserted) {
         wasConflictExisting = true;
@@ -5652,13 +5640,11 @@ export async function batchImportDbLeads(
   let skippedCount = 0;
   let mergedCount = 0;
   let skippedConfirmedCount = 0;
-  let skippedOptOutsCount = 0;
   let possibleDuplicatesCount = 0;
   const insertedIds: (number | string)[] = [];
   const insertedLeads: any[] = [];
   const mergedLeads: any[] = [];
   const skippedDuplicates: any[] = [];
-  const skippedOptOuts: any[] = [];
   const possibleDuplicates: any[] = [];
   const failedInserts: any[] = [];
 
@@ -5757,46 +5743,12 @@ export async function batchImportDbLeads(
           )
         );
 
-      const optedOutLast10Set = new Set<string>();
-      try {
-        const optOutRows: any = await tx.execute(sql`
-          SELECT right(regexp_replace(coalesce(phone_e164, ''), '[^0-9]', '', 'g'), 10) AS last10
-          FROM sms_opt_outs
-          WHERE organization_id IS NULL OR organization_id = ${targetOrgId}
-        `);
-        for (const r of optOutRows?.rows || []) {
-          if (r?.last10 && String(r.last10).length === 10) {
-            optedOutLast10Set.add(String(r.last10));
-          }
-        }
-      } catch (err: any) {
-        console.warn('[Batch Import] sms_opt_outs preload warning:', err?.message);
-      }
-      for (const rowOpt of inMemorySmsOptOuts) {
-        if (rowOpt.organizationId == null || Number(rowOpt.organizationId) === targetOrgId) {
-          const l10 = getPhoneLast10(rowOpt.phoneE164);
-          if (l10) optedOutLast10Set.add(l10);
-        }
-      }
-
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         const bizName = resolveBizName(row);
         if (!bizName) continue;
 
         const payload = buildRowPayload(row, bizName);
-        const rowLast10 = getPhoneLast10(payload.phone_e164 || payload.phone);
-        if (rowLast10 && optedOutLast10Set.has(rowLast10)) {
-          skippedCount++;
-          skippedOptOutsCount++;
-          skippedOptOuts.push({
-            rowIndex: idx,
-            businessName: bizName,
-            phone: payload.phone_e164 || payload.phone,
-            reason: 'Phone number is suppressed in sms_opt_outs',
-          });
-          continue;
-        }
         const dupSummary = findDuplicateMatches(payload, sessionActiveLeads);
 
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
@@ -5979,26 +5931,6 @@ export async function batchImportDbLeads(
         if (!bizName) continue;
 
         const payload = buildRowPayload(row, bizName);
-        const rowPhone = payload.phone_e164 || payload.phone;
-        const rowLast10 = getPhoneLast10(rowPhone);
-        const memOptedOut =
-          Boolean(rowLast10) &&
-          inMemorySmsOptOuts.some(
-            (opt) =>
-              getPhoneLast10(opt.phoneE164) === rowLast10 &&
-              (opt.organizationId == null || Number(opt.organizationId) === targetOrgId)
-          );
-        if (memOptedOut) {
-          skippedCount++;
-          skippedOptOutsCount++;
-          skippedOptOuts.push({
-            rowIndex: idx,
-            businessName: bizName,
-            phone: rowPhone,
-            reason: 'Phone number is suppressed in sms_opt_outs',
-          });
-          continue;
-        }
         const activeMemoryLeads = inMemoryLeads.filter(
           (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
         );
@@ -6174,13 +6106,11 @@ export async function batchImportDbLeads(
     mergedCount,
     duplicatesCount,
     skippedConfirmedCount,
-    skippedOptOutsCount,
     possibleDuplicatesCount,
     failedCount: failedInserts.length,
     leads: insertedLeads,
     mergedLeads,
     skippedDuplicates,
-    skippedOptOuts,
     possibleDuplicates,
     failures: failedInserts,
   };
@@ -6804,7 +6734,19 @@ export async function findLeadByEmail(email: string) {
 }
 
 function isInboundOptOutText(text: string): boolean {
-  return checkInboundSmsAction(text).isOptOut;
+  const trimmed = String(text || '').trim().toUpperCase();
+  if (!trimmed) return false;
+  if (trimmed.includes('STOP TEXTING')) return true;
+  const keywords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'QUIT', 'END', 'REMOVE ME', 'DO NOT TEXT'];
+  return keywords.some(
+    (kw) =>
+      trimmed === kw ||
+      trimmed.startsWith(kw + ' ') ||
+      trimmed.startsWith(kw + '.') ||
+      trimmed.startsWith(kw + '!') ||
+      trimmed.endsWith(' ' + kw) ||
+      trimmed.includes(` ${kw} `)
+  );
 }
 
 export async function recordDbInboundSmsFast(params: {
@@ -6966,7 +6908,24 @@ export async function recordDbInboundSmsFast(params: {
           }
           return null;
         });
-      const txResult = await insertSmsRowWithConflictFallback(runInsertTx);
+      const txResult = await insertSmsRowWithConflictFallback(runInsertTx, {
+        fetchExisting: async () => {
+          if (!smsMsg.externalMessageId) return null;
+          const existingRows = await db
+            .select()
+            .from(schema.smsMessages)
+            .where(eq(schema.smsMessages.externalMessageId, smsMsg.externalMessageId))
+            .limit(1);
+          return existingRows[0]
+            ? { inserted: false, row: existingRows[0] }
+            : null;
+        },
+        onConflictFallback: (details) =>
+          console.warn(
+            '[Inbound SMS] ON CONFLICT inference failed, retrying plain insert:',
+            formatSmsPersistErrorForLog(details)
+          ),
+      });
       if (!txResult.inserted && txResult.row) {
         wasConflictExisting = true;
       }
@@ -7182,6 +7141,8 @@ export async function updateDbSmsDeliveryStatusFast(params: {
   externalMessageId: string;
   providerStatus: string;
   phone?: string;
+  /** Real message text from the webhook payload, when present. */
+  message?: string;
   errorCode?: string | null;
   eventType?: string | null;
 }): Promise<{ updatedSms: any; runFollowUp: () => Promise<void> }> {
@@ -7267,15 +7228,40 @@ export async function updateDbSmsDeliveryStatusFast(params: {
       const existing = existingRows[0];
 
       if (!existing) {
+        // Outbound row missing (persist failure at send time): rebuild
+        // it from the webhook text + send attempt org/lead instead of
+        // an org/lead-less 'Outbound message' placeholder.
+        let attemptOrgId: number | null = null;
+        let attemptLeadId: number | null = null;
+        let attemptPhone: string | null = null;
+        try {
+          const attemptRows = await db
+            .select()
+            .from(schema.smsSendAttempts)
+            .where(eq(schema.smsSendAttempts.externalMessageId, params.externalMessageId))
+            .limit(1);
+          if (attemptRows[0]) {
+            attemptOrgId = attemptRows[0].organizationId ?? null;
+            attemptLeadId = attemptRows[0].leadId ?? null;
+            attemptPhone = attemptRows[0].phoneE164 || attemptRows[0].phone || null;
+          }
+        } catch (attemptErr: any) {
+          console.warn(
+            '[SMS Delivery Webhook] attempt lookup warning:',
+            formatSmsPersistErrorForLog(attemptErr)
+          );
+        }
         const [inserted] = await db
           .insert(schema.smsMessages)
           .values({
+            organizationId: attemptOrgId,
+            leadId: attemptLeadId,
             externalMessageId: params.externalMessageId,
-            phone: params.phone || '+10000000000',
-            message: 'Outbound message',
+            phone: params.phone || attemptPhone || '+10000000000',
+            message: params.message?.trim() ? params.message : 'Outbound message',
             direction: 'Outbound',
             status: mappedStatus,
-            provider: 'Telnyx',
+            provider: 'Telnyx Messaging v2',
             errorCode: cleanErrorCode,
             sentAt: now,
             createdAt: now,
@@ -7283,6 +7269,31 @@ export async function updateDbSmsDeliveryStatusFast(params: {
           })
           .returning();
         dbUpdated = inserted || null;
+      } else if (
+        existing.message === 'Outbound message' &&
+        params.message?.trim()
+      ) {
+        // Repair a placeholder row created by an earlier delivery
+        // webhook once a later event carries the real text.
+        const existingUpper = String(existing?.status || '').trim().toUpperCase();
+        const effectiveStatus =
+          existingUpper === 'DELIVERED' && mappedStatus === 'SENT' ? 'DELIVERED' : mappedStatus;
+        const [updated] = await db
+          .update(schema.smsMessages)
+          .set({
+            message: params.message,
+            status: effectiveStatus,
+            ...(params.phone && existing.phone === '+10000000000'
+              ? { phone: params.phone }
+              : {}),
+            ...(cleanErrorCode ? { errorCode: cleanErrorCode } : {}),
+            ...(effectiveStatus === 'DELIVERED'
+              ? { deliveredAt: existing?.deliveredAt || now }
+              : {}),
+          })
+          .where(eq(schema.smsMessages.externalMessageId, params.externalMessageId))
+          .returning();
+        dbUpdated = updated || null;
       } else {
         const existingUpper = String(existing?.status || '').trim().toUpperCase();
         const effectiveStatus =
@@ -7300,7 +7311,7 @@ export async function updateDbSmsDeliveryStatusFast(params: {
         dbUpdated = updated || null;
       }
     } catch (err: any) {
-      console.warn('[SMS Delivery Webhook] DB update warning:', err?.message);
+      console.warn('[SMS Delivery Webhook] DB update warning:', formatSmsPersistErrorForLog(err));
     }
   }
 
