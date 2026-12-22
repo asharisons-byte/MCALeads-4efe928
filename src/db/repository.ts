@@ -34,6 +34,7 @@ import {
   computeLeadDedupKeys,
   computeNonDestructiveEnrichment,
   canonicalPossiblePairKey,
+  simulateImportDedupe,
 } from '../utils/leadDeduplication.js';
 import {
   __resetInMemorySmsAnalyses,
@@ -1395,42 +1396,37 @@ export async function getDbLeadStageCounts(
 }
 
 
-/** Import preview: hash dedupe O(candidates+existing), counts + capped sample. */
+/**
+ * Import preview: the shared simulateImportDedupe rule, so preview counts
+ * predict batchImportDbLeads counts exactly (new=created, merged=merged,
+ * confirmed+possible=skipped, fatal=errors; sum = file rows).
+ */
 export function previewImportDuplicatesPure(candidates: any[], existing: any[], offset = 0, priorCandidates: any[] = []) {
-  const idx = buildDedupIndex(existing || []);
-  for (const prior of priorCandidates || []) {
-    if (prior?.business_name) addToDedupIndex(idx, { ...prior, _isSessionRow: true });
-  }
-  let confirmedCount=0, possibleCount=0, fatalCount=0, missingContactCount=0, missingWebsiteCount=0;
-  const newRowIndices: number[] = []; const sampleDuplicates: any[] = [];
-  (candidates||[]).forEach((c:any, i:number) => {
-    const rowIndex = offset + i;
-    if (!String(c?.business_name||'').trim()) { fatalCount++; return; }
-    if (!c.phone && !c.email) missingContactCount++;
-    if (!c.website || String(c.website).toLowerCase().includes('no website')) missingWebsiteCount++;
-    const dup = findDuplicateMatchesIndexed(c, idx);
-    const m = dup.confirmedMatch || dup.possibleMatches[0];
-    if (m) {
-      if (dup.confirmedMatch) confirmedCount++; else possibleCount++;
-      if (sampleDuplicates.length < 100) sampleDuplicates.push({
-        rowIndex, classification: m.classification, serialNo: m.serialNo,
-        isIntraBatch: Boolean((m.existingLead.rawRecord as any)?._isSessionRow),
-        existingLead: m.existingLead.rawRecord || m.existingLead,
-        matchReason: m.reason, matchedFields: m.matchedFields, similarity: m.confidence,
-      });
-      return;
-    }
-    newRowIndices.push(rowIndex);
-    addToDedupIndex(idx, { ...c, _isSessionRow: true });
-  });
-  return { confirmedCount, possibleCount, fatalCount, missingContactCount, missingWebsiteCount, newRowIndices, sampleDuplicates };
+  const sim = simulateImportDedupe(candidates, existing, { offset, priorCandidates });
+  return {
+    confirmedCount: sim.confirmedCount,
+    possibleCount: sim.possibleCount,
+    fatalCount: sim.fatalCount,
+    mergedCount: sim.mergedCount,
+    missingContactCount: sim.missingContactCount,
+    missingWebsiteCount: sim.missingWebsiteCount,
+    newRowIndices: sim.newRowIndices,
+    confirmedRowIndices: sim.confirmedRowIndices,
+    possibleRowIndices: sim.possibleRowIndices,
+    fatalRowIndices: sim.fatalRowIndices,
+    mergedRowIndices: sim.mergedRowIndices,
+    sampleDuplicates: sim.sampleDuplicates,
+  };
 }
 export async function previewImportDuplicates(organizationId: number, candidates: any[], offset=0, priorCandidates: any[] = []) {
   let existing: any[] = [];
   if (isDbConfigured && db) {
+    // Same pool as batchImportDbLeads: not soft-deleted, org match with
+    // legacy NULL-org rows belonging to org 1. Archived-but-not-deleted
+    // rows stay in both pools; soft-archived (deleted_at set) in neither.
     existing = await db.select(LEAD_LIST_COLUMNS).from(schema.leads).where(and(
       sql`${schema.leads.deletedAt} IS NULL`,
-      organizationId === 1 ? sql`(${schema.leads.organizationId} = 1 OR ${schema.leads.organizationId} IS NULL)` : eq(schema.leads.organizationId, organizationId)
+      sql`COALESCE(${schema.leads.organizationId}, 1) = ${organizationId}`
     ));
   } else {
     existing = inMemoryLeads.filter((l:any)=>!l.deletedAt && Number(l.organizationId??1)===organizationId);
@@ -5889,14 +5885,20 @@ export async function batchImportDbLeads(
             sql`COALESCE(${schema.leads.organizationId}, 1) = ${targetOrgId}`
           )
         );
+      // Same indexed matcher preview simulates (complete hash keys), so
+      // preview and import classify every row identically.
+      const sessionIndex = buildDedupIndex(sessionActiveLeads);
 
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         const bizName = resolveBizName(row);
-        if (!bizName) continue;
+        if (!bizName) {
+          failedInserts.push({ rowIndex: idx, business_name: '', error: 'Missing business name' });
+          continue;
+        }
 
         const payload = buildRowPayload(row, bizName);
-        const dupSummary = findDuplicateMatches(payload, sessionActiveLeads);
+        const dupSummary = findDuplicateMatchesIndexed(payload, sessionIndex);
 
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
           const matchedMeta = dupSummary.confirmedMatch.existingLead;
@@ -5928,6 +5930,7 @@ export async function batchImportDbLeads(
 
             if (updatedExisting) {
               Object.assign(existingRow, updatedExisting);
+              addToDedupIndex(sessionIndex, existingRow);
               const memMatch = inMemoryLeads.find((l) => String(l.id) === String(existingRow.id));
               if (memMatch) Object.assign(memMatch, updatedExisting);
             }
@@ -6039,6 +6042,7 @@ export async function batchImportDbLeads(
 
           await tx.execute(sql.raw(`RELEASE SAVEPOINT ${spName}`));
           sessionActiveLeads.push(newLead);
+          addToDedupIndex(sessionIndex, newLead);
           inMemoryLeads.unshift({ ...newLead, notes: [], calls: [], emails: [], sms: [], tasks: [], statusHistory: [] });
           validCount++;
           insertedIds.push(newLead.id);
@@ -6072,16 +6076,20 @@ export async function batchImportDbLeads(
     });
   } else {
     await withInMemoryLeadWriteLock(async () => {
+      const activeMemoryLeads = inMemoryLeads.filter(
+        (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
+      );
+      const sessionIndex = buildDedupIndex(activeMemoryLeads);
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         const bizName = resolveBizName(row);
-        if (!bizName) continue;
+        if (!bizName) {
+          failedInserts.push({ rowIndex: idx, business_name: '', error: 'Missing business name' });
+          continue;
+        }
 
         const payload = buildRowPayload(row, bizName);
-        const activeMemoryLeads = inMemoryLeads.filter(
-          (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
-        );
-        const dupSummary = findDuplicateMatches(payload, activeMemoryLeads);
+        const dupSummary = findDuplicateMatchesIndexed(payload, sessionIndex);
 
         if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
           const matchedMeta = dupSummary.confirmedMatch.existingLead;
@@ -6102,6 +6110,7 @@ export async function batchImportDbLeads(
             existingRow.normalizedPhone = safeKeys.normalizedPhone;
             existingRow.normalizedDomain = safeKeys.normalizedDomain;
             existingRow.normalizedNameCity = safeKeys.normalizedNameCity;
+            addToDedupIndex(sessionIndex, existingRow);
 
             duplicatesCount++;
             mergedCount++;
@@ -6217,6 +6226,8 @@ export async function batchImportDbLeads(
           tasks: [],
           statusHistory: [],
         };
+        activeMemoryLeads.push(newLeadRecord);
+        addToDedupIndex(sessionIndex, newLeadRecord);
         inMemoryLeads.unshift(newLeadRecord);
         validCount++;
         insertedIds.push(newLeadRecord.id);
@@ -6255,6 +6266,11 @@ export async function batchImportDbLeads(
     skippedConfirmedCount,
     possibleDuplicatesCount,
     failedCount: failedInserts.length,
+    // Every submitted row lands in exactly one bucket, so processed is
+    // their sum and total is the submitted row count — never a chunk
+    // offset (the 3,108-of-3,108 display bug, 22 Dec 2026).
+    processedRows: insertedIds.length + skippedCount + mergedCount + failedInserts.length,
+    totalRows: rows.length,
     leads: insertedLeads,
     mergedLeads,
     skippedDuplicates,

@@ -206,22 +206,10 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
     setSaveErrorMsg(null);
 
     const unapprovedPossibleSet = new Set<number>(
-      (dedupAnalysis?.possibleDuplicates || [])
-        .filter((d) => !approvedPossibleIndices.has(d.rowIndex))
-        .map((d) => d.rowIndex)
+      (dedupAnalysis?.possibleRowIndices ?? (dedupAnalysis?.possibleDuplicates || []).map((d) => d.rowIndex))
+        .filter((i) => !approvedPossibleIndices.has(i))
     );
-    const fatalSet = new Set<number>(
-      dedupAnalysis
-        ? rawRows
-            .map((_, i) => i)
-            .filter(
-              (i) =>
-                !dedupAnalysis.newRowIndices.includes(i) &&
-                !dedupAnalysis.confirmedDuplicates.some((d) => d.rowIndex === i) &&
-                !dedupAnalysis.possibleDuplicates.some((d) => d.rowIndex === i)
-            )
-        : []
-    );
+    const fatalSet = new Set<number>(dedupAnalysis?.fatalRowIndices ?? []);
 
     const rowsToSubmit: Record<string, any>[] = [];
     const submitAllowPossibleIndices: number[] = [];
@@ -249,6 +237,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
         meta: {
           fileName: 'excel_column_converter.xlsx',
           importedBy: 'Excel Column Converter',
+          rowsCount: rawRows.length,
         },
         allowPossible: submitAllowPossibleIndices.length > 0,
         allowPossibleRowIndices: submitAllowPossibleIndices,
@@ -264,7 +253,7 @@ export const ExcelColumnConverterModal: React.FC<ExcelColumnConverterModalProps>
         (data.skippedDuplicates?.[0]?.existingLead &&
           `${data.skippedDuplicates[0].existingLead.businessName} (ID #${data.skippedDuplicates[0].serialNo || data.skippedDuplicates[0].existingLead.serialNo})`);
       setSaveSuccessMsg(
-        `Processed ${data.processedRows ?? leadsToSave.length} of ${data.totalRows ?? leadsToSave.length} • Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount} • Errors ${data.failedCount ?? 0}${data.remainingRows ? ` • Remaining ${data.remainingRows} — re-upload same file to resume (duplicates skipped)` : ''}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
+        `Processed ${insertedCount + totalSkipped + mergedCount + (data.failedCount ?? 0) + fatalSet.size} of ${rawRows.length} • Imported ${insertedCount} • Skipped ${totalSkipped} duplicate${totalSkipped === 1 ? '' : 's'} • Merged ${mergedCount} • Errors ${(data.failedCount ?? 0) + fatalSet.size}${data.remainingRows ? ` • Remaining ${data.remainingRows} — re-upload same file to resume (duplicates skipped)` : ''}${matchedRef ? ` (matched ${matchedRef})` : ''}.`
       );
       if (onImportComplete) {
         onImportComplete(

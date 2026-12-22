@@ -300,12 +300,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     setImportProgress(15);
 
     const analysis = previewResult || analyzeImportRows(rawRows, existingLeads, mappings);
-    const unapprovedPossible = analysis.possibleDuplicates.filter(
-      (d) => !approvedPossibleIndices.has(d.rowIndex)
-    );
-    const unapprovedPossibleSet = new Set(unapprovedPossible.map((d) => d.rowIndex));
-    const accounted = new Set<number>([...analysis.newRowIndices, ...analysis.confirmedDuplicates.map((d) => d.rowIndex), ...analysis.possibleDuplicates.map((d) => d.rowIndex)]);
-    const fatalErrorRowSet = new Set(rawRows.map((_, idx) => idx).filter((idx) => !accounted.has(idx) && analysis.fatalErrorCount > 0 && !String((rawRows[idx] as any)?.['Business Name'] || (rawRows[idx] as any)?.business_name || '').trim()));
+    // Withhold from the FULL possible/fatal index sets, never the capped
+    // display sample (sample truncation submitted 10 of 28 possible rows
+    // and produced the 3,108-of-3,108 processed display, 22 Dec 2026).
+    const possibleIndices = analysis.possibleRowIndices ?? analysis.possibleDuplicates.map((d) => d.rowIndex);
+    const unapprovedPossibleSet = new Set(possibleIndices.filter((i) => !approvedPossibleIndices.has(i)));
+    const unapprovedPossible = analysis.possibleDuplicates.filter((d) => unapprovedPossibleSet.has(d.rowIndex));
+    const fatalErrorRowSet = new Set(analysis.fatalRowIndices ?? []);
 
     const rowsToSubmit: Record<string, any>[] = [];
     const submitAllowPossibleIndices: number[] = [];
@@ -349,7 +350,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       const inserted = serverResult?.insertedCount ?? 0;
       const merged = serverResult?.mergedCount ?? 0;
       const serverSkipped = serverResult?.skippedCount ?? Math.max(0, (serverResult?.duplicatesCount ?? 0) - merged);
-      const totalSkipped = serverSkipped + localSkippedItems.length;
+      const totalSkipped = serverSkipped + unapprovedPossibleSet.size;
       setImportedLeads(Array.isArray(serverResult?.leads) && serverResult.leads.length > 0 ? serverResult.leads : leadsPayload.slice(0, inserted));
       setImportSummary({
         insertedCount: inserted,
@@ -363,10 +364,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         ],
         mergedLeads: Array.isArray(serverResult?.mergedLeads) ? serverResult.mergedLeads : [],
         error: typeof serverResult?.error === 'string' ? serverResult.error : undefined,
-        processedRows: serverResult?.processedRows,
-        totalRows: serverResult?.totalRows ?? rawRows.length,
-        remainingRows: serverResult?.remainingRows,
-        failedCount: serverResult?.failedCount ?? 0,
+        // Processed = created + skipped (incl. locally withheld) + merged
+        // + errors; denominator is the file row count.
+        processedRows: inserted + totalSkipped + merged + (serverResult?.failedCount ?? 0) + fatalErrorRowSet.size,
+        totalRows: rawRows.length,
+        remainingRows: Math.max(0, rawRows.length - (inserted + totalSkipped + merged + (serverResult?.failedCount ?? 0) + fatalErrorRowSet.size)),
+        failedCount: (serverResult?.failedCount ?? 0) + fatalErrorRowSet.size,
       });
     } catch (err: any) {
       setImportedLeads([]);

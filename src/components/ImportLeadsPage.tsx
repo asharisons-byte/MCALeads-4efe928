@@ -48,6 +48,10 @@ interface ImportPageResultSummary {
   skippedCount: number;
   mergedCount: number;
   duplicatesCount: number;
+  processedRows?: number;
+  totalRows?: number;
+  remainingRows?: number;
+  failedCount?: number;
   skippedDuplicates: Array<{ businessName?: string; serialNo?: string; reason?: string; existingLead?: any }>;
   mergedLeads: Array<{ businessName?: string; existingBusinessName?: string; serialNo?: string; mergedFields?: string[] }>;
 }
@@ -292,12 +296,13 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
     setImportProgress(15);
 
     const analysis = previewResult || analyzeImportRows(rawRows, existingLeads, mappings);
-    const unapprovedPossible = analysis.possibleDuplicates.filter(
-      (d) => !approvedPossibleIndices.has(d.rowIndex)
-    );
-    const unapprovedPossibleSet = new Set(unapprovedPossible.map((d) => d.rowIndex));
-    const accounted = new Set<number>([...analysis.newRowIndices, ...analysis.confirmedDuplicates.map((d) => d.rowIndex), ...analysis.possibleDuplicates.map((d) => d.rowIndex)]);
-    const fatalErrorRowSet = new Set(rawRows.map((_, idx) => idx).filter((idx) => !accounted.has(idx) && analysis.fatalErrorCount > 0 && !String((rawRows[idx] as any)?.['Business Name'] || (rawRows[idx] as any)?.business_name || '').trim()));
+    // Withhold from the FULL possible/fatal index sets, never the capped
+    // display sample (sample truncation submitted 10 of 28 possible rows
+    // and produced the 3,108-of-3,108 processed display, 22 Dec 2026).
+    const possibleIndices = analysis.possibleRowIndices ?? analysis.possibleDuplicates.map((d) => d.rowIndex);
+    const unapprovedPossibleSet = new Set(possibleIndices.filter((i) => !approvedPossibleIndices.has(i)));
+    const unapprovedPossible = analysis.possibleDuplicates.filter((d) => unapprovedPossibleSet.has(d.rowIndex));
+    const fatalErrorRowSet = new Set(analysis.fatalRowIndices ?? []);
 
     const rowsToSubmit: Record<string, any>[] = [];
     const submitAllowPossibleIndices: number[] = [];
@@ -341,13 +346,21 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
       const inserted = serverResult?.insertedCount ?? 0;
       const merged = serverResult?.mergedCount ?? 0;
       const serverSkipped = serverResult?.skippedCount ?? Math.max(0, (serverResult?.duplicatesCount ?? 0) - merged);
-      const totalSkipped = serverSkipped + localSkippedItems.length;
+      const totalSkipped = serverSkipped + unapprovedPossibleSet.size;
       setImportedLeads(Array.isArray(serverResult?.leads) && serverResult.leads.length > 0 ? serverResult.leads : leadsPayload.slice(0, inserted));
+      const failedTotal = (serverResult?.failedCount ?? 0) + fatalErrorRowSet.size;
+      const processedTotal = inserted + totalSkipped + merged + failedTotal;
       setImportSummary({
         insertedCount: inserted,
         skippedCount: totalSkipped,
         mergedCount: merged,
         duplicatesCount: totalSkipped + merged,
+        // Processed = created + skipped + merged + errors; denominator is
+        // the file row count, including locally withheld rows.
+        processedRows: processedTotal,
+        totalRows: rawRows.length,
+        remainingRows: Math.max(0, rawRows.length - processedTotal),
+        failedCount: failedTotal,
         skippedDuplicates: [
           ...(Array.isArray(serverResult?.skippedDuplicates) ? serverResult.skippedDuplicates : []),
           ...(Array.isArray(serverResult?.possibleDuplicates) ? serverResult.possibleDuplicates : []),
@@ -1010,6 +1023,8 @@ export const ImportLeadsPage: React.FC<ImportLeadsPageProps> = ({
               Imported <span className="font-bold text-emerald-400 font-mono">{importSummary?.insertedCount ?? importedLeads.length}</span> unique lead{(importSummary?.insertedCount ?? importedLeads.length) === 1 ? '' : 's'},{' '}
               skipped <span className="font-bold text-amber-300 font-mono">{importSummary?.skippedCount ?? 0}</span> duplicate{(importSummary?.skippedCount ?? 0) === 1 ? '' : 's'}, and{' '}
               merged <span className="font-bold text-indigo-300 font-mono">{importSummary?.mergedCount ?? 0}</span> update{(importSummary?.mergedCount ?? 0) === 1 ? '' : 's'}.
+              <br />Rows processed: <span className="font-bold text-white font-mono">{importSummary?.processedRows ?? 0} of {importSummary?.totalRows ?? 0}</span>
+              {(importSummary?.failedCount ?? 0) > 0 && <> · errors <span className="font-bold text-rose-300 font-mono">{importSummary?.failedCount}</span></>}
             </p>
           </div>
 

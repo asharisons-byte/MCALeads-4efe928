@@ -594,6 +594,8 @@ router.post('/leads/batch-import', requireActiveUser, async (req: AuthRequest, r
       skippedConfirmedCount: result.skippedConfirmedCount,
       possibleDuplicatesCount: result.possibleDuplicatesCount,
       failedCount: result.failedCount || 0,
+      processedRows: result.processedRows,
+      totalRows: result.totalRows,
       leads: result.leads || [],
       mergedLeads: result.mergedLeads || [],
       skippedDuplicates: result.skippedDuplicates || [],
