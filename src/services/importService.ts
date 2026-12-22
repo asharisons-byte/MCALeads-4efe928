@@ -1,7 +1,7 @@
 import { Lead, PipelineStage } from '../types';
 import { calculateLeadScore } from './scoringService.js';
 import { validateYelpUrl, resolveYelpUrlAlias } from '../utils/yelpUrl.js';
-import { buildDedupIndex, addToDedupIndex, findDuplicateMatchesIndexed, DuplicateClassification } from '../utils/leadDeduplication.js';
+import { simulateImportDedupe } from '../utils/leadDeduplication.js';
 import { authFetch } from '../lib/authHeaders.js';
 
 export interface ColumnMapping {
@@ -32,6 +32,13 @@ export interface ImportPreviewResult {
   potentialDuplicates: DuplicateDetectionResult[];
   confirmedDuplicateCount: number;
   possibleDuplicateCount: number;
+  /** Full row-index sets (sample lists above are capped at 100 for display;
+      execute-import must withhold/approve from these, never the sample). */
+  confirmedRowIndices: number[];
+  possibleRowIndices: number[];
+  fatalRowIndices: number[];
+  /** Confirmed rows predicted to merge (enrich) rather than skip. */
+  predictedMergedCount: number;
   missingContactCount: number;
   missingWebsiteCount: number;
   missingGmbCount: number;
@@ -472,137 +479,42 @@ export function analyzeImportRows(
   existingLeads: Lead[],
   mappings: ColumnMapping[]
 ): ImportPreviewResult {
-  const headers = mappings.map((m) => m.rawColumn);
-  let missingContactCount = 0;
-  let missingWebsiteCount = 0;
-  let missingGmbCount = 0;
-  let fatalErrorCount = 0;
-
-  const confirmedDuplicates: DuplicateDetectionResult[] = [];
-  const possibleDuplicates: DuplicateDetectionResult[] = [];
-  const newRowIndices: number[] = [];
-
-  const findCol = (field: keyof Lead) =>
-    mappings.find((m) => m.mappedField === field)?.rawColumn;
-
-  const businessNameCol = findCol('business_name');
-  const phoneCol = findCol('phone');
-  const emailCol = findCol('email');
-  const websiteCol = findCol('website');
-  const addressCol = findCol('address');
-  const cityCol = findCol('city');
-  const stateCol = findCol('state');
-  const postalCol = findCol('postal_code');
-  const mapsCol = findCol('google_maps_url');
-  const placeIdCol = findCol('google_place_id');
-  const leadIdCol = findCol('lead_id');
-  const ccbCol = findCol('ccb_license_number');
-
-  // Seed with ALL existing DB leads, then append accepted rows to catch intra-batch duplicates
-  const dedupIndex = buildDedupIndex(existingLeads || []);
-  let confirmedDuplicateCount = 0;
-  let possibleDuplicateCount = 0;
-
-  rows.forEach((row, idx) => {
-    const bName = businessNameCol
-      ? String(row[businessNameCol] || '').trim()
-      : String(row.business_name || row['Business Name'] || row.businessName || '').trim();
-    const phone = phoneCol ? String(row[phoneCol] || '').trim() : String(row.phone || row.Phone || '').trim();
-    const email = emailCol ? String(row[emailCol] || '').trim() : String(row.email || row.Email || '').trim();
-    const website = websiteCol ? String(row[websiteCol] || '').trim() : String(row.website || row.Website || '').trim();
-
-    if (!bName) {
-      fatalErrorCount++;
-      return;
-    }
-
-    if (!phone && !email) {
-      missingContactCount++;
-    }
-
-    if (!website || website.toLowerCase().includes('no website')) {
-      missingWebsiteCount++;
-    }
-
-    const candidateObj = {
-      business_name: bName,
-      phone,
-      email,
-      website,
-      address: addressCol ? row[addressCol] : row.address || row.Address,
-      city: cityCol ? row[cityCol] : row.city || row.City,
-      state: stateCol ? row[stateCol] : row.state || row.State,
-      postal_code: postalCol ? row[postalCol] : row.postal_code || row.zip || row.ZIP,
-      google_maps_url: mapsCol ? row[mapsCol] : row.google_maps_url || row.gmbMapsUrl,
-      google_place_id: placeIdCol ? row[placeIdCol] : row.google_place_id || row.place_id,
-      lead_id: leadIdCol ? row[leadIdCol] : row.lead_id,
-      ccb_license_number: ccbCol ? row[ccbCol] : row.ccb_license_number || row.licenseNumber,
-    };
-
-    const dupSummary = findDuplicateMatchesIndexed(candidateObj, dedupIndex);
-    if (dupSummary.hasConfirmedDuplicate && dupSummary.confirmedMatch) {
-      const m = dupSummary.confirmedMatch;
-      const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
-      confirmedDuplicateCount++;
-      if (confirmedDuplicates.length < 100) confirmedDuplicates.push({
-        rowIndex: idx,
-        existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
-        serialNo: m.serialNo,
-        isIntraBatch: isIntra,
-        classification: 'confirmed',
-        incomingRow: row,
-        matchReason: isIntra ? `Intra-Batch Duplicate: ${m.reason}` : m.reason,
-        matchedFields: m.matchedFields,
-        similarity: m.confidence,
-        action: 'ignore',
-      });
-      return;
-    }
-
-    if (dupSummary.hasPossibleDuplicate && dupSummary.possibleMatches.length > 0) {
-      const m = dupSummary.possibleMatches[0];
-      const isIntra = Boolean((m.existingLead.rawRecord as any)?._isSessionRow);
-      possibleDuplicateCount++;
-      if (possibleDuplicates.length < 100) possibleDuplicates.push({
-        rowIndex: idx,
-        existingLead: (m.existingLead.rawRecord || m.existingLead) as Lead,
-        serialNo: m.serialNo,
-        isIntraBatch: isIntra,
-        classification: 'possible',
-        incomingRow: row,
-        matchReason: isIntra ? `Intra-Batch Possible Match: ${m.reason}` : m.reason,
-        matchedFields: m.matchedFields,
-        similarity: m.confidence,
-        action: 'ignore',
-      });
-      return;
-    }
-
-    newRowIndices.push(idx);
-    addToDedupIndex(dedupIndex, {
-      ...candidateObj,
-      id: `BatchRow-${idx + 1}`,
-      lead_id: candidateObj.lead_id || `BatchRow-${idx + 1}`,
-      _isSessionRow: true,
-    });
+  // Preview dedupes the exact payload import will submit (converted leads),
+  // through the shared simulation rule — never raw-row approximations.
+  const candidates = extractImportCandidates(rows, mappings);
+  const sim = simulateImportDedupe(candidates, existingLeads || []);
+  const toResult = (d: (typeof sim.sampleDuplicates)[number]): DuplicateDetectionResult => ({
+    rowIndex: d.rowIndex,
+    existingLead: d.existingLead as Lead,
+    serialNo: d.serialNo,
+    isIntraBatch: d.isIntraBatch,
+    classification: d.classification,
+    incomingRow: rows[d.rowIndex],
+    matchReason: d.isIntraBatch ? `Intra-Batch ${d.classification === 'confirmed' ? 'Duplicate' : 'Possible Match'}: ${d.matchReason}` : d.matchReason,
+    matchedFields: d.matchedFields,
+    similarity: d.similarity,
+    action: 'ignore',
   });
-
-  const potentialDuplicates = [...confirmedDuplicates, ...possibleDuplicates];
-
+  const confirmedDuplicates = sim.sampleDuplicates.filter((d) => d.classification === 'confirmed').map(toResult);
+  const possibleDuplicates = sim.sampleDuplicates.filter((d) => d.classification === 'possible').map(toResult);
   return {
     totalRows: rows.length,
-    validRows: newRowIndices.length,
-    newRowIndices,
+    validRows: sim.newRowIndices.length,
+    newRowIndices: sim.newRowIndices,
     confirmedDuplicates,
     possibleDuplicates,
-    potentialDuplicates,
-    confirmedDuplicateCount,
-    possibleDuplicateCount,
-    missingContactCount,
-    missingWebsiteCount,
-    missingGmbCount,
-    fatalErrorCount,
-    headers,
+    potentialDuplicates: [...confirmedDuplicates, ...possibleDuplicates],
+    confirmedDuplicateCount: sim.confirmedCount,
+    possibleDuplicateCount: sim.possibleCount,
+    confirmedRowIndices: sim.confirmedRowIndices,
+    possibleRowIndices: sim.possibleRowIndices,
+    fatalRowIndices: sim.fatalRowIndices,
+    predictedMergedCount: sim.mergedCount,
+    missingContactCount: sim.missingContactCount,
+    missingWebsiteCount: sim.missingWebsiteCount,
+    missingGmbCount: 0,
+    fatalErrorCount: sim.fatalCount,
+    headers: mappings.map((m) => m.rawColumn),
     mappings,
     sampleRows: rows.slice(0, 5),
     allRawRows: rows,
@@ -764,7 +676,11 @@ export function convertRowsToLeads(
     if (row['status']) tags.push(`Status: ${row['status']}`);
 
     const initialLead: Partial<Lead> = {
-      lead_id: row['licenseNumber'] ? `CCB-${row['licenseNumber']}` : `MCA-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 900 + 100)}`,
+      // Preserve a mapped Lead ID: preview dedupes on it and import must
+      // submit the same identity, not a fresh random one per conversion.
+      lead_id: leadPartial.lead_id && String(leadPartial.lead_id).trim()
+        ? String(leadPartial.lead_id).trim()
+        : row['licenseNumber'] ? `CCB-${row['licenseNumber']}` : `MCA-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 900 + 100)}`,
       business_name: businessName,
       contact_name: leadPartial.contact_name || row['contactName'] || row['owner'] || undefined,
       phone,
@@ -845,17 +761,37 @@ export async function downloadDatasetAsXlsx(leads: any[], filename: string = 'ex
   XLSX.writeFile(workbook, filename);
 }
 
+/**
+ * Preview candidates are the converted leads import will submit, slimmed to
+ * the fields dedupe/enrichment read. Raw-row extraction diverged (synthesized
+ * address, preserved lead_id, validated yelp, niche/opportunity fallbacks),
+ * which is part of how preview promised 262 rows import then skipped.
+ */
 export function extractImportCandidates(rows: Record<string, any>[], mappings: ColumnMapping[]): any[] {
-  const findCol = (f: keyof Lead) => mappings.find((m) => m.mappedField === f)?.rawColumn;
-  const cols: Record<string, string | undefined> = {};
-  for (const f of ['business_name','phone','email','website','address','city','state','postal_code','google_maps_url','google_place_id','lead_id','ccb_license_number','yelp_url'] as const) cols[f]=findCol(f as keyof Lead);
-  return rows.map((row) => {
-    const o: any = {};
-    for (const [f,c] of Object.entries(cols)) o[f] = c ? row[c] : row[f];
-    if (!o.business_name) o.business_name = row['Business Name'] || row.businessName;
-    if (!o.phone) o.phone = row.Phone;
-    return o;
-  });
+  const nameCol = mappings.find((m) => m.mappedField === 'business_name')?.rawColumn;
+  return convertRowsToLeads(rows, mappings).map((lead: any, i: number) => ({
+    // convertRowsToLeads synthesizes "Imported Business #n" for a blank
+    // name; preview must keep it blank so the row stays fatal/withheld.
+    business_name: nameCol ? String(rows[i]?.[nameCol] ?? '').trim() : lead.business_name,
+    contact_name: lead.contact_name,
+    phone: lead.phone,
+    email: lead.email,
+    website: lead.website,
+    yelp_url: lead.yelp_url,
+    address: lead.address,
+    city: lead.city,
+    state: lead.state,
+    postal_code: lead.postal_code,
+    google_maps_url: lead.google_maps_url,
+    gmb_url: lead.gmb_url,
+    google_place_id: lead.google_place_id,
+    lead_id: lead.lead_id,
+    ccb_license_number: lead.ccb_license_number,
+    niche: lead.niche,
+    opportunity_angle: lead.opportunity_angle,
+    recommended_service: lead.recommended_service,
+    pipeline_stage: lead.pipeline_stage,
+  }));
 }
 /** Server-side preview: counts + capped sample only, chunked with progress/cancel. */
 export async function analyzeImportRowsRemote(
@@ -864,8 +800,11 @@ export async function analyzeImportRowsRemote(
 ): Promise<ImportPreviewResult> {
   const candidates = extractImportCandidates(rows, mappings);
   const CHUNK = 500;
-  let confirmed = 0, possible = 0, fatal = 0, missingContact = 0, missingWebsite = 0;
+  let confirmed = 0, possible = 0, fatal = 0, merged = 0, missingContact = 0, missingWebsite = 0;
   const newRowIndices: number[] = [];
+  const confirmedRowIndices: number[] = [];
+  const possibleRowIndices: number[] = [];
+  const fatalRowIndices: number[] = [];
   const confirmedDuplicates: DuplicateDetectionResult[] = [];
   const possibleDuplicates: DuplicateDetectionResult[] = [];
   for (let start = 0; start < candidates.length; start += CHUNK) {
@@ -878,9 +817,12 @@ export async function analyzeImportRowsRemote(
     });
     if (!res.ok) throw new Error(`Import preview failed (HTTP ${res.status})`);
     const d = await res.json();
-    confirmed += d.confirmedCount||0; possible += d.possibleCount||0; fatal += d.fatalCount||0;
+    confirmed += d.confirmedCount||0; possible += d.possibleCount||0; fatal += d.fatalCount||0; merged += d.mergedCount||0;
     missingContact += d.missingContactCount||0; missingWebsite += d.missingWebsiteCount||0;
     for (const i of d.newRowIndices||[]) newRowIndices.push(i);
+    for (const i of d.confirmedRowIndices||[]) confirmedRowIndices.push(i);
+    for (const i of d.possibleRowIndices||[]) possibleRowIndices.push(i);
+    for (const i of d.fatalRowIndices||[]) fatalRowIndices.push(i);
     for (const dup of d.sampleDuplicates||[]) {
       const item: DuplicateDetectionResult = { rowIndex: dup.rowIndex, existingLead: dup.existingLead, serialNo: dup.serialNo||'', isIntraBatch: dup.isIntraBatch, classification: dup.classification, incomingRow: rows[dup.rowIndex], matchReason: dup.matchReason, matchedFields: dup.matchedFields||[], similarity: dup.similarity||0, action: 'ignore' };
       const list = dup.classification==='confirmed' ? confirmedDuplicates : possibleDuplicates;
@@ -891,6 +833,7 @@ export async function analyzeImportRowsRemote(
   return { totalRows: rows.length, validRows: newRowIndices.length, newRowIndices,
     confirmedDuplicates, possibleDuplicates, potentialDuplicates: [...confirmedDuplicates,...possibleDuplicates],
     confirmedDuplicateCount: confirmed, possibleDuplicateCount: possible,
+    confirmedRowIndices, possibleRowIndices, fatalRowIndices, predictedMergedCount: merged,
     missingContactCount: missingContact, missingWebsiteCount: missingWebsite, missingGmbCount: 0,
     fatalErrorCount: fatal, headers: mappings.map(m=>m.rawColumn), mappings,
     sampleRows: rows.slice(0,5), allRawRows: rows };

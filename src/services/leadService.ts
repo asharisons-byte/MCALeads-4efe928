@@ -436,7 +436,9 @@ export async function batchImportLeadsToServer(params: {
     skippedDuplicates: [],
     possibleDuplicates: [],
     failures: [],
-    totalRows: rows.length,
+    // Denominator is the file row count when the caller knows it: rows
+    // withheld locally (unapproved possible / fatal) are still file rows.
+    totalRows: Math.max(rows.length, Number(params.meta?.rowsCount || 0)),
     processedRows: 0,
     remainingRows: rows.length,
   };
@@ -449,6 +451,7 @@ export async function batchImportLeadsToServer(params: {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
+  let submittedProcessed = 0;
   const approvedSet = new Set<number>(
     Array.isArray(params.allowPossibleRowIndices)
       ? params.allowPossibleRowIndices.map((n) => Number(n))
@@ -547,10 +550,14 @@ export async function batchImportLeadsToServer(params: {
     if (Array.isArray(data.failures)) {
       aggregate.failures.push(...data.failures);
     }
-    aggregate.processedRows = Math.max(aggregate.processedRows || 0, globalOffset + chunkRows.length);
-    aggregate.remainingRows = Math.max(0, rows.length - (aggregate.processedRows || 0));
+    submittedProcessed = Math.max(submittedProcessed, globalOffset + chunkRows.length);
+    // Processed = created + skipped + merged + errors (server buckets),
+    // never the chunk offset: withheld local rows are added by the caller.
+    aggregate.processedRows =
+      aggregate.insertedCount + aggregate.skippedCount + aggregate.mergedCount + aggregate.failedCount;
+    aggregate.remainingRows = Math.max(0, rows.length - submittedProcessed);
     params.onProgress?.({
-      processedRows: aggregate.processedRows || 0,
+      processedRows: submittedProcessed,
       totalRows: rows.length,
       insertedCount: aggregate.insertedCount,
       duplicatesCount: aggregate.duplicatesCount,
@@ -564,14 +571,14 @@ export async function batchImportLeadsToServer(params: {
       await sendChunk(chunk, start, true);
     } catch (err: any) {
       // Nothing landed yet: surface the clean error (existing contract).
-      if (!aggregate.processedRows) throw err;
+      if (!submittedProcessed) throw err;
       // Partial import: keep exact totals. Re-uploading the same file
       // resumes safely — server dedupes by phone/org, so only the
       // missing rows are created, no duplicates.
       aggregate.success = false;
-      aggregate.remainingRows = rows.length - (aggregate.processedRows || 0);
+      aggregate.remainingRows = rows.length - submittedProcessed;
       aggregate.error =
-        `Import stopped after ${aggregate.processedRows} of ${rows.length} rows ` +
+        `Import stopped after ${submittedProcessed} of ${rows.length} rows ` +
         `(${aggregate.insertedCount} created, ${aggregate.duplicatesCount} duplicates skipped). ` +
         `Re-upload the same file to finish the remaining ${aggregate.remainingRows} rows — ` +
         `already-imported rows are duplicate-skipped. Cause: ${err?.message || err}`;

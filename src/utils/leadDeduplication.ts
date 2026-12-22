@@ -2020,23 +2020,51 @@ export function computeNonDestructiveEnrichment(
 }
 
 
-/** Hash index so preview/import dedupe is O(n+m), never O(n*m) fuzzy scans. */
+/**
+ * Hash index so preview/import dedupe is O(n+m), never O(n*m) fuzzy scans.
+ *
+ * KEY COMPLETENESS CONTRACT: every pair evaluateLeadDuplicatePair can
+ * classify confirmed/possible must share at least one key here, otherwise
+ * the indexed matcher (preview) silently disagrees with the pairwise
+ * matcher (import) — that was the 262-row preview/import gap on
+ * 22 Dec 2026. In particular:
+ *  - similar (not just exact-core) name + same street is confirmed, so the
+ *    street alone is a key (bucket = same building, evaluate filters);
+ *  - exact name treats a leading "the" as equal, so name keys carry both
+ *    the core name and its the-stripped variant;
+ *  - exact name + same postal5 (one city blank) is possible, so name+postal
+ *    is a key alongside name+city;
+ *  - phone and phoneE164 are checked independently, so both are keys;
+ *  - an explicit place id and a maps URL carrying that place id must meet,
+ *    so placeId is a key alongside the maps profile key.
+ */
 export interface DedupIndex { byKey: Map<string, any[]>; }
 export function dedupKeysForLead(input: any): string[] {
-  const s = extractLeadDedupSnapshot(input); const keys: string[] = [];
-  const phone = normalizePhoneForDedup(s.phone || s.phoneE164); if (phone.valid && phone.key) keys.push(`phone:${phone.key}`);
-  const email = normalizeEmailForDedup(s.email); if (email) keys.push(`email:${email}`);
-  const web = normalizeWebsiteForDedup(s.website); if (web.valid && web.identityKey) keys.push(`web:${web.identityKey}`);
-  const maps = extractGoogleMapsIdentity(s.googleMapsUrl, s.googlePlaceId); if (maps.profileKey) keys.push(`maps:${maps.profileKey}`);
-  const yelp = normalizeYelpUrlForDedup(s.yelpUrl); if (yelp.valid && yelp.slugKey) keys.push(`yelp:${yelp.slugKey}`);
-  if (s.leadId) keys.push(`leadid:${s.leadId.toLowerCase()}`);
-  const lic = s.ccbLicenseNumber.replace(/[^a-z0-9]/gi,'').toUpperCase(); if (lic.length>=4) keys.push(`lic:${lic}`);
-  const name = normalizeBusinessNameCore(s.businessName);
+  const s = extractLeadDedupSnapshot(input); const keys = new Set<string>();
+  for (const rawPhone of [s.phone, s.phoneE164]) {
+    const phone = normalizePhoneForDedup(rawPhone);
+    if (phone.valid && phone.key) keys.add(`phone:${phone.key}`);
+  }
+  const email = normalizeEmailForDedup(s.email); if (email) keys.add(`email:${email}`);
+  const web = normalizeWebsiteForDedup(s.website); if (web.valid && web.identityKey) keys.add(`web:${web.identityKey}`);
+  const maps = extractGoogleMapsIdentity(s.googleMapsUrl, s.googlePlaceId);
+  if (maps.profileKey) keys.add(`maps:${maps.profileKey}`);
+  if (maps.placeId) keys.add(`placeid:${maps.placeId}`);
+  const yelp = normalizeYelpUrlForDedup(s.yelpUrl); if (yelp.valid && yelp.slugKey) keys.add(`yelp:${yelp.slugKey}`);
+  if (s.leadId) keys.add(`leadid:${s.leadId.toLowerCase()}`);
+  const lic = s.ccbLicenseNumber.replace(/[^a-z0-9]/gi,'').toUpperCase(); if (lic.length>=4) keys.add(`lic:${lic}`);
+  const core = normalizeBusinessNameCore(s.businessName);
+  const nameVariants = new Set<string>();
+  if (core) { nameVariants.add(core); const trimmed = core.replace(/^the\s+/, ''); if (trimmed) nameVariants.add(trimmed); }
   const loc = normalizeLocationForDedup({address:s.address,city:s.city,state:s.state,postalCode:s.postalCode});
-  if (name && loc.city) keys.push(`namecity:${name}|${loc.city}`);
-  if (name && loc.hasStreetAddress) keys.push(`namestreet:${name}|${loc.street}`);
-  if (name && email) keys.push(`nameemail:${name}|${email}`);
-  return keys;
+  for (const name of nameVariants) {
+    if (loc.city) keys.add(`namecity:${name}|${loc.city}`);
+    if (loc.postal5) keys.add(`namepostal:${name}|${loc.postal5}`);
+    if (loc.hasStreetAddress) keys.add(`namestreet:${name}|${loc.street}`);
+    if (email) keys.add(`nameemail:${name}|${email}`);
+  }
+  if (loc.hasStreetAddress && loc.street) keys.add(`street:${loc.street}`);
+  return [...keys];
 }
 export function buildDedupIndex(leads: any[]): DedupIndex {
   const idx: DedupIndex = { byKey: new Map() };
@@ -2053,4 +2081,118 @@ export function findDuplicateMatchesIndexed(candidateInput: any, idx: DedupIndex
   const seen = new Set<any>(); const candidates: any[] = [];
   for (const k of dedupKeysForLead(candidateInput)) for (const l of idx.byKey.get(k) || []) if (!seen.has(l)) { seen.add(l); candidates.push(l); }
   return findDuplicateMatches(candidateInput, candidates);
+}
+
+export interface ImportDedupeRowResult {
+  rowIndex: number;
+  outcome: 'new' | 'confirmed' | 'possible' | 'fatal';
+  /** Confirmed row that would enrich (merge into) the matched lead. */
+  merged: boolean;
+  match: DuplicateCandidateMatch | null;
+  isIntraBatch: boolean;
+}
+export interface ImportDedupeSimulation {
+  rows: ImportDedupeRowResult[];
+  newRowIndices: number[];
+  confirmedRowIndices: number[];
+  possibleRowIndices: number[];
+  fatalRowIndices: number[];
+  mergedRowIndices: number[];
+  confirmedCount: number;
+  possibleCount: number;
+  fatalCount: number;
+  mergedCount: number;
+  missingContactCount: number;
+  missingWebsiteCount: number;
+  sampleDuplicates: Array<{
+    rowIndex: number; classification: 'confirmed' | 'possible'; serialNo: string;
+    isIntraBatch: boolean; existingLead: any; matchReason: string;
+    matchedFields: string[]; similarity: number;
+  }>;
+}
+
+function resolveImportBizName(row: any): string {
+  return String(
+    row?.business_name || row?.Business_Name || row?.['Business Name'] ||
+    row?.businessName || row?.company_name || row?.companyName ||
+    row?.['Company Name'] || row?.name || ''
+  ).trim();
+}
+
+/**
+ * The one shared preview/import dedupe rule. Simulates batchImportDbLeads
+ * row by row against the existing pool: new rows join the pool, confirmed
+ * rows are skipped or merged (enrichment applied to the matched record and
+ * re-indexed, exactly as import updates it), possible rows are skipped
+ * unless their global index is in allowPossibleIndices, nameless rows are
+ * fatal. Preview counts therefore predict import counts:
+ *   new = created, merged = merged, confirmed+possible = skipped,
+ *   fatal = errors, and the four sum to the file row count.
+ * priorCandidates are earlier file rows (chunked preview): they are
+ * simulated first, uncounted, to rebuild the exact pool state.
+ */
+export function simulateImportDedupe(
+  candidates: any[],
+  existing: any[],
+  opts: { offset?: number; priorCandidates?: any[]; allowPossibleIndices?: Set<number> } = {}
+): ImportDedupeSimulation {
+  const offset = opts.offset || 0;
+  // Clone pool records: simulated enrichment must never mutate caller rows.
+  const pool: any[] = (existing || []).filter((l) => l && !l.deletedAt).map((l) => ({ ...l }));
+  const idx = buildDedupIndex(pool);
+
+  const classify = (candidate: any, rowIndex: number, counted: boolean, out?: ImportDedupeSimulation) => {
+    if (!resolveImportBizName(candidate)) {
+      if (counted && out) { out.fatalCount++; out.fatalRowIndices.push(rowIndex); out.rows.push({ rowIndex, outcome: 'fatal', merged: false, match: null, isIntraBatch: false }); }
+      return;
+    }
+    if (counted && out) {
+      const snap = extractLeadDedupSnapshot(candidate);
+      if (!snap.phone && !snap.email) out.missingContactCount++;
+      if (!snap.website) out.missingWebsiteCount++;
+    }
+    const dup = findDuplicateMatchesIndexed(candidate, idx);
+    const record = (outcome: ImportDedupeRowResult['outcome'], merged: boolean, match: DuplicateCandidateMatch | null) => {
+      if (!counted || !out) return;
+      const isIntraBatch = Boolean(match && (match.existingLead.rawRecord as any)?._isSessionRow);
+      out.rows.push({ rowIndex, outcome, merged, match, isIntraBatch });
+      if (outcome === 'new') out.newRowIndices.push(rowIndex);
+      if (outcome === 'confirmed') { out.confirmedCount++; out.confirmedRowIndices.push(rowIndex); if (merged) { out.mergedCount++; out.mergedRowIndices.push(rowIndex); } }
+      if (outcome === 'possible') { out.possibleCount++; out.possibleRowIndices.push(rowIndex); }
+      if (match && out.sampleDuplicates.length < 100) {
+        out.sampleDuplicates.push({
+          rowIndex, classification: match.classification as 'confirmed' | 'possible',
+          serialNo: match.serialNo, isIntraBatch,
+          existingLead: match.existingLead.rawRecord || match.existingLead,
+          matchReason: match.reason, matchedFields: match.matchedFields, similarity: match.confidence,
+        });
+      }
+    };
+    if (dup.hasConfirmedDuplicate && dup.confirmedMatch) {
+      const matched = dup.confirmedMatch.existingLead.rawRecord;
+      const enrichment = matched ? computeNonDestructiveEnrichment(matched, candidate) : {};
+      const merged = Boolean(matched && Object.keys(enrichment).length > 0);
+      if (merged) { Object.assign(matched, enrichment); addToDedupIndex(idx, matched); }
+      record('confirmed', merged, dup.confirmedMatch);
+      return;
+    }
+    if (dup.hasPossibleDuplicate && dup.possibleMatches.length > 0 && !opts.allowPossibleIndices?.has(rowIndex)) {
+      record('possible', false, dup.possibleMatches[0]);
+      return;
+    }
+    const sessionRow = { ...candidate, _isSessionRow: true };
+    pool.push(sessionRow);
+    addToDedupIndex(idx, sessionRow);
+    record('new', false, null);
+  };
+
+  (opts.priorCandidates || []).forEach((c, i) => classify(c, i, false));
+  const out: ImportDedupeSimulation = {
+    rows: [], newRowIndices: [], confirmedRowIndices: [], possibleRowIndices: [],
+    fatalRowIndices: [], mergedRowIndices: [], confirmedCount: 0, possibleCount: 0,
+    fatalCount: 0, mergedCount: 0, missingContactCount: 0, missingWebsiteCount: 0,
+    sampleDuplicates: [],
+  };
+  (candidates || []).forEach((c, i) => classify(c, offset + i, true, out));
+  return out;
 }
