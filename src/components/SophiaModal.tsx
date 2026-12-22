@@ -13,8 +13,9 @@ import {
 import { Lead } from '../types';
 import { computeRevenueMetrics } from '../services/metricDefinitions';
 import { askSophia } from '../services/geminiService';
+import { LeadCountProps, serverTotalLeads } from '../services/leadCounts';
 
-interface SophiaModalProps {
+interface SophiaModalProps extends LeadCountProps {
   isOpen: boolean;
   onClose: () => void;
   leads: Lead[];
@@ -33,6 +34,8 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
   isOpen,
   onClose,
   leads,
+  totalAll,
+  stageCounts,
   activeLead,
   onSelectLead,
 }) => {
@@ -43,7 +46,7 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
       sender: 'sophia',
       text: activeLead
         ? `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I am ready to assist with ${activeLead.business_name} (score ${activeLead.lead_score}/100${activeLead.city ? ` in ${activeLead.city}` : ''}). What outreach pitch or service strategy would you like to prepare?`
-        : `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I can see ${leads.length} lead(s) in your CRM.${topContractors ? ` Top scored: ${topContractors}.` : ' Import leads to get prioritised recommendations.'} How can I assist you with outreach or pipeline intelligence?`,
+        : `Hello! I'm Sophia, your AI Sales Representative for Marketing Charm Agency. I can see ${serverTotalLeads({ totalAll, stageCounts }, leads.length).toLocaleString()} lead(s) in your CRM.${topContractors ? ` Top scored: ${topContractors}.` : ' Import leads to get prioritised recommendations.'} How can I assist you with outreach or pipeline intelligence?`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -75,7 +78,8 @@ export const SophiaModal: React.FC<SophiaModalProps> = ({
     try {
       // Prepare leads summary for context
       const leadsSummary = {
-        total_leads: leads.length,
+        total_leads: serverTotalLeads({ totalAll, stageCounts }, leads.length),
+        loaded_leads: leads.length,
         hot_targets: leads.filter((l) => l.is_hot_target).length,
         potential_mrr: computeRevenueMetrics(leads).potentialValue,
         top_leads: leads.slice(0, 4).map((l) => ({

@@ -1882,6 +1882,8 @@ export function App() {
             <div className="p-5">
               <CommandCenter
                 leads={leads}
+                totalAll={leadsTotalAll}
+                stageCounts={leadStageCounts}
                 activities={activities}
                 onOpenLead={(leadId) => {
                   if (leadId) {
@@ -1984,6 +1986,8 @@ export function App() {
           ) : currentTab === 'dashboard' ? (
             <Dashboard
               leads={leads}
+              totalAll={leadsTotalAll}
+              stageCounts={leadStageCounts}
               activities={activities}
               onSelectLead={(lead) => setSelectedLead(lead)}
               onOpenSophia={() => setSophiaModalOpen(true)}
@@ -2020,6 +2024,8 @@ export function App() {
           ) : currentTab === 'import_leads' ? (
             <ImportLeadsView
               leads={leads}
+              totalAll={leadsTotalAll}
+              stageCounts={leadStageCounts}
               onOpenImport={() => {
                 setImportInitialMode('upload');
                 setImportModalOpen(true);
@@ -2027,12 +2033,14 @@ export function App() {
               onNavigateToLeads={() => setCurrentTab('leads')}
             />
           ) : currentTab === 'ai_analysis' ? (
-            <AIAnalysisView leads={leads} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
+            <AIAnalysisView leads={leads} totalAll={leadsTotalAll} stageCounts={leadStageCounts} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
           ) : currentTab === 'lead_scoring' ? (
-            <LeadScoringView leads={leads} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
+            <LeadScoringView leads={leads} totalAll={leadsTotalAll} stageCounts={leadStageCounts} onSelectLead={(lead) => handleOpenLeadDetail(lead)} />
           ) : currentTab === 'opportunities' ? (
             <OpportunitiesView
               leads={leads}
+              totalAll={leadsTotalAll}
+              stageCounts={leadStageCounts}
               onSelectLead={(lead) => handleOpenLeadDetail(lead)}
               onNavigateToPipeline={() => setCurrentTab('pipeline')}
             />
@@ -2110,6 +2118,8 @@ export function App() {
           ) : currentTab === 'lead_lists' ? (
             <LeadListsView
               leads={leads}
+              totalAll={leadsTotalAll}
+              stageCounts={leadStageCounts}
               onSelectLead={(lead, listLeads) => handleOpenLeadDetail(lead, listLeads)}
               onNavigateToLeads={() => setCurrentTab('leads')}
             />
@@ -2140,7 +2150,7 @@ export function App() {
               onRefreshLeads={async () => setLeads(await getLeads())}
             />
           ) : currentTab === 'analytics' || currentTab === 'revenue' ? (
-            <AnalyticsView leads={leads} mode={currentTab === 'revenue' ? 'revenue' : 'analytics'} />
+            <AnalyticsView leads={leads} totalAll={leadsTotalAll} stageCounts={leadStageCounts} mode={currentTab === 'revenue' ? 'revenue' : 'analytics'} />
           ) : currentTab === 'agency_settings' ? (
             <AgencySettings />
           ) : currentTab === 'integrations' ? (
@@ -2289,6 +2299,8 @@ export function App() {
             isOpen={sophiaModalOpen}
             onClose={() => setSophiaModalOpen(false)}
             leads={leads}
+            totalAll={leadsTotalAll}
+            stageCounts={leadStageCounts}
             activeLead={selectedLead}
             onSelectLead={(lead) => setSelectedLead(lead)}
           />

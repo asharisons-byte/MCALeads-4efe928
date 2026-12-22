@@ -1,8 +1,9 @@
 import React from 'react';
 import { Lead } from '../types';
 import { ListFilter, Flame, Globe, AlertTriangle, Star, ArrowRight } from 'lucide-react';
+import { LeadCountProps, loadedPageLabel } from '../services/leadCounts';
 
-interface LeadListsViewProps {
+interface LeadListsViewProps extends LeadCountProps {
   leads: Lead[];
   onSelectLead: (lead: Lead, listContext?: Lead[]) => void;
   onNavigateToLeads: () => void;
@@ -10,6 +11,8 @@ interface LeadListsViewProps {
 
 export const LeadListsView: React.FC<LeadListsViewProps> = ({
   leads,
+  totalAll,
+  stageCounts,
   onSelectLead,
   onNavigateToLeads,
 }) => {
@@ -50,7 +53,7 @@ export const LeadListsView: React.FC<LeadListsViewProps> = ({
         <div>
           <h1 className="text-2xl font-extrabold text-white tracking-tight">Lead Lists &amp; Segments</h1>
           <p className="text-xs text-slate-400 mt-1">
-            Dynamic audience segments grouped by agency marketing gaps and retainer potential.
+            Dynamic audience segments grouped by agency marketing gaps and retainer potential.{loadedPageLabel({ totalAll, stageCounts }, leads.length) ? ` Segment counts from ${loadedPageLabel({ totalAll, stageCounts }, leads.length)}.` : ''}
           </p>
         </div>
         <button

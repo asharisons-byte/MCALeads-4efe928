@@ -18,8 +18,9 @@ import {
   detectPipelineBottlenecks,
   calculateLeadSourceAnalytics,
 } from '../../services/executiveIntelligenceService';
+import { LeadCountProps, serverTotalLeads, serverStageCount, serverStageSum, loadedPageLabel } from '../../services/leadCounts';
 
-interface ExecutivePipelineViewProps {
+interface ExecutivePipelineViewProps extends LeadCountProps {
   leads: Lead[];
   clients: Client[];
   activities: ActivityEvent[];
@@ -30,6 +31,8 @@ interface ExecutivePipelineViewProps {
 
 export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
   leads,
+  totalAll,
+  stageCounts,
   clients,
   activities,
   onOpenLead,
@@ -49,18 +52,15 @@ export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
     { stage: 'Archived', label: 'Archived / Inactive', daysThreshold: 0 },
   ];
 
-  const totalLeads = leads.length;
+  const totalLeads = serverTotalLeads({ totalAll, stageCounts }, leads.length);
+  const loadedLabel = loadedPageLabel({ totalAll, stageCounts }, leads.length);
 
   // Funnel calculations
   const discoveryCount = totalLeads;
   const qualifiedCount = leads.filter((l) => l.lead_score >= 60).length;
-  const contactedCount = leads.filter((l) => l.pipeline_stage !== 'New Lead').length;
-  const auditSentCount = leads.filter((l) =>
-    ['Audit Sent', 'Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)
-  ).length;
-  const proposalCount = leads.filter((l) =>
-    ['Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)
-  ).length;
+  const contactedCount = totalLeads - serverStageCount({ totalAll, stageCounts }, 'New Lead', leads.filter((l) => l.pipeline_stage === 'New Lead').length);
+  const auditSentCount = serverStageSum({ totalAll, stageCounts }, ['Audit Sent', 'Proposal Sent', 'Won', 'Retainer'], leads.filter((l) => ['Audit Sent', 'Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)).length);
+  const proposalCount = serverStageSum({ totalAll, stageCounts }, ['Proposal Sent', 'Won', 'Retainer'], leads.filter((l) => ['Proposal Sent', 'Won', 'Retainer'].includes(l.pipeline_stage)).length);
   const wonCount = clients.length;
 
   const funnelSteps = [
@@ -140,7 +140,7 @@ export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
           <div>
             <h3 className="text-base font-black text-white">Visual Lead Conversion Funnel</h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              End-to-end progression from Oregon discovery to confirmed won client retainer
+              End-to-end progression from discovery to confirmed won client retainer{loadedLabel ? ` — stage counts are server totals; Qualified from ${loadedLabel}` : ''}
             </p>
           </div>
           <span className="text-xs font-bold text-indigo-400 bg-indigo-950/50 px-3 py-1 rounded-full">
@@ -180,7 +180,7 @@ export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
               Lead counts, pipeline dollar values, and velocity benchmarks across active stages
             </p>
           </div>
-          <span className="text-xs text-slate-500">Total Pipeline: {totalLeads} Records</span>
+          <span className="text-xs text-slate-500">Total Pipeline: {totalLeads.toLocaleString()} Records</span>
         </div>
 
         <div className="mt-4 overflow-x-auto">
@@ -201,9 +201,11 @@ export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
                   if (st.stage === 'Won') return l.pipeline_stage === 'Won' || l.pipeline_stage === 'Retainer';
                   return l.pipeline_stage === st.stage;
                 });
-                const count = stageLeads.length;
+                const count = st.stage === 'Won'
+                  ? serverStageSum({ totalAll, stageCounts }, ['Won', 'Retainer'], stageLeads.length)
+                  : serverStageCount({ totalAll, stageCounts }, st.stage, stageLeads.length);
                 const value = stageLeads.reduce((acc, l) => acc + (Number(l.estimated_retainer) || 0), 0);
-                const avgRetainer = count > 0 ? Math.round(value / count) : 0;
+                const avgRetainer = stageLeads.length > 0 ? Math.round(value / stageLeads.length) : 0;
 
                 return (
                   <tr key={idx} className="hover:bg-mca-void/80 transition-colors">
@@ -211,7 +213,7 @@ export const ExecutivePipelineView: React.FC<ExecutivePipelineViewProps> = ({
                       <span className="w-2 h-2 rounded-full bg-blue-600" />
                       <span>{st.label}</span>
                     </td>
-                    <td className="py-3 text-right font-bold text-slate-100">{count}</td>
+                    <td className="py-3 text-right font-bold text-slate-100">{count.toLocaleString()}</td>
                     <td className="py-3 text-right font-black text-white">
                       ${value.toLocaleString()}
                     </td>

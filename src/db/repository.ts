@@ -166,6 +166,29 @@ export class LeadDuplicateConflictError extends Error {
 }
 
 
+/**
+ * leads.lead_id is globally unique, but the dedupe pool is org-scoped and
+ * excludes soft-deleted rows. A preview-new row whose mapped Lead ID sits
+ * on an archived/other-org record would otherwise fail insert as a
+ * duplicate, breaking preview=import parity (valid rows must be created).
+ * Suffix only that collision; active same-org matches never reach insert
+ * (dedupe confirms them first).
+ */
+export function resolveUniqueLeadIdForImport(leadId: string, takenLeadIds: Set<string>): string {
+  const base = String(leadId || '').trim() || `MCA-${Date.now()}`;
+  if (!takenLeadIds.has(base.toLowerCase())) {
+    takenLeadIds.add(base.toLowerCase());
+    return base;
+  }
+  for (let n = 2; ; n++) {
+    const candidate = `${base}-R${n}`;
+    if (!takenLeadIds.has(candidate.toLowerCase())) {
+      takenLeadIds.add(candidate.toLowerCase());
+      return candidate;
+    }
+  }
+}
+
 function resolveSafeDedupKeys(
   rawKeys: {
     normalizedPhone: string | null;
@@ -5888,6 +5911,10 @@ export async function batchImportDbLeads(
       // Same indexed matcher preview simulates (complete hash keys), so
       // preview and import classify every row identically.
       const sessionIndex = buildDedupIndex(sessionActiveLeads);
+      // Global lead_id uniqueness incl. soft-deleted/other-org rows (one
+      // slim query per chunk, never per row).
+      const allLeadIdRows: any[] = await tx.select({ leadId: schema.leads.leadId }).from(schema.leads);
+      const takenLeadIds = new Set<string>(allLeadIdRows.map((r) => String(r.leadId || '').toLowerCase()).filter(Boolean));
 
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
@@ -5989,6 +6016,7 @@ export async function batchImportDbLeads(
         await tx.execute(sql.raw(`SAVEPOINT ${spName}`));
         try {
           const prepared = buildLeadPersistencePayload(payload);
+          prepared.uniqueLeadId = resolveUniqueLeadIdForImport(prepared.uniqueLeadId, takenLeadIds);
           const safeKeys = resolveSafeDedupKeys(
             {
               normalizedPhone: prepared.normalizedPhone,
@@ -6080,6 +6108,9 @@ export async function batchImportDbLeads(
         (l) => l && !l.deletedAt && Number(l.organizationId ?? 1) === targetOrgId
       );
       const sessionIndex = buildDedupIndex(activeMemoryLeads);
+      const takenLeadIds = new Set<string>(
+        inMemoryLeads.map((l: any) => String(l?.leadId || '').toLowerCase()).filter(Boolean)
+      );
       for (let idx = 0; idx < rows.length; idx++) {
         const row = rows[idx];
         const bizName = resolveBizName(row);
@@ -6163,6 +6194,7 @@ export async function batchImportDbLeads(
         }
 
         const prepared = buildLeadPersistencePayload(payload);
+        prepared.uniqueLeadId = resolveUniqueLeadIdForImport(prepared.uniqueLeadId, takenLeadIds);
         const safeKeys = resolveSafeDedupKeys(
           {
             normalizedPhone: prepared.normalizedPhone,

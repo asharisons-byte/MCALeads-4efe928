@@ -23,8 +23,9 @@ import {
   calculateIndustryIntelligence,
   calculateGeographicIntelligence,
 } from '../../services/executiveIntelligenceService';
+import { LeadCountProps, serverTotalLeads, loadedPageLabel } from '../../services/leadCounts';
 
-interface ExecutiveMarketsViewProps {
+interface ExecutiveMarketsViewProps extends LeadCountProps {
   leads: Lead[];
   clients: Client[];
   onOpenLead?: (leadId: string) => void;
@@ -32,6 +33,8 @@ interface ExecutiveMarketsViewProps {
 
 export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
   leads,
+  totalAll,
+  stageCounts,
   clients,
   onOpenLead,
 }) => {
@@ -102,7 +105,8 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
   }, [clients, selectedCity]);
 
   // Regional aggregated stats
-  const totalMarketLeads = leads.length;
+  const totalMarketLeads = serverTotalLeads({ totalAll, stageCounts }, leads.length);
+  const loadedLabel = loadedPageLabel({ totalAll, stageCounts }, leads.length);
   const topHub = filteredCities[0]?.city || 'No market data yet';
   const totalConfirmedMRR = clients.filter((c) => c.status !== 'Churned').reduce((sum, c) => sum + (c.actual_mrr || 0), 0);
 
@@ -117,7 +121,7 @@ export const ExecutiveMarketsView: React.FC<ExecutiveMarketsViewProps> = ({
           </div>
           <div className="text-2xl font-black text-white mt-1">{topHub}</div>
           <div className="text-[10px] text-indigo-400 font-semibold mt-0.5">
-            Highest Lead Density
+            Highest Lead Density{loadedLabel ? ` (${loadedLabel})` : ''}
           </div>
         </div>
 
