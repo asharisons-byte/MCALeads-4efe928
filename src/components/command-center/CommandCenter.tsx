@@ -97,8 +97,9 @@ import { ExecutiveAlertsView } from './ExecutiveAlertsView';
 import { ExecutiveReportsView } from './ExecutiveReportsView';
 import { AskSophiaModal } from './AskSophiaModal';
 import { HealthScoreBreakdownModal } from './HealthScoreBreakdownModal';
+import { LeadCountProps, serverTotalLeads, serverStageCount } from '../../services/leadCounts';
 
-interface CommandCenterProps {
+interface CommandCenterProps extends LeadCountProps {
   leads: Lead[];
   activities: ActivityEvent[];
   onOpenLead: (leadId: string) => void;
@@ -116,6 +117,8 @@ interface CommandCenterProps {
 
 export const CommandCenter: React.FC<CommandCenterProps> = ({
   leads,
+  totalAll,
+  stageCounts,
   activities,
   onOpenLead,
   onOpenDialer,
@@ -300,7 +303,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         pipelineMRR: revenueMetrics.estimatedPipelineMRR,
         wonMRR: revenueMetrics.confirmedWonMRR,
         overdueFollowUpsCount: followUps.filter((f) => f.status === 'Pending').length,
-        stalledProposalsCount: filteredLeads.filter((l) => l.pipeline_stage === 'Proposal Sent').length,
+        stalledProposalsCount: serverStageCount({ totalAll, stageCounts }, 'Proposal Sent', filteredLeads.filter((l) => l.pipeline_stage === 'Proposal Sent').length),
         hotLeadsCount: hotLeads.length,
         activeCampaignsCount: campaigns.length,
       });
@@ -366,7 +369,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   return (
     <div id="mca-command-center" className="space-y-5 pb-4">
       {/* ── PrimaryMetricsTopGrid (Stitch): ten headline numbers pinned at the very top ── */}
-      <ExecutiveTelemetryGrid leads={filteredLeads} clients={clients} onNavigateTab={(tab) => setCurrentSection(tab as any)} />
+      <ExecutiveTelemetryGrid leads={filteredLeads} totalAll={totalAll} stageCounts={stageCounts} clients={clients} onNavigateTab={(tab) => setCurrentSection(tab as any)} />
 
       {/* ── ControlSubStrip (Stitch) ── */}
       <section className="space-y-3" data-purpose="sub-strip-controls">
@@ -609,7 +612,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           {/* Detailed Telemetry Modules */}
           {isWidgetVisible('kpi_cards') && (
             <ExecutiveKPICards
-              metrics={revenueMetrics}
+              metrics={{ ...revenueMetrics, totalLeadsCount: serverTotalLeads({ totalAll, stageCounts }, filteredLeads.length) }}
               hotLeadsCount={hotLeads.length}
               followUpsDueCount={followUps.filter((f) => f.status === 'Pending').length}
               activeCampaignsCount={campaigns.filter((c) => c.status === 'Active').length}
@@ -680,6 +683,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         <div className="space-y-6">
           <ExecutivePipelineView
             leads={filteredLeads}
+            totalAll={totalAll}
+            stageCounts={stageCounts}
             clients={clients}
             activities={activities}
             onOpenLead={onOpenLead}
@@ -709,6 +714,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       {currentSection === 'markets' && (
         <ExecutiveMarketsView
           leads={filteredLeads}
+          totalAll={totalAll}
+          stageCounts={stageCounts}
           clients={clients}
           onOpenLead={onOpenLead}
         />

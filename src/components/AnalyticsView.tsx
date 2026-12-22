@@ -3,17 +3,20 @@ import { Lead } from '../types';
 import { BarChart3, TrendingUp, DollarSign, Award, Target, MapPin } from 'lucide-react';
 import { APIProvider, Map, AdvancedMarker, Pin } from '@vis.gl/react-google-maps';
 import { computeRevenueMetrics } from '../services/metricDefinitions';
+import { LeadCountProps, serverTotalLeads, loadedPageLabel } from '../services/leadCounts';
 
-interface AnalyticsViewProps {
+interface AnalyticsViewProps extends LeadCountProps {
   leads: Lead[];
   mode?: 'analytics' | 'revenue';
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'analytics' }) => {
-  const totalLeads = leads.length;
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'analytics', totalAll, stageCounts }) => {
+  const loadedCount = leads.length;
+  const totalLeads = serverTotalLeads({ totalAll, stageCounts }, loadedCount);
+  const loadedLabel = loadedPageLabel({ totalAll, stageCounts }, loadedCount);
   const revenue = computeRevenueMetrics(leads);
   const totalMRR = revenue.potentialValue;
-  const avgScore = totalLeads > 0 ? Math.round(leads.reduce((acc, l) => acc + l.lead_score, 0) / totalLeads) : 0;
+  const avgScore = loadedCount > 0 ? Math.round(leads.reduce((acc, l) => acc + l.lead_score, 0) / loadedCount) : 0;
 
   // Gaps counts
   const gapsCount: Record<string, number> = {};
@@ -45,7 +48,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'ana
       <div>
         <h1 className="text-2xl font-extrabold text-white tracking-tight">{mode === 'revenue' ? 'Revenue' : 'Agency Analytics'}</h1>
         <p className="text-xs text-slate-400 mt-1">
-          Market penetration insights, gap prevalence, projected retainer revenue, and geographic clustering.
+          Market penetration insights, gap prevalence, projected retainer revenue, and geographic clustering.{loadedLabel ? ` Lead total is the server count; score/gap/revenue figures from ${loadedLabel}.` : ''}
         </p>
       </div>
 
@@ -57,7 +60,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'ana
             <div className="text-2xl font-extrabold text-emerald-400 font-mono mt-1">
               ${totalMRR.toLocaleString()}/mo
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">Across {totalLeads} prospects</div>
+            <div className="text-[11px] text-slate-500 mt-0.5">Across {totalLeads.toLocaleString()} prospects{loadedLabel ? ` (value from ${loadedLabel})` : ''}</div>
           </div>
           <div className="w-10 h-10 rounded-xl bg-emerald-600/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
             <DollarSign className="w-5 h-5" />
@@ -81,8 +84,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'ana
           <div>
             <div className="text-xs text-slate-400">Hot Target Conversion Ratio</div>
             <div className="text-2xl font-extrabold text-amber-400 font-mono mt-1">
-              {totalLeads > 0
-                ? Math.round((leads.filter((l) => l.is_hot_target).length / totalLeads) * 100)
+              {loadedCount > 0
+                ? Math.round((leads.filter((l) => l.is_hot_target).length / loadedCount) * 100)
                 : 0}
               %
             </div>
@@ -104,7 +107,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ leads, mode = 'ana
 
           <div className="space-y-3">
             {Object.entries(gapsCount).map(([gap, count]) => {
-              const pct = totalLeads > 0 ? Math.round((count / totalLeads) * 100) : 0;
+              const pct = loadedCount > 0 ? Math.round((count / loadedCount) * 100) : 0;
               return (
                 <div key={gap} className="space-y-1 text-xs">
                   <div className="flex justify-between text-slate-300">

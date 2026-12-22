@@ -2,8 +2,9 @@ import React, { useMemo } from 'react';
 import { Lead, Client } from '../../types';
 import { getAITasks, getAIApprovals } from '../../services/aiWorkforceService';
 import { computeRevenueMetrics } from '../../services/metricDefinitions';
+import { LeadCountProps, serverTotalLeads, loadedPageLabel } from '../../services/leadCounts';
 
-interface ExecutiveTelemetryGridProps {
+interface ExecutiveTelemetryGridProps extends LeadCountProps {
   leads: Lead[];
   clients: Client[];
   onNavigateTab: (tab: string) => void;
@@ -23,7 +24,9 @@ export function daysUntilRenewal(c: Client, now = Date.now()): number | null {
  * Ten headline numbers pinned DIRECTLY at the top of the command canvas,
  * separating CONFIRMED retainers from PIPELINE deals.
  */
-export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ leads, clients, onNavigateTab }) => {
+export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ leads, clients, onNavigateTab, totalAll, stageCounts }) => {
+  const totalLeads = serverTotalLeads({ totalAll, stageCounts }, leads.length);
+  const loadedLabel = loadedPageLabel({ totalAll, stageCounts }, leads.length);
   const m = useMemo(() => {
     const hot = leads.filter((l) => l.is_hot_target).length;
     const qualified = leads.filter((l) => l.lead_score >= 60 && l.pipeline_stage !== 'Archived').length;
@@ -68,7 +71,9 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
           <i aria-hidden="true" className="fa-solid fa-chart-line text-cyan-400"></i>
           Agency Executive Telemetry (Live Sync)
         </span>
-        <span className="text-slate-500 hidden sm:inline">Separating Confirmed from Pipeline Deals</span>
+        <span className="text-slate-500 hidden sm:inline">
+          {loadedLabel ? `Total is server count; hot/qualified/MRR from ${loadedLabel}` : 'Separating Confirmed from Pipeline Deals'}
+        </span>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
@@ -82,9 +87,9 @@ export const ExecutiveTelemetryGrid: React.FC<ExecutiveTelemetryGridProps> = ({ 
             <i aria-hidden="true" className="fa-solid fa-database text-cyan-400"></i>
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white group-hover:text-cyan-400 transition">
-            {leads.length}
+            {totalLeads.toLocaleString()}
           </div>
-          <div className="text-[10px] font-mono text-cyan-400/90 mt-0.5">Discovered in OR</div>
+          <div className="text-[10px] font-mono text-cyan-400/90 mt-0.5">All stages, server total</div>
         </button>
 
         {/* Card 2: Hot Leads (Laser Emerald) */}

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Lead } from '../types';
 import { computeRevenueMetrics, ACTIVE_PIPELINE_STAGES } from '../services/metricDefinitions';
+import { LeadCountProps, serverTotalLeads, serverStageCount, serverStageSum, loadedPageLabel } from '../services/leadCounts';
 
 /**
  * Dedicated pages for routes that previously aliased silently to Leads
@@ -53,7 +54,7 @@ export const ImportLeadsView: React.FC<{
   leads: Lead[];
   onOpenImport: () => void;
   onNavigateToLeads: () => void;
-}> = ({ leads, onOpenImport, onNavigateToLeads }) => (
+} & LeadCountProps> = ({ leads, onOpenImport, onNavigateToLeads, totalAll, stageCounts }) => (
   <div className="p-6 space-y-6 max-w-5xl mx-auto">
     <div>
       <h1 className="text-xl font-bold text-white">Import Leads</h1>
@@ -65,12 +66,12 @@ export const ImportLeadsView: React.FC<{
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className={statCard}>
           <div className="text-xs text-slate-400">Leads currently in CRM</div>
-          <div className="text-2xl font-extrabold text-white font-mono mt-1">{leads.length}</div>
+          <div className="text-2xl font-extrabold text-white font-mono mt-1">{serverTotalLeads({ totalAll, stageCounts }, leads.length).toLocaleString()}</div>
         </div>
         <div className={statCard}>
           <div className="text-xs text-slate-400">New Lead stage</div>
           <div className="text-2xl font-extrabold text-white font-mono mt-1">
-            {leads.filter((l) => l.pipeline_stage === 'New Lead').length}
+            {serverStageCount({ totalAll, stageCounts }, 'New Lead', leads.filter((l) => l.pipeline_stage === 'New Lead').length).toLocaleString()}
           </div>
         </div>
       </div>
@@ -88,7 +89,7 @@ export const ImportLeadsView: React.FC<{
           View leads
         </button>
       </div>
-      {leads.length === 0 && (
+      {serverTotalLeads({ totalAll, stageCounts }, leads.length) === 0 && (
         <EmptyState message="No leads yet. Import a CSV/Excel list to get started — nothing is pre-loaded." />
       )}
     </div>
@@ -98,7 +99,7 @@ export const ImportLeadsView: React.FC<{
 export const AIAnalysisView: React.FC<{
   leads: Lead[];
   onSelectLead: (lead: Lead) => void;
-}> = ({ leads, onSelectLead }) => {
+} & LeadCountProps> = ({ leads, onSelectLead, totalAll, stageCounts }) => {
   const analysed = leads.filter((l) => l.ai_enrichment || (l.audit_count || 0) > 0);
   const pending = leads.filter((l) => !l.ai_enrichment && !(l.audit_count || 0));
   return (
@@ -106,7 +107,7 @@ export const AIAnalysisView: React.FC<{
       <div>
         <h1 className="text-xl font-bold text-white">AI Analysis</h1>
         <p className="text-xs text-slate-400 mt-1">
-          Leads with completed AI enrichment or audits, from real CRM records only.
+          Leads with completed AI enrichment or audits, from real CRM records only.{loadedPageLabel({ totalAll, stageCounts }, leads.length) ? ` Counts from ${loadedPageLabel({ totalAll, stageCounts }, leads.length)}.` : ''}
         </p>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -144,7 +145,7 @@ export const AIAnalysisView: React.FC<{
 export const LeadScoringView: React.FC<{
   leads: Lead[];
   onSelectLead: (lead: Lead) => void;
-}> = ({ leads, onSelectLead }) => {
+} & LeadCountProps> = ({ leads, onSelectLead, totalAll, stageCounts }) => {
   const bands = [
     { label: '88–100 (Hot)', count: leads.filter((l) => l.lead_score >= 88).length },
     { label: '70–87', count: leads.filter((l) => l.lead_score >= 70 && l.lead_score < 88).length },
@@ -156,7 +157,7 @@ export const LeadScoringView: React.FC<{
     <div className="p-6 space-y-6 max-w-5xl mx-auto">
       <div>
         <h1 className="text-xl font-bold text-white">Lead Scoring</h1>
-        <p className="text-xs text-slate-400 mt-1">Score distribution across your real leads.</p>
+        <p className="text-xs text-slate-400 mt-1">Score distribution across your real leads.{loadedPageLabel({ totalAll, stageCounts }, leads.length) ? ` Bands from ${loadedPageLabel({ totalAll, stageCounts }, leads.length)}.` : ''}</p>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         {bands.map((b) => (
@@ -182,7 +183,7 @@ export const OpportunitiesView: React.FC<{
   leads: Lead[];
   onSelectLead: (lead: Lead) => void;
   onNavigateToPipeline: () => void;
-}> = ({ leads, onSelectLead, onNavigateToPipeline }) => {
+} & LeadCountProps> = ({ leads, onSelectLead, onNavigateToPipeline, totalAll, stageCounts }) => {
   const revenue = computeRevenueMetrics(leads);
   const opportunities = leads
     .filter((l) => ACTIVE_PIPELINE_STAGES.includes(l.pipeline_stage))
@@ -198,7 +199,7 @@ export const OpportunitiesView: React.FC<{
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className={statCard}>
           <div className="text-xs text-slate-400">Active opportunities</div>
-          <div className="text-2xl font-extrabold text-white font-mono mt-1">{revenue.activeOpportunities}</div>
+          <div className="text-2xl font-extrabold text-white font-mono mt-1">{serverStageSum({ totalAll, stageCounts }, ACTIVE_PIPELINE_STAGES, revenue.activeOpportunities).toLocaleString()}</div>
         </div>
         <div className={statCard}>
           <div className="text-xs text-slate-400">Pipeline MRR (estimated)</div>

@@ -25,8 +25,9 @@ import { DashboardActivityChart } from './DashboardActivityChart';
 import { ExecutiveTelemetryGrid } from './command-center/ExecutiveTelemetryGrid';
 import { getClients } from '../services/conversionService';
 import { computeRevenueMetrics } from '../services/metricDefinitions';
+import { LeadCountProps, serverTotalLeads, serverStageCount, loadedPageLabel } from '../services/leadCounts';
 
-interface DashboardProps {
+interface DashboardProps extends LeadCountProps {
   leads: Lead[];
   activities: ActivityEvent[];
   onSelectLead: (lead: Lead) => void;
@@ -38,6 +39,8 @@ interface DashboardProps {
 
 export const Dashboard: React.FC<DashboardProps> = ({
   leads,
+  totalAll,
+  stageCounts: serverStageCounts,
   activities,
   onSelectLead,
   onOpenSophia,
@@ -47,9 +50,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
 }) => {
   const clients = React.useMemo(() => getClients(), []);
   // Calculate dynamic KPIs from actual CRM database
-  const totalLeads = (leads || []).length;
+  const totalLeads = serverTotalLeads({ totalAll, stageCounts: serverStageCounts }, (leads || []).length);
+  const loadedLabel = loadedPageLabel({ totalAll, stageCounts: serverStageCounts }, (leads || []).length);
   const hotTargets = (leads || []).filter((l) => l.is_hot_target).length;
-  const avgScore = totalLeads > 0 ? Math.round((leads || []).reduce((acc, l) => acc + (l.lead_score || 0), 0) / totalLeads) : 0;
+  const avgScore = leads.length > 0 ? Math.round((leads || []).reduce((acc, l) => acc + (l.lead_score || 0), 0) / leads.length) : 0;
   // Single metric definitions (MCA-023) — same numbers as Command Center.
   const revenue = computeRevenueMetrics(leads || []);
   const potentialMRR = revenue.potentialValue;
@@ -78,10 +82,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
     Won: 0,
     Retainer: 0,
   };
-  leads.forEach((l) => {
-    if (stageCounts[l.pipeline_stage] !== undefined) {
-      stageCounts[l.pipeline_stage]++;
-    }
+  // Stage distribution is a server aggregate, never the loaded page:
+  // with 100 loaded of 3,100 the pie showed New=100 and Proposal=0.
+  Object.keys(stageCounts).forEach((stage) => {
+    stageCounts[stage] = serverStageCount(
+      { totalAll, stageCounts: serverStageCounts },
+      stage,
+      leads.filter((l) => l.pipeline_stage === stage).length
+    );
   });
 
   return (
@@ -90,6 +98,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
       {/* Stitch telemetry grid (same ten headline numbers as the Command Center) */}
       <ExecutiveTelemetryGrid
         leads={leads}
+        totalAll={totalAll}
+        stageCounts={serverStageCounts}
         clients={clients}
         onNavigateTab={(tab) => (tab === 'pipeline' ? onNavigateToPipeline() : onNavigateTab?.(tab))}
       />
@@ -333,7 +343,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </div>
 
             <div className="pt-3 border-t border-slate-800 flex items-center justify-between text-xs">
-              <span className="text-slate-400">Active Pipeline Value</span>
+              <span className="text-slate-400">Active Pipeline Value{loadedLabel ? ` (${loadedLabel})` : ''}</span>
               <span className="font-bold text-emerald-400 font-mono">
                 ${pipelineMRR.toLocaleString()}/mo
               </span>
